@@ -58,7 +58,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   const [tagFilter, setTagFilter] = useState('all');
   const [cbFilter, setCbFilter] = useState<'all' | 'added' | 'pending'>('all');
   const [statusFilter, setStatusFilter] = useState<
-    'all' | 'live' | 'due' | 'stale'
+    'all' | 'live' | 'due' | 'stale' | 'offline2w' | 'offline1mo'
   >('all');
   const [sortKey, setSortKey] = useState<SortKey>('updatedAt');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
@@ -95,7 +95,8 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
         data.settings.defaultReviewCadenceDays,
         data.settings.staleOfflineDays,
         Date.now(),
-        data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS
+        data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS,
+        liveRoomsByUsername
       ),
     [
       data.models,
@@ -103,6 +104,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       data.settings.defaultReviewCadenceDays,
       data.settings.staleOfflineDays,
       data.settings.reviewSpreadDays,
+      liveRoomsByUsername,
     ]
   );
 
@@ -116,10 +118,18 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       if (statusFilter === 'live' && !liveRoomsByUsername[m.username.toLowerCase()]) {
         return false;
       }
-      if (statusFilter === 'due' || statusFilter === 'stale') {
-        const st = reviewHelper.getStatus(m);
+      if (
+        statusFilter === 'due' ||
+        statusFilter === 'stale' ||
+        statusFilter === 'offline2w' ||
+        statusFilter === 'offline1mo'
+      ) {
+        const isLive = Boolean(liveRoomsByUsername[m.username.toLowerCase()]);
+        const st = reviewHelper.getStatus(m, isLive);
         if (statusFilter === 'due' && !st.isDueForReview) return false;
         if (statusFilter === 'stale' && !st.isStaleOffline) return false;
+        if (statusFilter === 'offline2w' && st.offlineBadge !== 'pink') return false;
+        if (statusFilter === 'offline1mo' && st.offlineBadge !== 'red') return false;
       }
       if (q) {
         const hay = `${m.username} ${m.displayName} ${m.notes} ${m.tags.join(' ')} ${m.originalLink}`.toLowerCase();
@@ -255,14 +265,14 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {/* Filter Toolbar */}
-      <div className="px-5 py-3 border-b border-white/[0.07] bg-[#0C0F16] flex flex-wrap items-center justify-between gap-3">
+      <div className="liquid-glass-header px-5 py-3 flex flex-wrap items-center justify-between gap-3 relative z-10 transition-colors">
         <div className="flex flex-wrap items-center gap-2.5">
           {onOpenRapidSorter && (
             <button
               type="button"
               onClick={onOpenRapidSorter}
               title="Back to Triage Deck (Ctrl+2)"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/35 transition-colors active:scale-95"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/35 transition-all active:scale-95 shadow-sm"
             >
               <Zap className="w-3.5 h-3.5 text-indigo-300" />
               Triage Deck
@@ -273,7 +283,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               type="button"
               onClick={onOpenVisualBoard}
               title="Switch to Visual Board (Ctrl+3)"
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] text-slate-200 border border-white/10 transition-colors active:scale-95"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 border border-white/15 transition-all active:scale-95 shadow-sm"
             >
               <LayoutGrid className="w-3.5 h-3.5 text-indigo-300" />
               Visual Board
@@ -286,14 +296,14 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search username, notes, tags..."
-              className="studio-input text-xs pl-8 py-1.5"
+              className="studio-input text-xs pl-8 py-1.5 rounded-xl"
             />
           </div>
 
           <select
             value={tierFilter}
             onChange={(e) => setTierFilter(e.target.value)}
-            className="bg-[#151924] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+            className="studio-input !w-auto text-xs px-2.5 py-1.5 rounded-xl border border-white/15 focus:outline-none focus:border-indigo-500 cursor-pointer"
           >
             <option value="all">All Tiers</option>
             <option value="inbox">{data.inbox.name}</option>
@@ -307,7 +317,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           <select
             value={tagFilter}
             onChange={(e) => setTagFilter(e.target.value)}
-            className="bg-[#151924] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+            className="studio-input !w-auto text-xs px-2.5 py-1.5 rounded-xl border border-white/15 focus:outline-none focus:border-indigo-500 cursor-pointer"
           >
             <option value="all">All Tags</option>
             {allKnownTags.map((t) => (
@@ -322,7 +332,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             onChange={(e) =>
               setCbFilter(e.target.value as 'all' | 'added' | 'pending')
             }
-            className="bg-[#151924] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+            className="studio-input !w-auto text-xs px-2.5 py-1.5 rounded-xl border border-white/15 focus:outline-none focus:border-indigo-500 cursor-pointer"
           >
             <option value="all">CBExplorer: All</option>
             <option value="added">CBExplorer: Added</option>
@@ -332,14 +342,18 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
           <select
             value={statusFilter}
             onChange={(e) =>
-              setStatusFilter(e.target.value as 'all' | 'live' | 'due' | 'stale')
+              setStatusFilter(
+                e.target.value as 'all' | 'live' | 'due' | 'stale' | 'offline2w' | 'offline1mo'
+              )
             }
-            className="bg-[#151924] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+            className="studio-input !w-auto text-xs px-2.5 py-1.5 rounded-xl border border-white/15 focus:outline-none focus:border-indigo-500 cursor-pointer"
           >
             <option value="all">Activity: All</option>
             <option value="live">Live Now</option>
             <option value="due">Due for Re-sort</option>
-            <option value="stale">Stale Offline</option>
+            <option value="offline2w">Offline 2w+ (Pink)</option>
+            <option value="offline1mo">Offline 1mo+ (Red)</option>
+            <option value="stale">Stale Offline (Old)</option>
           </select>
 
           {(search ||
@@ -556,15 +570,40 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                         />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            {liveRoomsByUsername[model.username.toLowerCase()] && (
+                            {liveRoomsByUsername[model.username.toLowerCase()] ? (
                               <span
                                 title="Currently Live"
                                 className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0"
+                              />
+                            ) : (
+                              <span
+                                title="Offline"
+                                className="w-2 h-2 rounded-full bg-slate-600/70 shrink-0"
                               />
                             )}
                             <span className="font-semibold text-white truncate max-w-[160px]">
                               {model.displayName || model.username}
                             </span>
+                            {(() => {
+                              const isLive = Boolean(liveRoomsByUsername[model.username.toLowerCase()]);
+                              const st = reviewHelper.getStatus(model, isLive);
+                              if (!st.offlineBadge) return null;
+                              return st.offlineBadge === 'red' ? (
+                                <span
+                                  title={`Offline for ${st.daysOffline ?? 30}+ days (over 1 month)`}
+                                  className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-rose-500/20 text-rose-200 border-rose-400/35"
+                                >
+                                  {st.offlineBadgeLabel}
+                                </span>
+                              ) : (
+                                <span
+                                  title={`Offline for ${st.daysOffline ?? 14} days (over 2 weeks)`}
+                                  className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-pink-500/20 text-pink-200 border-pink-400/35"
+                                >
+                                  {st.offlineBadgeLabel}
+                                </span>
+                              );
+                            })()}
                             {reviewHelper.getStatus(model).isDueForReview && (
                               <span
                                 title={`Due for periodic re-sort (Cadence + ${reviewHelper.getStatus(model).spreadOffsetDays}d random spread)`}

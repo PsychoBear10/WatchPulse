@@ -131,7 +131,8 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
         data.settings.defaultReviewCadenceDays,
         data.settings.staleOfflineDays,
         Date.now(),
-        data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS
+        data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS,
+        liveRoomsByUsername
       ),
     [
       data.models,
@@ -139,6 +140,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
       data.settings.defaultReviewCadenceDays,
       data.settings.staleOfflineDays,
       data.settings.reviewSpreadDays,
+      liveRoomsByUsername,
     ]
   );
 
@@ -524,15 +526,40 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                               />
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5 min-w-0">
-                                  {liveRoomsByUsername[model.username.toLowerCase()] && (
+                                  {liveRoomsByUsername[model.username.toLowerCase()] ? (
                                     <span
                                       title="Currently Live"
                                       className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0"
+                                    />
+                                  ) : (
+                                    <span
+                                      title="Offline"
+                                      className="w-2 h-2 rounded-full bg-slate-600/70 shrink-0"
                                     />
                                   )}
                                   <span className="text-xs font-semibold text-white truncate">
                                     {model.displayName || model.username}
                                   </span>
+                                  {(() => {
+                                    const isLive = Boolean(liveRoomsByUsername[model.username.toLowerCase()]);
+                                    const st = reviewHelper.getStatus(model, isLive);
+                                    if (!st.offlineBadge) return null;
+                                    return st.offlineBadge === 'red' ? (
+                                      <span
+                                        title={`Offline for ${st.daysOffline ?? 30}+ days (over 1 month)`}
+                                        className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-rose-500/20 text-rose-200 border-rose-400/35"
+                                      >
+                                        {st.offlineBadgeLabel}
+                                      </span>
+                                    ) : (
+                                      <span
+                                        title={`Offline for ${st.daysOffline ?? 14} days (over 2 weeks)`}
+                                        className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-pink-500/20 text-pink-200 border-pink-400/35"
+                                      >
+                                        {st.offlineBadgeLabel}
+                                      </span>
+                                    );
+                                  })()}
                                   {reviewHelper.getStatus(model).isDueForReview && (
                                     <span
                                       title={`Due for periodic re-sort (Cadence + ${reviewHelper.getStatus(model).spreadOffsetDays}d random spread)`}

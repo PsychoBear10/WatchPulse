@@ -9,7 +9,7 @@
     {
       "displayVersion": "v3.09",
       "semver": "3.0.9",
-      "date": "2026-11-21",
+      "date": "2026-11-25",
       "releaseType": "Final v3 Milestone & Comprehensive Quality Overhaul",
       "summary": "Introduces the Live Floating Organic Mesh Aura behind visionOS-grade frosted opaque glass with 60fps GPU execution, alongside a comprehensive 91-bug resolution overhaul spanning Electron process security, IPC stability, debounced persistence race condition defense, Chaturbate HLS quotation parsing, Watch Wall decoder safety, Schedule Matrix 1024px responsive alignment, and complete Light Mode contrast restoration.",
       "dataMigrationNote": "Seamless in-place update over v3.08 / 3.0.8 — fully backward-compatible with all v1.x/v2.x/v3.x databases. Preserves all models, custom tiers, hotkeys, thumbnails, presence intelligence, and Recycling Bin history.",
@@ -19,8 +19,25 @@
           "items": [
             "Engineered a multi-node organic mesh aura comprising Electric Cyan (#00F2FE), Royal Azure (#2563EB), Cosmic Violet (#7C3AED), Neon Magenta (#C026D3), and Emerald Aurora (#10B981) orbs.",
             "Added a central atmospheric mesh nexus and specular top rim gradient for organic, morphing depth behind headers and panels.",
+            "Enforced CSS stacking context isolation (isolation: isolate) on aura containers and main workspace views, eliminating cyan bleed-through into headers and toolbars in Dark Mode.",
             "Powered by 100% GPU hardware-accelerated translate3d keyframe loops on alternating 22s–32s harmonic cycles with will-change: transform (0% CPU impact).",
             "Upgraded all frosted glass surfaces (liquid sidebars, cards, studio panels, headers) to 28px blur and 180% saturation with specular edge glints across Dark, Grey, and Light themes."
+          ]
+        },
+        {
+          "category": "Offline Status Badges & Auto-Demotion",
+          "items": [
+            "Implemented Pink 2w+ offline badge for models inactive for 14 or more days, automatically cleared the instant the model comes online.",
+            "Implemented Red 1mo+ offline badge for models inactive for 30 or more days with automatic demotion to the unsorted Inbox.",
+            "Added dedicated Activity filter options (Offline 2w+, Offline 1mo+) across Data Grid, Rapid Sorter, and Live Monitor sidebar."
+          ]
+        },
+        {
+          "category": "Middle Ribbon & Multi-Theme Contrast Overhaul",
+          "items": [
+            "Upgraded the Live Monitor top control ribbon and Data Grid toolbar to liquid-glass-header with enhanced frosted opacity and specular highlights across Dark and Grey modes.",
+            "Introduced liquid-segmented-pill styling for mode switcher tabs (Watchlist Grid, Watch Wall, Stage) with solid high-contrast indigo active pills and readable slate inactive tabs.",
+            "Replaced hardcoded un-themed dropdowns with theme-adaptive studio-input styling."
           ]
         },
         {

@@ -130,7 +130,8 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
         data.settings.defaultReviewCadenceDays,
         data.settings.staleOfflineDays,
         Date.now(),
-        data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS
+        data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS,
+        liveRoomsByUsername
       ),
     [
       data.models,
@@ -138,6 +139,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
       data.settings.defaultReviewCadenceDays,
       data.settings.staleOfflineDays,
       data.settings.reviewSpreadDays,
+      liveRoomsByUsername,
     ]
   );
 
@@ -750,12 +752,32 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                             </span>
                           )}
 
-                          {liveRoomsByUsername[activeModel.username.toLowerCase()] && (
+                          {liveRoomsByUsername[activeModel.username.toLowerCase()] ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
                               <Radio className="w-2.5 h-2.5 animate-pulse" />
                               LIVE · {liveRoomsByUsername[activeModel.username.toLowerCase()].numUsers.toLocaleString()}
                             </span>
-                          )}
+                          ) : (() => {
+                            const st = reviewHelper.getStatus(activeModel, false);
+                            if (!st.offlineBadge) return null;
+                            return st.offlineBadge === 'red' ? (
+                              <span
+                                title={`Offline for ${st.daysOffline ?? 30}+ days (over 1 month)`}
+                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/25 text-rose-300 border border-rose-500/40 shadow-sm"
+                              >
+                                <Clock className="w-2.5 h-2.5 text-rose-400" />
+                                {st.offlineBadgeLabel}
+                              </span>
+                            ) : (
+                              <span
+                                title={`Offline for ${st.daysOffline ?? 14} days (over 2 weeks)`}
+                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-pink-500/25 text-pink-300 border border-pink-400/40 shadow-sm"
+                              >
+                                <Clock className="w-2.5 h-2.5 text-pink-400" />
+                                {st.offlineBadgeLabel}
+                              </span>
+                            );
+                          })()}
 
                           {(() => {
                             const st = reviewHelper.getStatus(activeModel);
@@ -772,9 +794,33 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                           })()}
                         </div>
 
-                        <h2 className="text-2xl font-bold tracking-tight text-white truncate break-words">
-                          {activeModel.displayName || activeModel.username}
-                        </h2>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <h2 className="text-2xl font-bold tracking-tight text-white truncate break-words">
+                            {activeModel.displayName || activeModel.username}
+                          </h2>
+                          {(() => {
+                            const isLive = Boolean(liveRoomsByUsername[activeModel.username.toLowerCase()]);
+                            const st = reviewHelper.getStatus(activeModel, isLive);
+                            if (!st.offlineBadge) return null;
+                            return st.offlineBadge === 'red' ? (
+                              <span
+                                title={`Offline for ${st.daysOffline ?? 30}+ days (over 1 month)`}
+                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-rose-500/20 text-rose-200 border border-rose-400/35 shadow-sm"
+                              >
+                                <Clock className="w-3 h-3 text-rose-300" />
+                                {st.offlineBadgeLabel}
+                              </span>
+                            ) : (
+                              <span
+                                title={`Offline for ${st.daysOffline ?? 14} days (over 2 weeks)`}
+                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-pink-500/20 text-pink-200 border border-pink-400/35 shadow-sm"
+                              >
+                                <Clock className="w-3 h-3 text-pink-300" />
+                                {st.offlineBadgeLabel}
+                              </span>
+                            );
+                          })()}
+                        </div>
                         <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-indigo-300/90 min-w-0">
                           <span
                             className="truncate max-w-[200px] sm:max-w-xs md:max-w-sm"

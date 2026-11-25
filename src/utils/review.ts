@@ -2,6 +2,8 @@ import { ModelRecord, TierDefinition } from '../types/models';
 
 export const DEFAULT_REVIEW_SPREAD_DAYS = 7;
 
+export type OfflineBadgeType = 'pink' | 'red' | null;
+
 export interface ReviewStatus {
   daysSinceReview: number;
   cadenceDays: number;
@@ -9,7 +11,12 @@ export interface ReviewStatus {
   spreadOffsetDays: number;
   isDueForReview: boolean;
   daysSinceSeenLive: number | null;
+  daysOffline: number | null;
   isStaleOffline: boolean;
+  isOffline2w: boolean;
+  isOffline1mo: boolean;
+  offlineBadge: OfflineBadgeType;
+  offlineBadgeLabel: string | null;
 }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -106,7 +113,8 @@ export function getModelReviewStatus(
   staleOfflineDays: number,
   nowMs = Date.now(),
   reviewSpreadDays = DEFAULT_REVIEW_SPREAD_DAYS,
-  customOffsetDays?: number
+  customOffsetDays?: number,
+  isLive = false
 ): ReviewStatus {
   // Inbox items don't trigger periodic re-sort warnings (they're already awaiting initial sort)
   const cadenceDays =
@@ -135,10 +143,34 @@ export function getModelReviewStatus(
   const isDueForReview = cadenceDays > 0 && daysSinceReview >= effectiveCadenceDays;
 
   const daysSinceSeenLive = getDaysSince(model.lastSeenLiveAt, nowMs);
-  const isStaleOffline =
-    staleOfflineDays > 0 &&
-    daysSinceSeenLive !== null &&
-    daysSinceSeenLive >= staleOfflineDays;
+  const offlineAnchor = model.lastSeenLiveAt || model.createdAt;
+  const daysOffline = getDaysSince(offlineAnchor, nowMs);
+
+  const monthThreshold = staleOfflineDays > 0 ? staleOfflineDays : 30;
+  const twoWeeksThreshold = 14;
+
+  let offlineBadge: OfflineBadgeType = null;
+  let offlineBadgeLabel: string | null = null;
+  let isOffline2w = false;
+  let isOffline1mo = false;
+  let isStaleOffline = false;
+
+  // When model comes online again, remove that badge completely!
+  if (!isLive && daysOffline !== null) {
+    if (daysOffline >= monthThreshold) {
+      offlineBadge = 'red';
+      offlineBadgeLabel = 'Offline 1mo+';
+      isOffline1mo = true;
+      isOffline2w = true;
+      isStaleOffline = true;
+    } else if (daysOffline >= twoWeeksThreshold) {
+      offlineBadge = 'pink';
+      offlineBadgeLabel = 'Offline 2w+';
+      isOffline2w = true;
+      isOffline1mo = false;
+      isStaleOffline = false;
+    }
+  }
 
   return {
     daysSinceReview,
@@ -147,7 +179,12 @@ export function getModelReviewStatus(
     spreadOffsetDays: offsetDays,
     isDueForReview,
     daysSinceSeenLive,
+    daysOffline,
     isStaleOffline,
+    isOffline2w,
+    isOffline1mo,
+    offlineBadge,
+    offlineBadgeLabel,
   };
 }
 
@@ -157,16 +194,27 @@ export function createModelReviewStatusHelper(
   defaultReviewCadenceDays: number,
   staleOfflineDays: number,
   nowMs = Date.now(),
-  reviewSpreadDays = DEFAULT_REVIEW_SPREAD_DAYS
+  reviewSpreadDays = DEFAULT_REVIEW_SPREAD_DAYS,
+  liveRoomsByUsername?: Record<string, unknown> | Set<string>
 ) {
   const tierById = new Map<string, TierDefinition>();
   for (const t of tiers) tierById.set(t.id, t);
   const stratifiedOffsets = computeStratifiedReviewOffsets(models, reviewSpreadDays);
 
   return {
-    getStatus: (model: ModelRecord): ReviewStatus => {
+    getStatus: (model: ModelRecord, isLiveOverride?: boolean): ReviewStatus => {
       const tier = tierById.get(model.tierId);
       const customOffset = stratifiedOffsets.get(model.id);
+      let isLive = false;
+      if (isLiveOverride !== undefined) {
+        isLive = isLiveOverride;
+      } else if (liveRoomsByUsername) {
+        const key = model.username.toLowerCase();
+        isLive =
+          liveRoomsByUsername instanceof Set
+            ? liveRoomsByUsername.has(key)
+            : Boolean(liveRoomsByUsername[key]);
+      }
       return getModelReviewStatus(
         model,
         tier,
@@ -174,9 +222,69 @@ export function createModelReviewStatusHelper(
         staleOfflineDays,
         nowMs,
         reviewSpreadDays,
-        customOffset
+        customOffset,
+        isLive
       );
     },
     stratifiedOffsets,
+  };
+}
+
+export interface StaleOfflineDemotionResult {
+  models: ModelRecord[];
+  demotedCount: number;
+  demotedUsernames: string[];
+}
+
+/**
+ * Automatically moves models to the unsorted list (inbox) if they have been offline
+ * for more than 1 month (or the configured staleOfflineDays threshold).
+ * If a model is currently live, she will not be demoted.
+ */
+export function autoDemoteStaleOfflineModels(
+  models: ModelRecord[],
+  staleDays = 30,
+  nowMs = Date.now(),
+  liveRooms?: Record<string, unknown> | Set<string>
+): StaleOfflineDemotionResult {
+  const thresholdDays = Math.max(1, staleDays);
+  const demotedUsernames: string[] = [];
+  const nowIso = new Date(nowMs).toISOString();
+
+  let hasChanges = false;
+  const nextModels = models.map((m) => {
+    // If already in unsorted/inbox, nothing to do
+    if (m.tierId === 'inbox') return m;
+
+    // If currently online/live, do not demote
+    let isLive = false;
+    if (liveRooms) {
+      const key = m.username.toLowerCase();
+      isLive =
+        liveRooms instanceof Set
+          ? liveRooms.has(key)
+          : Boolean(liveRooms[key]);
+    }
+    if (isLive) return m;
+
+    const offlineAnchor = m.lastSeenLiveAt || m.createdAt;
+    const daysOffline = getDaysSince(offlineAnchor, nowMs);
+
+    if (daysOffline !== null && daysOffline >= thresholdDays) {
+      hasChanges = true;
+      demotedUsernames.push(m.username);
+      return {
+        ...m,
+        tierId: 'inbox',
+        updatedAt: nowIso,
+      };
+    }
+    return m;
+  });
+
+  return {
+    models: hasChanges ? nextModels : models,
+    demotedCount: demotedUsernames.length,
+    demotedUsernames,
   };
 }

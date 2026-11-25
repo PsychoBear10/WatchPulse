@@ -39,14 +39,16 @@ Getting started takes less than a minute:
 - **Keyboard Flashcard Sorting:** Quickly cycle through models like a deck of cards. Press a single key on your keyboard to send them to custom playlists (e.g., `1` for Favorites, `2` for VIP, `3` for Casual).
 - **Kanban Board:** View and manage your models visually by dragging and dropping them between customizable playlist columns.
 - **Smart Re-Sort Reminders:** Set reminders (e.g. every 14 days) so you can periodically check back on models and keep your lists fresh. Review queues are smoothly spread out day-by-day so you never get overwhelmed.
+- **Inactive & Stale Badges:** Automatic pink **`2w+`** badges for models inactive for 2+ weeks, and red **`1mo+`** badges for 30+ days inactive with auto-demotion to the unsorted Inbox. Filter by inactive models with one click.
 
 ### 📊 Peak Hours Schedule Matrix & Smart Forecasts
 - **7×24 Broadcast Heatmap:** Interactive matrix showing aggregated 30-day broadcast volume and density across every hour of the week to pinpoint when your favorites stream most.
 - **"Usual" Window Badges:** Shows live confidence badges (e.g., **"Usual · 85%"**) when a model is currently within their typical streaming hours.
 
 ### 🎨 Apple-Style Liquid Glass & Organic Mesh Aura
-- **Liquid Glass Aesthetic:** Sleek frosted acrylic panels with 28px blur, smooth squircle corners, and ambient specular depth.
+- **Liquid Glass Aesthetic:** Sleek frosted acrylic panels with 28px blur, smooth squircle corners, and ambient specular depth. Stacking context isolation prevents aura bleed-through into headers.
 - **Live Organic Mesh Aura:** Subtle, GPU-accelerated atmospheric background orbs that gently morph with 0% CPU impact.
+- **High-Contrast Control Ribbon:** Segmented pill controls for Watchlist Grid, Watch Wall, and Stage with crisp theme-adaptive dropdowns.
 - **Apple iMac-Style Window Chrome:** Authentic traffic light window controls (🔴 Close, 🟡 Minimize, 🟢 Maximize) with automatic window position & size memory across launches.
 - **Three Themes:** Switch with one click between **Dark** (Midnight Obsidian), **Grey** (Space Gray Studio), or **Light** (Ice Glass) with high-contrast text.
 

@@ -31,6 +31,7 @@ import {
   sanitizeClientAppData,
   sanitizeClientSettings,
 } from '../utils/appDataSanitizer';
+import { autoDemoteStaleOfflineModels } from '../utils/review';
 import { buildFeedPageUrl, extractRoomsFromPayload } from '../utils/liveFeed';
 import { sanitizeUsername } from '../utils/sanitizer';
 
@@ -362,6 +363,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           if (changed || hydrated.models.length > 0) {
             void desktopBridge.saveData(hydrated);
           }
+        }
+
+        // Auto-demote models offline for >= 1 month (30 days) to unsorted / inbox
+        const initialDemotion = autoDemoteStaleOfflineModels(
+          hydrated.models,
+          hydrated.settings.staleOfflineDays || 30
+        );
+        if (initialDemotion.demotedCount > 0) {
+          hydrated = {
+            ...hydrated,
+            models: initialDemotion.models,
+          };
+          void desktopBridge.saveData(hydrated);
         }
 
         latestDataRef.current = hydrated;
@@ -1896,6 +1910,36 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     isLoaded,
     refreshLiveFeed,
   ]);
+
+  // Auto-demote models offline for >= 1 month (30 days) to unsorted list (inbox)
+  useEffect(() => {
+    if (!isLoaded || data.models.length === 0) return;
+    const checkStaleOffline = () => {
+      const current = latestDataRef.current;
+      const demoted = autoDemoteStaleOfflineModels(
+        current.models,
+        current.settings.staleOfflineDays || 30,
+        Date.now(),
+        liveRoomsByUsername
+      );
+      if (demoted.demotedCount > 0) {
+        commitData(
+          (prev) => ({
+            ...prev,
+            models: demoted.models,
+          }),
+          `Auto-demote ${demoted.demotedCount} stale offline model(s) to Unsorted`
+        );
+        notify(
+          `Moved ${demoted.demotedCount} model(s) to Unsorted (offline for 1+ month)`,
+          'info'
+        );
+      }
+    };
+
+    const timer = window.setInterval(checkStaleOffline, 30_000);
+    return () => window.clearInterval(timer);
+  }, [commitData, data.models.length, isLoaded, liveRoomsByUsername, notify]);
 
   const allKnownTags = useMemo(() => {
     const set = new Set<string>();

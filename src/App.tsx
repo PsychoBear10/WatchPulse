@@ -139,7 +139,7 @@ const StudioShell: React.FC = () => {
         onOpenSettings={() => openSettings('general')}
       />
 
-      <main className="flex-1 flex flex-col min-h-0 overflow-hidden">
+      <main className="flex-1 flex flex-col min-h-0 overflow-hidden relative z-[1] isolate">
         {activeView === 'sorter' && (
           <RapidSorterView
             hasOpenModal={hasOpenModal}

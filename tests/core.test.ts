@@ -19,6 +19,7 @@ import {
 } from '../src/utils/liveFeed';
 import {
   DEFAULT_REVIEW_SPREAD_DAYS,
+  autoDemoteStaleOfflineModels,
   computeStratifiedReviewOffsets,
   createModelReviewStatusHelper,
   getModelReviewOffsetDays,
@@ -1898,4 +1899,123 @@ test('v3.1.2 core model mutation and tier management bugs', () => {
       .filter((m) => m.tierId === targetTier && !movingIds.has((m as any).id))
       .reduce((acc, m) => Math.max(acc, m.order), -1) + 1;
   assert.equal(nextOrderInTargetTier('tier_b'), 2); // 2 in tier_b, NOT 51
+});
+
+test('Offline status badges (Pink 2w+, Red 1mo+) and auto-demotion to unsorted list behave accurately', () => {
+  const nowMs = Date.parse('2026-11-25T12:00:00.000Z');
+  const daysAgoIso = (days: number) =>
+    new Date(nowMs - days * 24 * 60 * 60 * 1000).toISOString();
+
+  const dummyTier = {
+    id: 't_favs',
+    name: 'Favorites',
+    color: '#ff0077',
+    hotkey: '1',
+    order: 0,
+    reviewCadenceDays: 14,
+  };
+
+  // 1. Model offline for 5 days (< 14 days): no badge
+  const m5d: ModelRecord = {
+    id: 'm_5d',
+    username: 'fresh_cam',
+    displayName: 'Fresh Cam',
+    originalLink: '',
+    tierId: 't_favs',
+    order: 0,
+    cbexplorerAdded: false,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: daysAgoIso(5),
+    updatedAt: daysAgoIso(5),
+    lastSeenLiveAt: daysAgoIso(5),
+  };
+  const st5d = getModelReviewStatus(m5d, dummyTier, 14, 30, nowMs);
+  assert.equal(st5d.offlineBadge, null);
+  assert.equal(st5d.offlineBadgeLabel, null);
+  assert.equal(st5d.isOffline2w, false);
+  assert.equal(st5d.isOffline1mo, false);
+
+  // 2. Model offline for 16 days (>= 14 days and < 30 days): Pink badge
+  const m16d: ModelRecord = {
+    id: 'm_16d',
+    username: 'pink_cam',
+    displayName: 'Pink Cam',
+    originalLink: '',
+    tierId: 't_favs',
+    order: 1,
+    cbexplorerAdded: false,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: daysAgoIso(20),
+    updatedAt: daysAgoIso(16),
+    lastSeenLiveAt: daysAgoIso(16),
+  };
+  const st16d = getModelReviewStatus(m16d, dummyTier, 14, 30, nowMs);
+  assert.equal(st16d.offlineBadge, 'pink');
+  assert.equal(st16d.offlineBadgeLabel, 'Offline 2w+');
+  assert.equal(st16d.isOffline2w, true);
+  assert.equal(st16d.isOffline1mo, false);
+  assert.equal(st16d.daysOffline, 16);
+
+  // 3. When the 16-day offline model comes online again: Pink badge is removed!
+  const st16dLive = getModelReviewStatus(m16d, dummyTier, 14, 30, nowMs, 7, undefined, true);
+  assert.equal(st16dLive.offlineBadge, null);
+  assert.equal(st16dLive.offlineBadgeLabel, null);
+  assert.equal(st16dLive.isOffline2w, false);
+  assert.equal(st16dLive.isOffline1mo, false);
+
+  // 4. Model offline for 35 days (>= 30 days): Red badge
+  const m35d: ModelRecord = {
+    id: 'm_35d',
+    username: 'red_cam',
+    displayName: 'Red Cam',
+    originalLink: '',
+    tierId: 't_favs',
+    order: 2,
+    cbexplorerAdded: false,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: daysAgoIso(40),
+    updatedAt: daysAgoIso(35),
+    lastSeenLiveAt: daysAgoIso(35),
+  };
+  const st35d = getModelReviewStatus(m35d, dummyTier, 14, 30, nowMs);
+  assert.equal(st35d.offlineBadge, 'red');
+  assert.equal(st35d.offlineBadgeLabel, 'Offline 1mo+');
+  assert.equal(st35d.isOffline1mo, true);
+  assert.equal(st35d.isOffline2w, true);
+  assert.equal(st35d.isStaleOffline, true);
+  assert.equal(st35d.daysOffline, 35);
+
+  // 5. When the 35-day offline model comes online again: Red badge is removed!
+  const st35dLive = getModelReviewStatus(m35d, dummyTier, 14, 30, nowMs, 7, undefined, true);
+  assert.equal(st35dLive.offlineBadge, null);
+  assert.equal(st35dLive.offlineBadgeLabel, null);
+  assert.equal(st35dLive.isOffline1mo, false);
+  assert.equal(st35dLive.isOffline2w, false);
+
+  // 6. Automatic demotion of >= 30d offline models to unsorted list (inbox)
+  const allModelsList: ModelRecord[] = [m5d, m16d, m35d];
+  const demotionResult = autoDemoteStaleOfflineModels(allModelsList, 30, nowMs);
+  assert.equal(demotionResult.demotedCount, 1);
+  assert.deepEqual(demotionResult.demotedUsernames, ['red_cam']);
+  const demotedM35 = demotionResult.models.find((m) => m.id === 'm_35d');
+  assert.equal(demotedM35?.tierId, 'inbox'); // Moved to unsorted list!
+  const keptM16 = demotionResult.models.find((m) => m.id === 'm_16d');
+  assert.equal(keptM16?.tierId, 't_favs'); // 16d model not moved
+  const keptM5 = demotionResult.models.find((m) => m.id === 'm_5d');
+  assert.equal(keptM5?.tierId, 't_favs'); // 5d model not moved
+
+  // 7. If >= 30d offline model is currently online/live, she is NOT demoted
+  const liveRooms = new Set(['red_cam']);
+  const liveDemotion = autoDemoteStaleOfflineModels(allModelsList, 30, nowMs, liveRooms);
+  assert.equal(liveDemotion.demotedCount, 0);
+  assert.equal(liveDemotion.models.find((m) => m.id === 'm_35d')?.tierId, 't_favs');
 });

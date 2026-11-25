@@ -48,6 +48,7 @@ import {
 } from '../../utils/liveMonitorSort';
 import {
   DEFAULT_REVIEW_SPREAD_DAYS,
+  ReviewStatus,
   createModelReviewStatusHelper,
   formatRelativeAge,
 } from '../../utils/review';
@@ -80,6 +81,7 @@ interface TierGroup {
     model: ModelRecord;
     live?: LiveRoomInfo;
     isDue: boolean;
+    review: ReviewStatus;
     usuallyNow: UsuallyLiveNowMeta;
   }>;
   liveCount: number;
@@ -321,7 +323,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         data.settings.defaultReviewCadenceDays,
         data.settings.staleOfflineDays,
         Date.now(),
-        data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS
+        data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS,
+        liveRoomsByUsername
       ),
     [
       data.models,
@@ -329,6 +332,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       data.settings.defaultReviewCadenceDays,
       data.settings.staleOfflineDays,
       data.settings.reviewSpreadDays,
+      liveRoomsByUsername,
     ]
   );
 
@@ -349,11 +353,11 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const enrichedModels = useMemo(() => {
     return data.models.map((model) => {
       const live = liveRoomsByUsername[model.username.toLowerCase()];
-      const review = reviewHelper.getStatus(model);
+      const review = reviewHelper.getStatus(model, Boolean(live));
       const usuallyNow =
         usuallyNowMetaMap.get(model.id) ||
         getCachedUsuallyLiveNowMeta(model, new Date(), scheduleHourKey);
-      return { model, live, isDue: review.isDueForReview, usuallyNow };
+      return { model, live, isDue: review.isDueForReview, review, usuallyNow };
     });
   }, [data.models, liveRoomsByUsername, reviewHelper, scheduleHourKey, usuallyNowMetaMap]);
 
@@ -1079,7 +1083,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
                     {!isCollapsed && (
                       <div className="space-y-1 pl-1">
-                        {group.items.map(({ model, live, isDue, usuallyNow }) => {
+                        {group.items.map(({ model, live, isDue, review, usuallyNow }) => {
                           const isSelected =
                             activeModel?.id === model.id &&
                             layoutMode === 'single';
@@ -1110,15 +1114,36 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                                 />
                                 <div className="min-w-0">
                                   <div className="flex items-center gap-1.5 min-w-0">
-                                    {live && (
+                                    {live ? (
                                       <span
                                         title={`${live.currentShow} (${live.numUsers} viewers)`}
                                         className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0"
+                                      />
+                                    ) : (
+                                      <span
+                                        title="Offline"
+                                        className="w-2 h-2 rounded-full bg-slate-600/70 shrink-0"
                                       />
                                     )}
                                     <span className="text-xs font-medium text-white truncate">
                                       {model.displayName || model.username}
                                     </span>
+                                    {!live && review.offlineBadge === 'red' && (
+                                      <span
+                                        title={`Offline for ${review.daysOffline ?? 30}+ days (over 1 month)`}
+                                        className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-rose-500/20 text-rose-200 border-rose-400/35"
+                                      >
+                                        Offline 1mo+
+                                      </span>
+                                    )}
+                                    {!live && review.offlineBadge === 'pink' && (
+                                      <span
+                                        title={`Offline for ${review.daysOffline ?? 14} days (over 2 weeks)`}
+                                        className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-pink-500/20 text-pink-200 border-pink-400/35"
+                                      >
+                                        Offline 2w+
+                                      </span>
+                                    )}
                                     {usuallyNow.isUsuallyLiveNow && (
                                       <span
                                         title={usuallyNow.label}
@@ -1199,9 +1224,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
       )}
 
       {/* Main Content Area */}
-      <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-canvas">
+      <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-canvas relative z-[1]">
         {/* Top WatchPulse Control Strip */}
-        <div className="px-4 py-2.5 border-b border-white/[0.08] bg-[#0D1018] flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+        <div className="px-4 py-2.5 liquid-glass-header relative z-10 flex flex-wrap items-center justify-between gap-2.5 shrink-0 transition-colors">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
@@ -1209,7 +1234,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               title={
                 railOpen ? 'Hide Watchlist sidebar' : 'Show Watchlist sidebar'
               }
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 border border-white/10"
+              className="p-1.5 rounded-xl text-slate-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 transition-all shadow-sm active:scale-95"
             >
               {railOpen ? (
                 <PanelLeftClose className="w-4 h-4" />
@@ -1222,7 +1247,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               <button
                 type="button"
                 onClick={onReturnBack}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] text-slate-200 border border-white/10"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 hover:text-white border border-white/15 shadow-sm transition-all active:scale-95"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 {returnLabel}
@@ -1230,42 +1255,42 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             )}
 
             {/* Mode Tabs: Watchlist Grid | Watch Wall | Single Stage */}
-            <div className="flex items-center p-0.5 rounded-lg bg-black/40 border border-white/10 text-xs">
+            <div className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-xs gap-0.5 shadow-sm">
               <button
                 type="button"
                 onClick={() => setLayoutMode('grid')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
                   layoutMode === 'grid'
-                    ? 'bg-indigo-500/25 text-indigo-200'
-                    : 'text-slate-400 hover:text-white'
+                    ? 'bg-indigo-600 text-white shadow-sm border border-indigo-400/40 shadow-indigo-600/20'
+                    : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                 }`}
               >
                 <LayoutGrid className="w-3.5 h-3.5" />
-                Watchlist Grid
+                <span>Watchlist Grid</span>
               </button>
               <button
                 type="button"
                 onClick={() => setLayoutMode('wall')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
                   layoutMode === 'wall'
-                    ? 'bg-indigo-500/25 text-indigo-200'
-                    : 'text-slate-400 hover:text-white'
+                    ? 'bg-indigo-600 text-white shadow-sm border border-indigo-400/40 shadow-indigo-600/20'
+                    : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                 }`}
               >
                 <Play className="w-3.5 h-3.5" />
-                Watch Wall ({wallModels.length})
+                <span>Watch Wall ({wallModels.length})</span>
               </button>
               <button
                 type="button"
                 onClick={() => setLayoutMode('single')}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
                   layoutMode === 'single'
-                    ? 'bg-indigo-500/25 text-indigo-200'
-                    : 'text-slate-400 hover:text-white'
+                    ? 'bg-indigo-600 text-white shadow-sm border border-indigo-400/40 shadow-indigo-600/20'
+                    : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                 }`}
               >
                 <MonitorPlay className="w-3.5 h-3.5" />
-                Stage
+                <span>Stage</span>
               </button>
             </div>
 
@@ -1274,33 +1299,53 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 type="button"
                 onClick={onOpenScheduleMatrix}
                 title="Watchlist Peak Hours Schedule Matrix (Ctrl+M)"
-                className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg liquid-pill text-xs font-medium text-slate-300 hover:text-white transition-all active:scale-[0.98]"
+                className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-xs font-semibold text-slate-200 hover:text-white shadow-sm transition-all active:scale-[0.98]"
               >
-                <CalendarClock className="w-3.5 h-3.5 text-indigo-400" />
+                <CalendarClock className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                 <span>Schedule Matrix</span>
               </button>
             )}
 
-            {layoutMode === 'single' && activeModel && (
-              <div className="flex items-center gap-2 min-w-0 pl-1">
-                <span
-                  className="w-2 h-2 rounded-full shrink-0"
-                  style={{ backgroundColor: activeTierColor }}
-                />
-                <span className="text-xs font-semibold text-white truncate">
-                  {activeModel.displayName || activeModel.username}
-                </span>
-                <span className="text-[11px] font-mono text-indigo-300/80 hidden lg:inline truncate">
-                  @{activeModel.username}
-                </span>
-                <span className="text-[10px] text-slate-500 hidden xl:inline">
-                  ·{' '}
-                  {formatRelativeAge(
-                    activeModel.lastReviewedAt || activeModel.updatedAt
+            {layoutMode === 'single' && activeModel && (() => {
+              const isActLive = Boolean(liveRoomsByUsername[activeModel.username.toLowerCase()]);
+              const actReview = reviewHelper.getStatus(activeModel, isActLive);
+              return (
+                <div className="flex items-center gap-2 min-w-0 pl-1">
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ backgroundColor: activeTierColor }}
+                  />
+                  <span className="text-xs font-semibold text-white truncate">
+                    {activeModel.displayName || activeModel.username}
+                  </span>
+                  <span className="text-[11px] font-mono text-indigo-300/80 hidden lg:inline truncate">
+                    @{activeModel.username}
+                  </span>
+                  {!isActLive && actReview.offlineBadge === 'red' && (
+                    <span
+                      title={`Offline for ${actReview.daysOffline ?? 30}+ days (over 1 month)`}
+                      className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-rose-500/20 text-rose-200 border-rose-400/35"
+                    >
+                      {actReview.offlineBadgeLabel}
+                    </span>
                   )}
-                </span>
-              </div>
-            )}
+                  {!isActLive && actReview.offlineBadge === 'pink' && (
+                    <span
+                      title={`Offline for ${actReview.daysOffline ?? 14} days (over 2 weeks)`}
+                      className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-pink-500/20 text-pink-200 border-pink-400/35"
+                    >
+                      {actReview.offlineBadgeLabel}
+                    </span>
+                  )}
+                  <span className="text-[10px] text-slate-500 hidden xl:inline">
+                    ·{' '}
+                    {formatRelativeAge(
+                      activeModel.lastReviewedAt || activeModel.updatedAt
+                    )}
+                  </span>
+                </div>
+              );
+            })()}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -1311,10 +1356,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   type="button"
                   onClick={() => setVideoOnly((v) => !v)}
                   title="Pull only the pure livestream video player without page overlays or chat"
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all shadow-sm ${
                     videoOnly
-                      ? 'bg-indigo-500/20 text-indigo-200 border-indigo-500/40'
-                      : 'bg-white/[0.04] text-slate-400 border-white/10 hover:text-white'
+                      ? 'bg-indigo-600 text-white border-indigo-400/40 shadow-indigo-600/20'
+                      : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white border-white/15'
                   }`}
                 >
                   <Tv className="w-3.5 h-3.5" />
@@ -1334,10 +1379,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                         ? 'Unmute Watch Wall audio'
                         : 'Mute Watch Wall audio'
                   }
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all shadow-sm ${
                     activeMuted
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                      : 'bg-amber-500/15 text-amber-200 border-amber-500/35'
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                      : 'bg-amber-500/20 text-amber-200 border-amber-500/40'
                   }`}
                 >
                   {activeMuted ? (
@@ -1357,10 +1402,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                         ? 'Stream is currently floating in Picture-in-Picture window. Click to close PiP and bring back to Stage.'
                         : 'Picture-in-Picture — float this model\'s live stream above other apps and windows'
                     }
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all active:scale-95 ${
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all active:scale-95 shadow-sm ${
                       pipState.isOpen && pipState.username === activeModel.username.toLowerCase()
                         ? 'bg-indigo-600 text-white border-indigo-400 ring-2 ring-indigo-400/50 shadow-glow'
-                        : 'bg-white/[0.04] hover:bg-white/[0.08] text-slate-300 hover:text-white border-white/10'
+                        : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 hover:text-white border-white/15'
                     }`}
                   >
                     <PictureInPicture2 className="w-3.5 h-3.5 text-indigo-300" />
@@ -1380,7 +1425,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   value={activeModel.tierId}
                   onChange={(e) => moveModelToTier(activeModel.id, e.target.value)}
                   title={`Playlist / Tier: ${activeTierName}`}
-                  className="max-w-[130px] bg-white/[0.05] border border-white/10 rounded-lg px-2 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
+                  className="max-w-[130px] studio-input !w-auto text-xs px-2.5 py-1.5 rounded-xl border border-white/15 focus:outline-none focus:border-indigo-400 cursor-pointer"
                 >
                   <option value="inbox">{data.inbox.name}</option>
                   {sortedTiers.map((t) => (
@@ -1393,13 +1438,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 <button
                   type="button"
                   onClick={() => toggleManualLiveStatus(activeModel.username)}
-                  className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-medium border transition-colors ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all shadow-sm ${
                     activeLiveInfo
                       ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                      : 'bg-white/[0.04] text-slate-400 border-white/10 hover:text-white'
+                      : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white border-white/15'
                   }`}
                 >
-                  <Radio className="w-3 h-3" />
+                  <Radio className="w-3.5 h-3.5" />
                   {activeLiveInfo ? 'Live' : 'Mark Live'}
                 </button>
 
@@ -1413,7 +1458,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   type="button"
                   onClick={() => onEditModel(activeModel)}
                   title="Edit notes, tags & heatmap"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 border border-white/10"
+                  className="p-1.5 rounded-xl text-slate-300 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 shadow-sm transition-all"
                 >
                   <Pencil className="w-3.5 h-3.5" />
                 </button>
@@ -1423,10 +1468,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     type="button"
                     onClick={handleNextVisibleModel}
                     title="Jump to next model"
-                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] text-slate-200 border border-white/10"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 hover:text-white border border-white/15 shadow-sm transition-all"
                   >
                     Next
-                    <SkipForward className="w-3 h-3" />
+                    <SkipForward className="w-3.5 h-3.5" />
                   </button>
                 )}
               </>
@@ -1439,7 +1484,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 setSnapshotTick(Date.now());
               }}
               title="Refresh previews / stage"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 border border-white/10"
+              className="p-1.5 rounded-xl text-slate-300 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 shadow-sm transition-all active:scale-95"
             >
               <RefreshCw className="w-3.5 h-3.5" />
             </button>
@@ -1450,14 +1495,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 onClick={() => void refreshLiveFeed(true)}
                 disabled={livePollingState.loading}
                 title="Sync live online models across all watchlists"
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-slate-200 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40 shadow-sm shadow-emerald-500/10 transition-all active:scale-95 disabled:opacity-50"
               >
                 <Radio
                   className={`w-3.5 h-3.5 text-emerald-400 ${
                     livePollingState.loading ? 'animate-spin' : ''
                   }`}
                 />
-                Sync Live
+                <span>Sync Live</span>
               </button>
             )}
           </div>
@@ -1468,17 +1513,17 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           {layoutMode === 'grid' ? (
             <>
               {/* CBExplorer-style Watchlist Grid Toolbar */}
-              <div className="px-4 py-2 border-b border-white/[0.07] bg-[#0B0E15] flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="px-4 py-2 border-b border-white/10 bg-surface/85 backdrop-blur-md flex flex-wrap items-center justify-between gap-2 shrink-0 transition-colors">
                 <div className="flex flex-wrap items-center gap-2">
                   {/* Show Filter: Public Live / All Online / All Models */}
-                  <div className="flex items-center p-0.5 rounded-lg bg-black/40 border border-white/10 text-[11px]">
+                  <div className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5 shadow-sm">
                     <button
                       type="button"
                       onClick={() => setGridShowFilter('public')}
-                      className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                      className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
                         gridShowFilter === 'public'
-                          ? 'bg-emerald-500/25 text-emerald-200'
-                          : 'text-slate-400 hover:text-white'
+                          ? 'bg-emerald-600 text-white font-semibold shadow-sm border border-emerald-400/40 shadow-emerald-600/20'
+                          : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                       }`}
                     >
                       Public Live ({totalPublicLiveCount})
@@ -1486,10 +1531,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setGridShowFilter('online')}
-                      className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                      className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
                         gridShowFilter === 'online'
-                          ? 'bg-indigo-500/25 text-indigo-200'
-                          : 'text-slate-400 hover:text-white'
+                          ? 'bg-emerald-600 text-white font-semibold shadow-sm border border-emerald-400/40 shadow-emerald-600/20'
+                          : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                       }`}
                     >
                       All Online ({totalLiveCount})
@@ -1498,10 +1543,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                       type="button"
                       onClick={() => setGridShowFilter('usually_now')}
                       title="Show models whose 30-day CBExplorer schedule usually matches your current local hour (+/- 1h)"
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded font-medium transition-colors ${
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-colors ${
                         gridShowFilter === 'usually_now'
-                          ? 'bg-sky-500/25 text-sky-200'
-                          : 'text-slate-400 hover:text-white'
+                          ? 'bg-emerald-600 text-white font-semibold shadow-sm border border-emerald-400/40 shadow-emerald-600/20'
+                          : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                       }`}
                     >
                       <Clock className="w-3 h-3" />
@@ -1510,10 +1555,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     <button
                       type="button"
                       onClick={() => setGridShowFilter('all')}
-                      className={`px-2.5 py-1 rounded font-medium transition-colors ${
+                      className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
                         gridShowFilter === 'all'
-                          ? 'bg-white/15 text-white'
-                          : 'text-slate-400 hover:text-white'
+                          ? 'bg-indigo-600 text-white font-semibold shadow-sm border border-indigo-400/40 shadow-indigo-600/20'
+                          : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                       }`}
                     >
                       All Models ({data.models.length})
@@ -1564,10 +1609,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     type="button"
                     onClick={() => setGridMenuOpen((v) => !v)}
                     title="Grid columns, hover preview, schedules & hidden models"
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all shadow-sm ${
                       gridMenuOpen
-                        ? 'bg-indigo-500/20 text-indigo-200 border-indigo-500/40'
-                        : 'bg-white/[0.04] text-slate-300 border-white/10 hover:text-white hover:border-white/20'
+                        ? 'bg-indigo-600 text-white border-indigo-400/40 shadow-indigo-600/20'
+                        : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 hover:text-white border-white/15'
                     }`}
                   >
                     <Sliders className="w-3.5 h-3.5" />
@@ -1583,7 +1628,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                         className="fixed inset-0 z-20"
                         onClick={() => setGridMenuOpen(false)}
                       />
-                      <div className="absolute right-0 top-full mt-1.5 w-64 rounded-xl bg-[#131722] border border-white/15 shadow-2xl p-3 space-y-3 z-30">
+                      <div className="absolute right-0 top-full mt-1.5 w-64 rounded-2xl liquid-glass-card shadow-2xl p-3.5 space-y-3 z-30">
                         <div className="space-y-1.5">
                           <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                             Grid Columns
@@ -1725,7 +1770,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
                   }`}
                 >
-                  {gridCards.map(({ model, live, usuallyNow }) => {
+                  {gridCards.map(({ model, live, review, usuallyNow }) => {
                     const cardTier = tierMap.get(model.tierId);
                     const cardColor = cardTier?.color ?? data.inbox.color;
                     const statusMeta = live
@@ -1825,6 +1870,24 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             ) : (
                               <span className="px-2 py-0.5 rounded-md text-[10px] font-semibold bg-black/75 text-slate-400 border border-white/10">
                                 OFFLINE
+                              </span>
+                            )}
+                            {!live && review.offlineBadge === 'red' && (
+                              <span
+                                title={`Offline for ${review.daysOffline ?? 30}+ days (over 1 month)`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border backdrop-blur-sm bg-rose-500/25 text-rose-200 border-rose-400/40"
+                              >
+                                <Clock className="w-2.5 h-2.5 text-rose-300" />
+                                {review.offlineBadgeLabel ? review.offlineBadgeLabel.toUpperCase() : 'OFFLINE 1MO+'}
+                              </span>
+                            )}
+                            {!live && review.offlineBadge === 'pink' && (
+                              <span
+                                title={`Offline for ${review.daysOffline ?? 14} days (over 2 weeks)`}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border backdrop-blur-sm bg-pink-500/25 text-pink-200 border-pink-400/40"
+                              >
+                                <Clock className="w-2.5 h-2.5 text-pink-300" />
+                                {review.offlineBadgeLabel ? review.offlineBadgeLabel.toUpperCase() : 'OFFLINE 2W+'}
                               </span>
                             )}
                             {usuallyNow.isUsuallyLiveNow && (
@@ -1947,6 +2010,34 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                               <span className="text-xs font-semibold text-white truncate">
                                 {model.displayName || model.username}
                               </span>
+                              {!live && review.offlineBadge === 'red' && (
+                                <span
+                                  title={`Offline for ${review.daysOffline ?? 30}+ days (over 1 month)`}
+                                  className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-rose-500/20 text-rose-200 border-rose-400/35"
+                                >
+                                  Offline 1mo+
+                                </span>
+                              )}
+                              {!live && review.offlineBadge === 'pink' && (
+                                <span
+                                  title={`Offline for ${review.daysOffline ?? 14} days (over 2 weeks)`}
+                                  className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-pink-500/20 text-pink-200 border-pink-400/35"
+                                >
+                                  Offline 2w+
+                                </span>
+                              )}
+                              {usuallyNow.isUsuallyLiveNow && (
+                                <span
+                                  title={usuallyNow.label}
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 ${
+                                    usuallyNow.isExpectedSoon
+                                      ? 'bg-amber-500/20 text-amber-200 border-amber-400/35'
+                                      : 'bg-sky-500/20 text-sky-200 border-sky-400/30'
+                                  }`}
+                                >
+                                  {usuallyNow.badgeText || 'Usual'}
+                                </span>
+                              )}
                             </button>
 
                             <select

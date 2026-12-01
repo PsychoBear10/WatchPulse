@@ -1,15 +1,35 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
+  ArrowRight,
+  Clock,
   ExternalLink,
+  Film,
   FolderOpen,
+  HardDrive,
   Link2,
+  Lock,
   Plus,
+  Radio,
+  ShieldAlert,
+  Sparkles,
   Trash2,
+  Unlock,
 } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
-import { CustomLink, ModelRecord } from '../../types/models';
-import { buildModelUrls, normalizeExternalUrl, sanitizeUsername } from '../../utils/sanitizer';
+import { CustomLink, ModelRecord, VaultOverviewData } from '../../types/models';
+import {
+  computeActivitySummary,
+  getUsuallyLiveNowMeta,
+} from '../../utils/activityStats';
+import { formatRelativeAge, getModelReviewStatus } from '../../utils/review';
+import {
+  buildModelUrls,
+  buildOriginalProfileUrl,
+  normalizeExternalUrl,
+  sanitizeUsername,
+} from '../../utils/sanitizer';
 import { ActivityHeatmap } from '../common/ActivityHeatmap';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
@@ -17,24 +37,44 @@ import { ModalShell } from '../common/ModalShell';
 import { ModelAvatar } from '../common/ModelAvatar';
 import { TagInput } from '../common/TagInput';
 
+function formatCaseBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 interface ModelEditorModalProps {
   model: ModelRecord | null;
   onClose: () => void;
   onRequestDelete: (models: ModelRecord[]) => void;
+  onOpenVaultForModel?: (username: string) => void;
 }
 
 export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   model,
   onClose,
   onRequestDelete,
+  onOpenVaultForModel,
 }) => {
-  const { data, allKnownTags, updateModel, notify } = useAppStore();
+  const {
+    data,
+    allKnownTags,
+    liveRoomsByUsername,
+    activeRecordingsByUsername,
+    updateModel,
+    notify,
+  } = useAppStore();
+
+  const [vaultStats, setVaultStats] = useState<VaultOverviewData | null>(null);
 
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [originalLink, setOriginalLink] = useState('');
   const [tierId, setTierId] = useState('inbox');
   const [cbexplorerAdded, setCbexplorerAdded] = useState(false);
+  const [autoDvr, setAutoDvr] = useState(false);
+  const [thumbnailPinned, setThumbnailPinned] = useState(false);
   const [thumbnail, setThumbnail] = useState('');
   const [notes, setNotes] = useState('');
   const [tags, setTags] = useState<string[]>([]);
@@ -49,9 +89,11 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     if (!model) return;
     setUsername(model.username);
     setDisplayName(model.displayName);
-    setOriginalLink(model.originalLink);
+    setOriginalLink(model.originalLink?.trim() || buildOriginalProfileUrl(model.username));
     setTierId(model.tierId);
     setCbexplorerAdded(model.cbexplorerAdded);
+    setAutoDvr(Boolean(model.autoDvr));
+    setThumbnailPinned(Boolean(model.thumbnailPinned));
     setThumbnail(model.thumbnail);
     setNotes(model.notes);
     setTags(model.tags);
@@ -69,12 +111,76 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     setUsualSchedule(model.manualActivityStats?.usualSchedule ?? '');
     setNewLinkLabel('');
     setNewLinkUrl('');
+    setVaultStats(null);
+    if (desktopBridge.isElectron()) {
+      void desktopBridge
+        .listVaultMedia(model.username)
+        .then(setVaultStats)
+        .catch(() => setVaultStats(null));
+    }
   }, [model]);
 
   const sortedTiers = useMemo(
     () => [...data.tiers].sort((a, b) => a.order - b.order),
     [data.tiers]
   );
+
+  const caseTelemetry = useMemo(() => {
+    if (!model) return null;
+    const uname = model.username.toLowerCase();
+    const currentTier = data.tiers.find((t) => t.id === model.tierId);
+    const liveRoom = liveRoomsByUsername[uname];
+    const activeRec = activeRecordingsByUsername[uname];
+    const activitySummary = computeActivitySummary(model);
+    const usuallyMeta = getUsuallyLiveNowMeta(model);
+    const reviewStatus = getModelReviewStatus(
+      model,
+      currentTier,
+      data.settings.defaultReviewCadenceDays,
+      data.settings.staleOfflineDays,
+      Date.now(),
+      data.settings.reviewSpreadDays ?? 7,
+      undefined,
+      Boolean(liveRoom)
+    );
+    const vaultRecordingsCount = (vaultStats?.recordings ?? []).filter(
+      (r) => !r.isClip
+    ).length;
+    const vaultClipsCount = (vaultStats?.recordings ?? []).filter(
+      (r) => r.isClip
+    ).length;
+    const vaultSnapshotsCount = (vaultStats?.snapshots ?? []).length;
+    const allDates = [
+      ...(vaultStats?.recordings ?? []).map((r) => Date.parse(r.createdAt)),
+      ...(vaultStats?.snapshots ?? []).map((s) => Date.parse(s.createdAt)),
+    ].filter((ms) => Number.isFinite(ms));
+    const latestCaptureAt =
+      allDates.length > 0 ? new Date(Math.max(...allDates)).toISOString() : null;
+
+    return {
+      currentTier,
+      liveRoom,
+      activeRec,
+      activitySummary,
+      usuallyMeta,
+      reviewStatus,
+      vaultRecordingsCount,
+      vaultClipsCount,
+      vaultSnapshotsCount,
+      vaultBytes: vaultStats?.vaultBytesUsed ?? 0,
+      latestCaptureAt,
+      tierAutoDvr: Boolean(currentTier?.autoDvr),
+    };
+  }, [
+    activeRecordingsByUsername,
+    data.settings.defaultReviewCadenceDays,
+    data.settings.reviewSpreadDays,
+    data.settings.staleOfflineDays,
+    data.tiers,
+    liveRoomsByUsername,
+    model,
+    vaultStats,
+  ]);
 
   if (!model) return null;
 
@@ -123,9 +229,11 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       {
         username: cleanPreviewUsername,
         displayName: displayName.trim(),
-        originalLink: originalLink.trim(),
+        originalLink: originalLink.trim() || buildOriginalProfileUrl(cleanPreviewUsername),
         tierId,
         cbexplorerAdded,
+        autoDvr,
+        thumbnailPinned,
         thumbnail: thumbnail.trim(),
         notes,
         tags,
@@ -164,9 +272,9 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     <ModalShell
       open={Boolean(model)}
       onClose={onClose}
-      title={`Edit Model — ${model.displayName || model.username}`}
-      subtitle={`@${cleanPreviewUsername}`}
-      maxWidthClass="max-w-3xl"
+      title={`Model Case File — ${model.displayName || model.username}`}
+      subtitle={`@${cleanPreviewUsername} · ${caseTelemetry?.currentTier?.name ?? data.inbox.name}`}
+      maxWidthClass="max-w-4xl"
       footer={
         <div className="w-full flex items-center justify-between">
           <button
@@ -198,8 +306,8 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       }
     >
       <form id="model-editor-form" onSubmit={handleSave} className="space-y-5">
-        {/* Top Profile Preview + Watchlist Toggle */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-4 rounded-xl bg-black/30 border border-white/[0.08]">
+        {/* Case File Header: Identity, Live State, Quick Switches */}
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 p-4 rounded-2xl bg-black/35 border border-white/[0.08]">
           <div className="flex items-center gap-3.5 min-w-0">
             <ModelAvatar
               username={cleanPreviewUsername}
@@ -208,20 +316,276 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
               size="lg"
             />
             <div className="min-w-0 space-y-1">
-              <div className="text-sm font-semibold text-white truncate">
-                {displayName || cleanPreviewUsername}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-base font-semibold text-white truncate">
+                  {displayName || cleanPreviewUsername}
+                </span>
+                {caseTelemetry?.liveRoom && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/40">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    {(caseTelemetry.liveRoom.currentShow || 'public').toUpperCase()} ·{' '}
+                    {caseTelemetry.liveRoom.numUsers.toLocaleString()} viewers
+                  </span>
+                )}
+                {caseTelemetry?.activeRec && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/25 text-rose-200 border border-rose-400/50 animate-pulse">
+                    ● REC ({Math.floor(caseTelemetry.activeRec.durationSec / 60)}m)
+                  </span>
+                )}
               </div>
-              <div className="text-xs font-mono text-indigo-300 truncate">
-                @{cleanPreviewUsername}
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-indigo-300">
+                <span>@{cleanPreviewUsername}</span>
+                {caseTelemetry?.currentTier && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] bg-white/5 border border-white/10 text-slate-200">
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{ backgroundColor: caseTelemetry.currentTier.color }}
+                    />
+                    {caseTelemetry.currentTier.name}
+                  </span>
+                )}
+                {caseTelemetry?.reviewStatus.offlineBadgeLabel && (
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                      caseTelemetry.reviewStatus.offlineBadge === 'red'
+                        ? 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+                        : 'bg-pink-500/20 text-pink-200 border-pink-400/40'
+                    }`}
+                  >
+                    {caseTelemetry.reviewStatus.offlineBadgeLabel}
+                  </span>
+                )}
               </div>
+              {caseTelemetry?.liveRoom?.roomSubject && (
+                <p className="text-[11px] text-slate-400 truncate max-w-lg">
+                  {caseTelemetry.liveRoom.roomSubject}
+                </p>
+              )}
             </div>
           </div>
 
-          <CbexplorerToggle
-            checked={cbexplorerAdded}
-            onToggle={() => setCbexplorerAdded((v) => !v)}
-          />
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAutoDvr((v) => !v)}
+              title="Automatically record this model with Audio + Video -> MP4 whenever Public Live"
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
+                autoDvr || caseTelemetry?.tierAutoDvr
+                  ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                  : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
+              }`}
+            >
+              <Radio
+                className={`w-3.5 h-3.5 ${
+                  autoDvr || caseTelemetry?.tierAutoDvr ? 'text-rose-400 animate-pulse' : ''
+                }`}
+              />
+              <span>
+                {autoDvr
+                  ? 'Auto-DVR ON'
+                  : caseTelemetry?.tierAutoDvr
+                    ? 'Tier Auto-DVR'
+                    : 'Auto-DVR Off'}
+              </span>
+            </button>
+
+            <CbexplorerToggle
+              checked={cbexplorerAdded}
+              onToggle={() => setCbexplorerAdded((v) => !v)}
+            />
+          </div>
         </div>
+
+        {/* Full Case File Stats Dashboard (All Telemetry — Zero Embedded Media) */}
+        {caseTelemetry && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            {/* 1. Activity & Schedule Analytics */}
+            <div className="p-3.5 rounded-xl bg-black/30 border border-white/[0.08] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-indigo-300 flex items-center gap-1.5">
+                  <Activity className="w-3.5 h-3.5" /> Activity Intelligence
+                </span>
+                {caseTelemetry.usuallyMeta.isUsuallyLiveNow && (
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-sky-500/20 text-sky-200 border border-sky-400/40">
+                    Usually Now ({caseTelemetry.usuallyMeta.confidencePct}%)
+                  </span>
+                )}
+                {!caseTelemetry.usuallyMeta.isUsuallyLiveNow &&
+                  caseTelemetry.usuallyMeta.isExpectedSoon && (
+                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/40">
+                      Expected &lt;1h
+                    </span>
+                  )}
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="p-2 rounded-lg bg-white/[0.03] border border-white/[0.05]">
+                  <div className="text-[10px] text-slate-400">30d Hours</div>
+                  <div className="font-mono font-semibold text-white">
+                    {caseTelemetry.activitySummary.tracked30DayHours.toFixed(1)}h
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-white/[0.03] border border-white/[0.05]">
+                  <div className="text-[10px] text-slate-400">Active Days</div>
+                  <div className="font-mono font-semibold text-white">
+                    {caseTelemetry.activitySummary.activeDaysLast30} / 30d
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-white/[0.03] border border-white/[0.05]">
+                  <div className="text-[10px] text-slate-400">Avg / Active Day</div>
+                  <div className="font-mono font-semibold text-white">
+                    {caseTelemetry.activitySummary.trackedAvgHoursPerDay.toFixed(1)}h
+                  </div>
+                </div>
+                <div className="p-2 rounded-lg bg-white/[0.03] border border-white/[0.05]">
+                  <div className="text-[10px] text-slate-400">Peak Window</div>
+                  <div className="font-mono font-semibold text-emerald-300 truncate">
+                    {caseTelemetry.activitySummary.peakWindowLabel || 'N/A'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 2. Lifecycle, Offline & Review Retention */}
+            <div className="p-3.5 rounded-xl bg-black/30 border border-white/[0.08] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5" /> Lifecycle &amp; Retention
+                </span>
+                {caseTelemetry.reviewStatus.isDueForReview && (
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/40">
+                    Review Due
+                  </span>
+                )}
+              </div>
+              <div className="space-y-1.5 text-[11px]">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Added to Studio:</span>
+                  <span className="font-mono text-slate-200">
+                    {new Date(model.createdAt).toLocaleDateString()} (
+                    {formatRelativeAge(model.createdAt)})
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Last Seen Live:</span>
+                  <span className="font-mono text-slate-200">
+                    {model.lastSeenLiveAt
+                      ? formatRelativeAge(model.lastSeenLiveAt)
+                      : 'Never recorded live'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Auto-Demote (30d):</span>
+                  <span className="font-mono text-slate-200 flex items-center gap-1">
+                    {caseTelemetry.liveRoom ? (
+                      <span className="text-emerald-300">Live Now</span>
+                    ) : caseTelemetry.reviewStatus.daysOffline !== null ? (
+                      caseTelemetry.reviewStatus.daysOffline >=
+                      (data.settings.staleOfflineDays || 30) ? (
+                        <span className="text-rose-300 inline-flex items-center gap-1">
+                          <ShieldAlert className="w-3 h-3" /> Demotion Due
+                        </span>
+                      ) : (
+                        `${Math.max(
+                          0,
+                          (data.settings.staleOfflineDays || 30) -
+                            caseTelemetry.reviewStatus.daysOffline
+                        )}d left`
+                      )
+                    ) : (
+                      'Tracking'
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Review Cycle:</span>
+                  <span className="font-mono text-slate-200">
+                    {caseTelemetry.reviewStatus.effectiveCadenceDays > 0
+                      ? `${caseTelemetry.reviewStatus.daysSinceReview}d / ${caseTelemetry.reviewStatus.effectiveCadenceDays}d`
+                      : 'Exempt'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-400">Last Synced:</span>
+                  <span className="font-mono text-slate-200">
+                    {model.activitySyncedAt
+                      ? formatRelativeAge(model.activitySyncedAt)
+                      : 'Not synced'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. Vault Media Summary (Stats Only + Go To Vault Button) */}
+            <div className="p-3.5 rounded-xl bg-indigo-950/20 border border-indigo-400/25 flex flex-col justify-between gap-2.5">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-indigo-200 flex items-center gap-1.5">
+                    <HardDrive className="w-3.5 h-3.5 text-indigo-400" /> Vault Summary
+                  </span>
+                  <span className="text-[10px] font-mono text-indigo-200 px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-400/30">
+                    {formatCaseBytes(caseTelemetry.vaultBytes)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5 text-center">
+                  <div className="p-1.5 rounded-lg bg-black/30 border border-white/10">
+                    <div className="text-xs font-bold font-mono text-white">
+                      {caseTelemetry.vaultRecordingsCount}
+                    </div>
+                    <div className="text-[9px] text-slate-400">Recordings</div>
+                  </div>
+                  <div className="p-1.5 rounded-lg bg-black/30 border border-white/10">
+                    <div className="text-xs font-bold font-mono text-white">
+                      {caseTelemetry.vaultClipsCount}
+                    </div>
+                    <div className="text-[9px] text-slate-400">Clips</div>
+                  </div>
+                  <div className="p-1.5 rounded-lg bg-black/30 border border-white/10">
+                    <div className="text-xs font-bold font-mono text-white">
+                      {caseTelemetry.vaultSnapshotsCount}
+                    </div>
+                    <div className="text-[9px] text-slate-400">Snapshots</div>
+                  </div>
+                </div>
+
+                <div className="text-[10px] text-slate-400 flex justify-between">
+                  <span>Latest Capture:</span>
+                  <span className="font-mono text-slate-200">
+                    {caseTelemetry.latestCaptureAt
+                      ? formatRelativeAge(caseTelemetry.latestCaptureAt)
+                      : 'None yet'}
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-400 flex justify-between">
+                  <span>Thumbnail Mode:</span>
+                  <span className="font-mono text-emerald-300 flex items-center gap-1">
+                    {thumbnailPinned ? (
+                      <>
+                        <Lock className="w-2.5 h-2.5" /> Pinned Primary
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-2.5 h-2.5" /> Auto-Thumbnail
+                      </>
+                    )}
+                  </span>
+                </div>
+              </div>
+
+              {onOpenVaultForModel && (
+                <button
+                  type="button"
+                  onClick={() => onOpenVaultForModel(cleanPreviewUsername)}
+                  className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-md flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Film className="w-3.5 h-3.5" />
+                  <span>Open Model Media Vault</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Core Fields */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -303,6 +667,23 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
             >
               <FolderOpen className="w-3.5 h-3.5" />
               Browse Image...
+            </button>
+            <button
+              type="button"
+              onClick={() => setThumbnailPinned((v) => !v)}
+              title={
+                thumbnailPinned
+                  ? 'Primary thumbnail is pinned (Auto-Thumbnailer will not overwrite it)'
+                  : 'Pin current thumbnail so Auto-Thumbnailer never replaces it'
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border shrink-0 transition-colors ${
+                thumbnailPinned
+                  ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                  : 'bg-white/[0.06] border-white/10 text-slate-300 hover:text-white'
+              }`}
+            >
+              {thumbnailPinned ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+              <span>{thumbnailPinned ? 'Pinned' : 'Auto-Thumb'}</span>
             </button>
             {thumbnail && (
               <button

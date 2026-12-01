@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import {
   buildLivePreviewUrl,
   buildModelUrls,
+  buildOriginalProfileUrl,
   sanitizeUsername,
 } from '../src/utils/sanitizer';
 import { parseImportInput } from '../src/utils/csvImporter';
@@ -84,6 +85,13 @@ test('buildModelUrls builds CBHours, CBExplorer, and ArchiveBate URLs accurately
   assert.equal(trailingUnderscoreUrls.archivebate, 'https://archivebate.com/profile/yvie_');
 });
 
+test('buildOriginalProfileUrl builds canonical Chaturbate profile URLs from username or handles', () => {
+  assert.equal(buildOriginalProfileUrl('victoriahouston'), 'https://chaturbate.com/victoriahouston/');
+  assert.equal(buildOriginalProfileUrl('@_bamby_baby_'), 'https://chaturbate.com/_bamby_baby_/');
+  assert.equal(buildOriginalProfileUrl('https://chaturbate.com/seduza_hyun/'), 'https://chaturbate.com/seduza_hyun/');
+  assert.equal(buildOriginalProfileUrl(''), '');
+});
+
 test('parseImportInput parses headered CSVs, plain lists, and detects duplicates', () => {
   const existing: ModelRecord[] = [
     {
@@ -125,6 +133,8 @@ test('parseImportInput parses headered CSVs, plain lists, and detects duplicates
     plainRes.candidates.map((c) => c.username),
     ['alpha_model', 'beta_model']
   );
+  assert.equal(plainRes.candidates[0].originalLink, 'https://chaturbate.com/alpha_model/');
+  assert.equal(plainRes.candidates[1].originalLink, 'https://archivebate.com/profile/beta_model');
 });
 
 test('exporter generates enriched CSV and grouped text summary', () => {
@@ -823,6 +833,8 @@ test('v2.05 sanitizeAppData & sanitizeClientAppData harden malformed inputs', ()
 
     assert.equal(cleaned.models.length, 2);
     assert.equal(cleaned.models[0].username, 'alpha_cam');
+    assert.equal(cleaned.models[0].originalLink, 'https://chaturbate.com/alpha_cam/');
+    assert.equal(cleaned.models[1].originalLink, 'https://chaturbate.com/beta_cam/');
     assert.equal(cleaned.models[0].tierId, 'inbox');
     assert.notEqual(cleaned.models[0].createdAt, 'not-a-date');
     assert.deepEqual(cleaned.models[0].presenceHours, { '2026-11-10T10': 2 });
@@ -2018,4 +2030,92 @@ test('Offline status badges (Pink 2w+, Red 1mo+) and auto-demotion to unsorted l
   const liveDemotion = autoDemoteStaleOfflineModels(allModelsList, 30, nowMs, liveRooms);
   assert.equal(liveDemotion.demotedCount, 0);
   assert.equal(liveDemotion.models.find((m) => m.id === 'm_35d')?.tierId, 't_favs');
+});
+
+test('v4.0 Auto-DVR guardrails, Smart Auto-Thumbnailer timings, and Tray settings sanitize & clamp accurately', () => {
+  const raw = {
+    tiers: [
+      { id: 't1', name: 'P1', color: '#F43F5E', hotkey: '1', order: 0, autoDvr: true },
+    ],
+    models: [
+      {
+        id: 'm1',
+        username: 'dvr_star',
+        tierId: 't1',
+        autoDvr: true,
+        thumbnailPinned: true,
+        thumbnail: 'local-media://vault?path=D%3A%5CVault%5Cdvr_star%5Csnapshots%5Cs1.jpg',
+      },
+    ],
+    settings: {
+      tray: {
+        minimizeToTray: false,
+        closeToTray: true,
+        launchOnStartup: true,
+        startMinimizedInTray: true,
+      },
+      dvr: {
+        enabled: true,
+        vaultFolder: '  D:\\WatchPulse Vault  ',
+        maxConcurrentRecordings: 99,
+        maxVaultSizeGb: -10,
+        minFreeDiskSpaceGb: 0,
+        diskCapPolicy: 'prune_oldest',
+        qualityCap: 'invalid_res',
+        splitSegmentMinutes: 60,
+        minValidDurationSec: 45,
+        reconnectGraceSec: 120,
+        recordPublicOnly: true,
+      },
+      snapshots: {
+        enabled: true,
+        scope: 'tiers',
+        targetTierIds: ['t1', 42, 'inbox'],
+        initialDelaySec: 20, // should clamp up to minimum 90s
+        intervalMin: 1, // should clamp up to minimum 5m
+        maxSnapshotsPerModel: 80,
+        autoSelectPrimaryThumbnail: true,
+        generateDvrStoryboards: true,
+      },
+    },
+  };
+
+  for (const cleaned of [sanitizeAppData(raw), sanitizeClientAppData(raw)]) {
+    assert.equal(cleaned.tiers[0].autoDvr, true);
+    assert.equal(cleaned.models[0].autoDvr, true);
+    assert.equal(cleaned.models[0].thumbnailPinned, true);
+    assert.equal(
+      resolveMediaSrc(cleaned.models[0].thumbnail),
+      'local-media://vault?path=D%3A%5CVault%5Cdvr_star%5Csnapshots%5Cs1.jpg'
+    );
+
+    assert.equal(cleaned.settings.tray?.minimizeToTray, false);
+    assert.equal(cleaned.settings.tray?.closeToTray, true);
+    assert.equal(cleaned.settings.tray?.launchOnStartup, true);
+    assert.equal(cleaned.settings.tray?.startMinimizedInTray, true);
+
+    assert.equal(cleaned.settings.dvr?.enabled, true);
+    assert.equal(cleaned.settings.dvr?.vaultFolder, 'D:\\WatchPulse Vault');
+    assert.equal(cleaned.settings.dvr?.maxConcurrentRecordings, 10);
+    assert.equal(cleaned.settings.dvr?.maxVaultSizeGb, 150);
+    assert.equal(cleaned.settings.dvr?.minFreeDiskSpaceGb, 15);
+    assert.equal(cleaned.settings.dvr?.diskCapPolicy, 'prune_oldest');
+    assert.equal(cleaned.settings.dvr?.qualityCap, '1080p');
+    assert.equal(cleaned.settings.dvr?.splitSegmentMinutes, 60);
+    assert.equal(cleaned.settings.dvr?.minValidDurationSec, 45);
+    assert.equal(cleaned.settings.dvr?.reconnectGraceSec, 120);
+
+    assert.equal(cleaned.settings.snapshots?.scope, 'tiers');
+    assert.deepEqual(cleaned.settings.snapshots?.targetTierIds, ['t1', 'inbox']);
+    assert.equal(cleaned.settings.snapshots?.initialDelaySec, 90);
+    assert.equal(cleaned.settings.snapshots?.intervalMin, 5);
+    assert.equal(cleaned.settings.snapshots?.maxSnapshotsPerModel, 80);
+  }
+
+  // Clamp high initialDelaySec above 240s down to 240s
+  const highDelay = sanitizeClientAppData({
+    settings: { snapshots: { initialDelaySec: 999, intervalMin: 60 } },
+  });
+  assert.equal(highDelay.settings.snapshots?.initialDelaySec, 240);
+  assert.equal(highDelay.settings.snapshots?.intervalMin, 60);
 });

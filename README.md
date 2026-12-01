@@ -1,13 +1,13 @@
 # WatchPulse ⚡
-### The Private, Keyboard-First Chaturbate Cam Monitor & Watchlist Studio
+### The Private, Keyboard-First Chaturbate Cam Monitor, Auto-DVR & Watchlist Studio
 
 [![License: CC0-1.0](https://img.shields.io/badge/License-CC0_1.0-lightgrey.svg)](https://creativecommons.org/publicdomain/zero/1.0/)
-[![Latest Release](https://img.shields.io/badge/Release-v3.0.9-brightgreen.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
+[![Latest Release](https://img.shields.io/badge/Release-v4.0.1-brightgreen.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows-blue.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
 
-> **WatchPulse** is a fast, clean, and completely private Windows desktop application designed to track your favorite Chaturbate models, preview streams silently, see who's live in real-time, and organize models into custom playlists with easy hotkeys and drag-and-drop boards.
+> **WatchPulse** is a fast, clean, and completely private Windows desktop application designed to track your favorite Chaturbate models, record live streams automatically in the background (Auto-DVR), preview cams silently, manage recordings in a built-in Local Vault, and organize models into custom playlists with easy hotkeys and drag-and-drop boards.
 >
-> 🔒 **100% Offline & Private:** No accounts, no sign-ins, and no cloud tracking. All your watchlists and settings are stored locally on your own computer.
+> 🔒 **100% Offline & Private:** No accounts, no sign-ins, and no cloud tracking. All your watchlists, recordings, snapshots, and settings are stored locally on your own computer.
 
 ---
 
@@ -15,10 +15,10 @@
 
 Getting started takes less than a minute:
 
-1. Go to the **[Latest Release (v3.0.9)](https://github.com/PsychoBear10/WatchPulse/releases/latest)**.
+1. Go to the **[Latest Release (v4.0.1)](https://github.com/PsychoBear10/WatchPulse/releases/latest)**.
 2. Download your preferred version:
-   - **`WatchPulse-3.0.9-Setup.exe`** *(Recommended)* — Quick installer that creates a desktop shortcut, remembers window position, and keeps your data intact across updates.
-   - **`WatchPulse-3.0.9-Portable.exe`** — Portable version. Just double-click to run without installing anything.
+   - **`WatchPulse-4.0.1-Setup.exe`** *(Recommended)* — Quick installer that creates a desktop shortcut, remembers window position, and keeps your data intact across updates.
+   - **`WatchPulse-4.0.1-Portable.exe`** — Portable version. Just double-click to run without installing anything.
 3. Open the app, paste a few model usernames or profile links, and you're ready to go!
 
 ---
@@ -29,28 +29,39 @@ Getting started takes less than a minute:
 - **100% Accurate Status Polling:** Direct integration with Chaturbate's native roomlist API plus automated direct verification so you never miss when a saved model goes live.
 - **Multi-Stream Watch Wall:** View multiple active live streams side-by-side in a clean multi-stream grid with hardware-safe GPU decoder protections.
 - **Auto-Drop Offline:** Automatically clears tiles when a stream ends so your wall only shows active cams.
-- **Live Room Topics & Stats:** View current room topics, viewer counts, and status indicators without opening browser tabs.
+- **Muted, Fast Stream Previews:** Click any model to open a silent, isolated live preview stage without ads or accidentally blasting audio.
 
-### 🎧 Muted, Fast Stream Previews
-- Click any model to open a silent, isolated live preview window.
-- Check out streams without ads, video clutter, or accidentally blasting audio.
+### 🎥 Crash-Safe Auto-DVR (Set & Forget Recording)
+- **Full Audio + Video Background Capture:** Automatically records favorite models the moment they go live—even when preview tiles are muted or WatchPulse is minimized.
+- **Power-Failure Safe:** Records into crash-safe `.ts` staging files and losslessly converts finished streams into fast-seeking `.mp4` videos (with automatic startup recovery if power cuts out).
+- **Per-Model & Tier Rules + Guardrails:** Toggle Auto-DVR per model or across entire tiers, with built-in limits for max concurrent recordings, quality caps (`Source` / `1080p` / `720p` / `480p`), Vault GB caps, and free disk space safety floors.
 
-### 🗂️ Rapid Sorting & Custom Playlists (Triage Deck)
-- **Keyboard Flashcard Sorting:** Quickly cycle through models like a deck of cards. Press a single key on your keyboard to send them to custom playlists (e.g., `1` for Favorites, `2` for VIP, `3` for Casual).
-- **Kanban Board:** View and manage your models visually by dragging and dropping them between customizable playlist columns.
-- **Smart Re-Sort Reminders:** Set reminders (e.g. every 14 days) so you can periodically check back on models and keep your lists fresh. Review queues are smoothly spread out day-by-day so you never get overwhelmed.
-- **Inactive & Stale Badges:** Automatic pink **`2w+`** badges for models inactive for 2+ weeks, and red **`1mo+`** badges for 30+ days inactive with auto-demotion to the unsorted Inbox. Filter by inactive models with one click.
+### 🎞️ Local Vault & Lossless Clip Trimmer
+- **Model-First Media Directory (`Ctrl + 5`):** Browse big liquid-glass cards for every model showing hero thumbnails, storage size, `Rec · Clips · Snaps` counts, and pulsing `● REC` indicators.
+- **Per-Model Media Workspace:** Click any model to jump straight into her dedicated **Recordings**, **Clips**, and **Snapshots** tabs.
+- **Hover-to-Scrub & Built-In Clip Editor:** Preview 6-frame storyboards on hover, jump to viewer spikes or manual bookmarks, step frame-by-frame, and export lossless `[In / Out]` MP4 highlight clips.
+
+### 📸 Hands-Free Smart Auto-Thumbnailer
+- **Automatic Snapshots:** Periodically captures clean preview snapshots whenever models go Public Live (skipping connecting/intro screens) and automatically sets fresh card avatars—or lock your favorite image with 1-click **Primary Thumbnail Pinning**.
+
+### 📋 Full Model Case File & Rapid Sorting
+- **Model Telemetry Case File:** View a model's live room status, 30-day broadcast hours, active days, peak streaming window, confidence predictions, lifecycle/retention countdowns, and Vault storage summary—all cleanly in one profile view.
+- **Keyboard Flashcard Sorting (Triage Deck):** Cycle through models like a deck of cards and press a single key to sort them into custom playlists.
+- **Visual Kanban Board & Master Grid:** Drag and drop models between playlist columns or search/bulk-edit everything in the Data Grid.
+- **Smart Re-Sort & Inactive Badges:** Spreads periodic re-sort reminders evenly day-by-day, marks 14+ day inactive models with pink **`2w+`** badges, and auto-demotes 30+ day inactive **`1mo+`** models to your Inbox.
+
+### 🖥️ Windows System Tray & Silent Startup
+- **Background Tray Daemon:** Minimizing hides WatchPulse cleanly into the Windows System Tray while keeping Auto-DVR, live polling, and Auto-Thumbnailer running at full speed.
+- **Optional Silent Boot Start:** Launch automatically in the background (`--tray-boot`) when Windows starts.
 
 ### 📊 Peak Hours Schedule Matrix & Smart Forecasts
-- **7×24 Broadcast Heatmap:** Interactive matrix showing aggregated 30-day broadcast volume and density across every hour of the week to pinpoint when your favorites stream most.
+- **7×24 Broadcast Heatmap (`Ctrl + M`):** Interactive matrix showing aggregated 30-day broadcast volume and density across every hour of the week to pinpoint when your favorites stream most.
 - **"Usual" Window Badges:** Shows live confidence badges (e.g., **"Usual · 85%"**) when a model is currently within their typical streaming hours.
 
 ### 🎨 Apple-Style Liquid Glass & Organic Mesh Aura
-- **Liquid Glass Aesthetic:** Sleek frosted acrylic panels with 28px blur, smooth squircle corners, and ambient specular depth. Stacking context isolation prevents aura bleed-through into headers.
-- **Live Organic Mesh Aura:** Subtle, GPU-accelerated atmospheric background orbs that gently morph with 0% CPU impact.
-- **High-Contrast Control Ribbon:** Segmented pill controls for Watchlist Grid, Watch Wall, and Stage with crisp theme-adaptive dropdowns.
+- **Liquid Glass Aesthetic:** Sleek frosted acrylic panels with 28px blur, smooth squircle corners, and GPU-accelerated ambient background orbs with 0% CPU impact.
 - **Apple iMac-Style Window Chrome:** Authentic traffic light window controls (🔴 Close, 🟡 Minimize, 🟢 Maximize) with automatic window position & size memory across launches.
-- **Three Themes:** Switch with one click between **Dark** (Midnight Obsidian), **Grey** (Space Gray Studio), or **Light** (Ice Glass) with high-contrast text.
+- **Three Themes:** Switch with one click between **Dark** (Midnight Obsidian), **Grey** (Space Gray Studio), or **Light** (Ice Glass).
 
 ---
 
@@ -61,7 +72,11 @@ Getting started takes less than a minute:
 | `Ctrl + 1` | Switch to **Live Monitor** (Grid, Watch Wall & Stage) |
 | `Ctrl + 2` | Switch to **Triage Deck** (Rapid Hotkey Sorter) |
 | `Ctrl + 3` | Switch to **Visual Board** (Drag-and-Drop Kanban) |
-| `Ctrl + 4` | Open **Silent Live Preview** |
+| `Ctrl + 4` | Switch to **Master Data Grid** |
+| `Ctrl + 5` | Switch to **Local Vault** (Recordings, Clips & Snapshots) |
+| `Ctrl + M` | Toggle **Peak Hours Schedule Matrix** |
+| `Ctrl + T` | Open **Tier & Playlist Manager** |
+| `Ctrl + I` / `Ctrl + E` | **Import** / **Export** watchlists |
 | `Ctrl + F` or `/` | Quick search models anywhere on the Kanban board |
 | `Space` | Skip to next model in Triage Deck |
 | `Z` or `Backspace` | Undo last sort action |
@@ -75,6 +90,7 @@ If you want to modify WatchPulse or run it directly from source code:
 ### Requirements
 - **Node.js** (v20 or newer recommended)
 - **npm**
+- **FFmpeg** *(optional for development; auto-detected or configurable in Settings for Auto-DVR & Clip Trimming)*
 
 ### Quick Setup
 

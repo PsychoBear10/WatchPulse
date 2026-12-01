@@ -7,15 +7,24 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { createDefaultAppData, desktopBridge } from '../services/bridge';
 import {
+  DEFAULT_DVR_SETTINGS,
+  DEFAULT_SNAPSHOT_SETTINGS,
+  DEFAULT_TRAY_SETTINGS,
+  createDefaultAppData,
+  desktopBridge,
+} from '../services/bridge';
+import {
+  ActiveRecordingStatus,
   AppData,
   AppInfo,
   AppSettings,
+  DvrStatusSnapshot,
   ImportCandidate,
   InboxConfig,
   LiveRoomInfo,
   ModelRecord,
+  SnapshotCapturedEvent,
   ThemeMode,
   TierDefinition,
   ToastNotice,
@@ -33,7 +42,7 @@ import {
 } from '../utils/appDataSanitizer';
 import { autoDemoteStaleOfflineModels } from '../utils/review';
 import { buildFeedPageUrl, extractRoomsFromPayload } from '../utils/liveFeed';
-import { sanitizeUsername } from '../utils/sanitizer';
+import { buildOriginalProfileUrl, isLikelyUrl, normalizeExternalUrl, sanitizeUsername } from '../utils/sanitizer';
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -185,6 +194,22 @@ interface AppContextValue {
   setThemeMode: (mode: ThemeMode) => void;
   restoreBackupData: (rawData: AppData) => void;
   loadDemoModels: () => number;
+
+  // v4.0 DVR, Vault & Smart Snapshot controls
+  dvrStatus: DvrStatusSnapshot | null;
+  activeRecordingsByUsername: Record<string, ActiveRecordingStatus>;
+  toggleModelAutoDvr: (modelId: string) => void;
+  toggleTierAutoDvr: (tierId: string) => void;
+  setModelPrimaryThumbnail: (modelId: string, mediaUrl: string, pin?: boolean) => void;
+  unpinModelPrimaryThumbnail: (modelId: string) => void;
+  startManualRecording: (username: string) => Promise<void>;
+  stopRecording: (username: string) => Promise<void>;
+  toggleDvrPaused: () => Promise<void>;
+  addLiveBookmark: (username: string, label?: string) => Promise<void>;
+  captureStreamSnapshot: (
+    username: string,
+    dataUrl?: string
+  ) => Promise<SnapshotCapturedEvent | null>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -268,6 +293,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     totalMatched: 0,
     totalFeedRooms: 0,
   });
+  const [dvrStatus, setDvrStatus] = useState<DvrStatusSnapshot | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
   const savedBadgeTimerRef = useRef<number | null>(null);
@@ -597,7 +623,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             nextModels[existingIdx] = {
               ...existing,
               displayName: cand.displayName || existing.displayName,
-              originalLink: cand.originalLink || existing.originalLink,
+              originalLink: cand.originalLink || existing.originalLink || buildOriginalProfileUrl(cleanUsername),
               tierId: hasExplicitTierHint ? resolvedTierId : existing.tierId,
               notes: nextNotes,
               tags: mergedTags,
@@ -643,7 +669,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             const restoredRecord: ModelRecord = {
               ...cleanModel,
               displayName: cand.displayName || trashedExisting.displayName,
-              originalLink: cand.originalLink || trashedExisting.originalLink,
+              originalLink: cand.originalLink || trashedExisting.originalLink || buildOriginalProfileUrl(cleanUsername),
               tierId: hasExplicitTierHint ? resolvedTierId : (cleanModel.tierId || resolvedTierId),
               order: maxOrder,
               notes: nextNotes,
@@ -665,7 +691,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             id: makeId('mdl'),
             username: cleanUsername,
             displayName: cand.displayName,
-            originalLink: cand.originalLink,
+            originalLink: cand.originalLink || buildOriginalProfileUrl(cleanUsername),
             tierId: resolvedTierId,
             order: maxOrder,
             cbexplorerAdded: cand.cbexplorerAdded,
@@ -735,9 +761,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         displayName: input.displayName?.trim() ?? '',
         originalLink:
           input.originalLink?.trim() ||
-          (/^https?:\/\//i.test(input.rawUsernameOrUrl.trim())
-            ? input.rawUsernameOrUrl.trim()
-            : ''),
+          (isLikelyUrl(input.rawUsernameOrUrl.trim())
+            ? normalizeExternalUrl(input.rawUsernameOrUrl.trim())
+            : buildOriginalProfileUrl(cleanUsername)),
         tierId: input.tierId || 'inbox',
         order: maxOrder + 1,
         cbexplorerAdded: Boolean(input.cbexplorerAdded),
@@ -1941,6 +1967,217 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     return () => window.clearInterval(timer);
   }, [commitData, data.models.length, isLoaded, liveRoomsByUsername, notify]);
 
+  // v4.0 Sync live state, DVR guardrails, Tray config & Auto-Snapshot rules to Electron
+  useEffect(() => {
+    if (!isLoaded || !desktopBridge.isElectron()) return;
+    const payload = {
+      models: data.models.map((m) => ({
+        id: m.id,
+        username: m.username,
+        tierId: m.tierId,
+        autoDvr: m.autoDvr,
+        thumbnailPinned: m.thumbnailPinned,
+        thumbnail: m.thumbnail,
+      })),
+      tiers: data.tiers.map((t) => ({
+        id: t.id,
+        name: t.name,
+        order: t.order,
+        autoDvr: t.autoDvr,
+      })),
+      settings: {
+        dvr: data.settings.dvr ?? DEFAULT_DVR_SETTINGS,
+        snapshots: data.settings.snapshots ?? DEFAULT_SNAPSHOT_SETTINGS,
+        tray: data.settings.tray ?? DEFAULT_TRAY_SETTINGS,
+      },
+      liveRooms: liveRoomsByUsername,
+    };
+    void desktopBridge.syncDvrState(payload).then((status) => {
+      if (status) setDvrStatus(status);
+    });
+  }, [data.models, data.settings.dvr, data.settings.snapshots, data.settings.tray, data.tiers, isLoaded, liveRoomsByUsername]);
+
+  // Listen to Electron DVR/Snapshot/Recovery events
+  useEffect(() => {
+    if (!desktopBridge.isElectron()) return;
+    void desktopBridge.getDvrStatus().then((status) => {
+      if (status) setDvrStatus(status);
+    });
+
+    const unsubStatus = desktopBridge.onDvrStatusChanged((status) => {
+      setDvrStatus(status);
+    });
+
+    const unsubFinished = desktopBridge.onRecordingFinished((evt) => {
+      if (evt.error) {
+        notify(`DVR warning (@${evt.username}): ${evt.error}`, 'error');
+      } else if (evt.item) {
+        const audioTag = evt.item.hasAudio ? 'Audio + Video' : 'Video';
+        const prefix = evt.recovered ? 'Recovered MP4' : 'Saved MP4';
+        notify(`${prefix} for @${evt.username} (${audioTag})`, 'success');
+      }
+    });
+
+    const unsubSnap = desktopBridge.onSnapshotCaptured((evt) => {
+      if (evt.autoSetPrimary) {
+        commitData((prev) => ({
+          ...prev,
+          models: prev.models.map((m) =>
+            m.username.toLowerCase() === evt.username.toLowerCase() &&
+            !m.thumbnailPinned
+              ? { ...m, thumbnail: evt.item.mediaUrl }
+              : m
+          ),
+        }));
+      }
+    });
+
+    const unsubRecovery = desktopBridge.onRecoveryNotice((msg) => {
+      notify(msg, 'info');
+    });
+
+    return () => {
+      unsubStatus();
+      unsubFinished();
+      unsubSnap();
+      unsubRecovery();
+    };
+  }, [commitData, notify]);
+
+  const toggleModelAutoDvr = useCallback(
+    (modelId: string) => {
+      commitData((prev) => ({
+        ...prev,
+        models: prev.models.map((m) =>
+          m.id === modelId
+            ? { ...m, autoDvr: !m.autoDvr, updatedAt: new Date().toISOString() }
+            : m
+        ),
+      }));
+    },
+    [commitData]
+  );
+
+  const toggleTierAutoDvr = useCallback(
+    (tierId: string) => {
+      commitData((prev) => ({
+        ...prev,
+        tiers: prev.tiers.map((t) =>
+          t.id === tierId ? { ...t, autoDvr: !t.autoDvr } : t
+        ),
+      }));
+    },
+    [commitData]
+  );
+
+  const setModelPrimaryThumbnail = useCallback(
+    (modelId: string, mediaUrl: string, pin = true) => {
+      commitData(
+        (prev) => ({
+          ...prev,
+          models: prev.models.map((m) =>
+            m.id === modelId
+              ? {
+                  ...m,
+                  thumbnail: mediaUrl,
+                  thumbnailPinned: pin,
+                  updatedAt: new Date().toISOString(),
+                }
+              : m
+          ),
+        }),
+        pin ? 'Pin Primary Thumbnail' : undefined
+      );
+      if (pin) {
+        notify('Primary thumbnail pinned (auto-thumbnailer will preserve it).', 'success');
+      }
+    },
+    [commitData, notify]
+  );
+
+  const unpinModelPrimaryThumbnail = useCallback(
+    (modelId: string) => {
+      commitData((prev) => ({
+        ...prev,
+        models: prev.models.map((m) =>
+          m.id === modelId
+            ? { ...m, thumbnailPinned: false, updatedAt: new Date().toISOString() }
+            : m
+        ),
+      }));
+      notify('Unpinned primary thumbnail — Auto-Thumbnailer resumed.', 'info');
+    },
+    [commitData, notify]
+  );
+
+  const startManualRecording = useCallback(
+    async (username: string) => {
+      const res = await desktopBridge.startRecording(username);
+      if (!res.ok) {
+        notify(res.error || `Could not start recording @${username}`, 'error');
+      } else {
+        notify(`Started recording @${username} (Audio + Video -> MP4)`, 'success');
+      }
+    },
+    [notify]
+  );
+
+  const stopRecording = useCallback(
+    async (username: string) => {
+      const ok = await desktopBridge.stopRecording(username);
+      if (ok) {
+        notify(`Stopping & converting @${username} recording to MP4...`, 'info');
+      }
+    },
+    [notify]
+  );
+
+  const toggleDvrPaused = useCallback(async () => {
+    const nextPaused = !(dvrStatus?.pausedManually ?? false);
+    await desktopBridge.setDvrPaused(nextPaused);
+    notify(
+      nextPaused ? 'Auto-DVR paused (background watch continues).' : 'Auto-DVR resumed.',
+      'info'
+    );
+  }, [dvrStatus?.pausedManually, notify]);
+
+  const addLiveBookmark = useCallback(
+    async (username: string, label?: string) => {
+      const ok = await desktopBridge.addLiveBookmark(username, label);
+      if (ok) {
+        notify(`Bookmarked moment on @${username} recording.`, 'success');
+      } else {
+        notify(`Start recording @${username} first to drop live chapter markers.`, 'warning');
+      }
+    },
+    [notify]
+  );
+
+  const captureStreamSnapshot = useCallback(
+    async (username: string, dataUrl?: string) => {
+      const evt = await desktopBridge.captureSnapshotNow({
+        username,
+        dataUrl,
+        source: 'manual',
+      });
+      if (evt) {
+        notify(`Saved snapshot for @${username} to Vault.`, 'success');
+      } else {
+        notify(`Could not capture snapshot for @${username}.`, 'error');
+      }
+      return evt;
+    },
+    [notify]
+  );
+
+  const activeRecordingsByUsername = useMemo(() => {
+    const map: Record<string, ActiveRecordingStatus> = {};
+    for (const rec of dvrStatus?.active ?? []) {
+      map[rec.username.toLowerCase()] = rec;
+    }
+    return map;
+  }, [dvrStatus]);
+
   const allKnownTags = useMemo(() => {
     const set = new Set<string>();
     for (const model of data.models) {
@@ -1998,6 +2235,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       setThemeMode,
       restoreBackupData,
       loadDemoModels,
+      dvrStatus,
+      activeRecordingsByUsername,
+      toggleModelAutoDvr,
+      toggleTierAutoDvr,
+      setModelPrimaryThumbnail,
+      unpinModelPrimaryThumbnail,
+      startManualRecording,
+      stopRecording,
+      toggleDvrPaused,
+      addLiveBookmark,
+      captureStreamSnapshot,
     }),
     [
       data,
@@ -2043,6 +2291,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       setThemeMode,
       restoreBackupData,
       loadDemoModels,
+      dvrStatus,
+      activeRecordingsByUsername,
+      toggleModelAutoDvr,
+      toggleTierAutoDvr,
+      setModelPrimaryThumbnail,
+      unpinModelPrimaryThumbnail,
+      startManualRecording,
+      stopRecording,
+      toggleDvrPaused,
+      addLiveBookmark,
+      captureStreamSnapshot,
     ]
   );
 

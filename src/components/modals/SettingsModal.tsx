@@ -1,17 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Camera,
   CheckCircle2,
   CircleDot,
   Code2,
+  Film,
   FolderOpen,
   HardDrive,
   Keyboard,
   Link2,
   Moon,
   Palette,
+  Power,
   Radio,
   RotateCcw,
+  ShieldCheck,
   Sliders,
   SlidersHorizontal,
   Sparkles,
@@ -19,17 +23,20 @@ import {
   Wrench,
 } from 'lucide-react';
 import {
+  DEFAULT_DVR_SETTINGS,
   DEFAULT_LIVE_FEED,
+  DEFAULT_SNAPSHOT_SETTINGS,
+  DEFAULT_TRAY_SETTINGS,
   DEFAULT_URL_TEMPLATES,
   desktopBridge,
 } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
-import { AppData, LiveFetchResult } from '../../types/models';
+import { AppData, DvrDiskCapPolicy, DvrQualityCap, LiveFetchResult, SnapshotScope } from '../../types/models';
 import { buildFeedPageUrl, extractRoomsFromPayload } from '../../utils/liveFeed';
 import { ModalShell } from '../common/ModalShell';
 import { TierPlaylistManagerPanel } from '../common/TierPlaylistManagerPanel';
 
-export type SettingsTab = 'general' | 'playlists' | 'live' | 'templates' | 'advanced';
+export type SettingsTab = 'general' | 'playlists' | 'live' | 'dvr' | 'templates' | 'advanced';
 
 interface SettingsModalProps {
   open: boolean;
@@ -52,8 +59,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     resetReviewTimestamps,
     clearLiveCache,
     refreshLiveFeed,
+    dvrStatus,
     notify,
   } = useAppStore();
+
+  const trayCfg = data.settings.tray ?? DEFAULT_TRAY_SETTINGS;
+  const dvrCfg = data.settings.dvr ?? DEFAULT_DVR_SETTINGS;
+  const snapCfg = data.settings.snapshots ?? DEFAULT_SNAPSHOT_SETTINGS;
+
+  const updateTray = (patch: Partial<typeof trayCfg>) =>
+    updateSettings({ tray: { ...trayCfg, ...patch } });
+  const updateDvr = (patch: Partial<typeof dvrCfg>) =>
+    updateSettings({ dvr: { ...dvrCfg, ...patch } });
+  const updateSnapshots = (patch: Partial<typeof snapCfg>) =>
+    updateSettings({ snapshots: { ...snapCfg, ...patch } });
 
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [testingFeed, setTestingFeed] = useState(false);
@@ -174,7 +193,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       open={open}
       onClose={onClose}
       title="Settings & Under-the-Hood Config"
-      subtitle={`WatchPulse v${appInfo?.version ?? '2.0.0'}`}
+      subtitle={`WatchPulse v${appInfo?.version ?? '4.0.1'}`}
       maxWidthClass="max-w-4xl"
       heightClass="h-[84vh] min-h-[580px] max-h-[820px]"
       disableEscapeClose={tab === 'playlists' && isRecordingHotkey}
@@ -191,9 +210,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <div className="space-y-5">
         {/* Settings Tabs */}
         <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-black/40 border border-white/[0.08] w-fit">
-          {tabButton('general', 'General & Shortcuts', <Sliders className="w-3.5 h-3.5" />)}
+          {tabButton('general', 'General & Tray', <Sliders className="w-3.5 h-3.5" />)}
           {tabButton('playlists', 'Playlists & Tiers', <SlidersHorizontal className="w-3.5 h-3.5" />)}
           {tabButton('live', 'Live Monitor & Re-Sort', <Radio className="w-3.5 h-3.5" />)}
+          {tabButton('dvr', 'Auto-DVR & Vault', <Film className="w-3.5 h-3.5" />)}
           {tabButton('templates', 'URL Templates', <Link2 className="w-3.5 h-3.5" />)}
           {tabButton('advanced', 'Under the Hood', <Wrench className="w-3.5 h-3.5" />)}
         </div>
@@ -314,6 +334,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     updateSettings({ autoDropOfflineStreams: e.target.checked })
                   }
                   className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
+                />
+              </label>
+            </div>
+
+            {/* Windows System Tray & Startup Behaviour */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex items-center gap-2">
+                <Power className="w-4 h-4 text-cyan-400" />
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  System Tray &amp; Background Daemon
+                </h3>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                <div>
+                  <span>Minimize to Windows System Tray (Hide off Taskbar)</span>
+                  <p className="text-[11px] text-slate-500 font-normal mt-0.5">
+                    Minimizing hides WatchPulse off the taskbar while Auto-DVR &amp; Smart Snapshots keep running
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={trayCfg.minimizeToTray}
+                  onChange={(e) => updateTray({ minimizeToTray: e.target.checked })}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                <div>
+                  <span>Close Button Hides to System Tray (Unless Quit from Tray)</span>
+                  <p className="text-[11px] text-slate-500 font-normal mt-0.5">
+                    Clicking X keeps WatchPulse active in tray; right-click tray icon -&gt; Quit WatchPulse to exit completely
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={trayCfg.closeToTray}
+                  onChange={(e) => updateTray({ closeToTray: e.target.checked })}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                <span>Launch WatchPulse automatically when Windows starts</span>
+                <input
+                  type="checkbox"
+                  checked={trayCfg.launchOnStartup}
+                  onChange={(e) => updateTray({ launchOnStartup: e.target.checked })}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                <span className={!trayCfg.launchOnStartup ? 'text-slate-500' : ''}>
+                  Start silently inside System Tray on PC boot (no window popup)
+                </span>
+                <input
+                  type="checkbox"
+                  disabled={!trayCfg.launchOnStartup}
+                  checked={trayCfg.startMinimizedInTray}
+                  onChange={(e) => updateTray({ startMinimizedInTray: e.target.checked })}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0 disabled:opacity-40"
                 />
               </label>
             </div>
@@ -793,6 +876,477 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Tab: Auto-DVR, Guardrails & Smart Snapshots */}
+        {tab === 'dvr' && (
+          <div className="space-y-4">
+            {/* Vault Folder & FFmpeg Status */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <HardDrive className="w-4 h-4 text-indigo-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    Vault Storage Folder &amp; MP4 Engine
+                  </h3>
+                </div>
+                {dvrStatus?.ffmpeg.available ? (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    <CheckCircle2 className="w-3 h-3" /> FFmpeg Ready ({dvrStatus.ffmpeg.version?.slice(0, 14)})
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    FFmpeg Not Detected
+                  </span>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                  Custom Vault Destination Folder (Recordings .mp4 + Snapshots + Storyboards)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={dvrCfg.vaultFolder}
+                    onChange={(e) => updateDvr({ vaultFolder: e.target.value })}
+                    placeholder={
+                      appInfo?.defaultVaultPath || 'Default: Videos\\WatchPulse Vault'
+                    }
+                    className="studio-input text-xs font-mono"
+                  />
+                  {desktopBridge.isElectron() && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await desktopBridge.pickVaultFolder();
+                          if (!res.canceled && res.folderPath) {
+                            updateDvr({ vaultFolder: res.folderPath });
+                            notify('Updated Vault folder.', 'success');
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl text-xs font-medium bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 whitespace-nowrap"
+                      >
+                        Browse Folder...
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void desktopBridge.openVaultFolder()}
+                        className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
+                      >
+                        Open
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {desktopBridge.isElectron() && (
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const status = await desktopBridge.detectFfmpeg(dvrCfg.ffmpegPath);
+                      notify(
+                        status.available
+                          ? `Detected FFmpeg (${status.version})`
+                          : status.error || 'FFmpeg not found',
+                        status.available ? 'success' : 'error'
+                      );
+                    }}
+                    className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
+                  >
+                    Re-scan FFmpeg
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await desktopBridge.pickFfmpegBinary();
+                      if (!picked.canceled && picked.filePath) {
+                        updateDvr({ ffmpegPath: picked.filePath });
+                        const status = await desktopBridge.detectFfmpeg(picked.filePath);
+                        notify(
+                          status.available
+                            ? `Configured FFmpeg: ${status.version}`
+                            : 'Selected file is not a working ffmpeg binary.',
+                          status.available ? 'success' : 'error'
+                        );
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
+                  >
+                    Locate ffmpeg.exe Manually...
+                  </button>
+                  {dvrCfg.ffmpegPath && (
+                    <span className="text-[10px] font-mono text-slate-400 truncate max-w-xs">
+                      {dvrCfg.ffmpegPath}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Auto-DVR Guardrails */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-rose-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    Auto-DVR Watchlist Rules &amp; Guardrails
+                  </h3>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dvrCfg.enabled}
+                    onChange={(e) => updateDvr({ enabled: e.target.checked })}
+                    className="rounded border-white/20 bg-black/40 accent-rose-500"
+                  />
+                  <span>Enable Background Auto-DVR</span>
+                </label>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Records flagged models &amp; tiers silently off-screen with full Audio + Video into crash-safe .ts segments and finalizes every capture to .mp4 (including automatic recovery after power loss).
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Stream Quality Cap
+                  </label>
+                  <select
+                    value={dvrCfg.qualityCap}
+                    onChange={(e) =>
+                      updateDvr({ qualityCap: e.target.value as DvrQualityCap })
+                    }
+                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="source">Source / Best Available</option>
+                    <option value="1080p">1080p Max (Recommended)</option>
+                    <option value="720p">720p Max (Space Saver)</option>
+                    <option value="480p">480p Max (Ultra Light)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Max Simultaneous Recordings
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={dvrCfg.maxConcurrentRecordings}
+                    onChange={(e) =>
+                      updateDvr({
+                        maxConcurrentRecordings: Math.min(
+                          10,
+                          Math.max(1, Number.parseInt(e.target.value || '3', 10) || 3)
+                        ),
+                      })
+                    }
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Split Long Streams (Minutes, 0 = Off)
+                  </label>
+                  <select
+                    value={dvrCfg.splitSegmentMinutes}
+                    onChange={(e) =>
+                      updateDvr({
+                        splitSegmentMinutes: Number.parseInt(e.target.value, 10) || 0,
+                      })
+                    }
+                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value={0}>Single File (No Split)</option>
+                    <option value={30}>Every 30 Minutes</option>
+                    <option value={60}>Every 60 Minutes</option>
+                    <option value={120}>Every 2 Hours</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Max Vault Storage Cap (GB, 0 = Unlimited)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10000}
+                    value={dvrCfg.maxVaultSizeGb}
+                    onChange={(e) =>
+                      updateDvr({
+                        maxVaultSizeGb: Math.max(
+                          0,
+                          Number.parseInt(e.target.value || '0', 10) || 0
+                        ),
+                      })
+                    }
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Min Free Disk Space Safety Floor (GB)
+                  </label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={1000}
+                    value={dvrCfg.minFreeDiskSpaceGb}
+                    onChange={(e) =>
+                      updateDvr({
+                        minFreeDiskSpaceGb: Math.max(
+                          2,
+                          Number.parseInt(e.target.value || '15', 10) || 15
+                        ),
+                      })
+                    }
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    When Vault Size Cap Is Reached
+                  </label>
+                  <select
+                    value={dvrCfg.diskCapPolicy}
+                    onChange={(e) =>
+                      updateDvr({ diskCapPolicy: e.target.value as DvrDiskCapPolicy })
+                    }
+                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="stop">Stop &amp; Alert (Never Auto-Delete)</option>
+                    <option value="prune_oldest">
+                      Auto-Prune Oldest Unstarred Files
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Discard Blips Shorter Than (Seconds)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={600}
+                    value={dvrCfg.minValidDurationSec}
+                    onChange={(e) =>
+                      updateDvr({
+                        minValidDurationSec: Math.max(
+                          0,
+                          Number.parseInt(e.target.value || '30', 10) || 0
+                        ),
+                      })
+                    }
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Away / Reconnect Grace Window (Seconds)
+                  </label>
+                  <input
+                    type="number"
+                    min={15}
+                    max={600}
+                    value={dvrCfg.reconnectGraceSec}
+                    onChange={(e) =>
+                      updateDvr({
+                        reconnectGraceSec: Math.max(
+                          15,
+                          Number.parseInt(e.target.value || '90', 10) || 90
+                        ),
+                      })
+                    }
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-5">
+                  <input
+                    type="checkbox"
+                    checked={dvrCfg.recordPublicOnly}
+                    onChange={(e) =>
+                      updateDvr({ recordPublicOnly: e.target.checked })
+                    }
+                    className="rounded border-white/20 bg-black/40 accent-indigo-500"
+                  />
+                  <span>Auto-record Public Live shows only</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Smart Auto-Thumbnailer */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Camera className="w-4 h-4 text-emerald-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    Smart Auto-Thumbnailer (Hands-Free Snapshot Library)
+                  </h3>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={snapCfg.enabled}
+                    onChange={(e) => updateSnapshots({ enabled: e.target.checked })}
+                    className="rounded border-white/20 bg-black/40 accent-emerald-500"
+                  />
+                  <span>Enabled</span>
+                </label>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Builds a crisp snapshot library inside the Vault whenever models stream online — even if Auto-DVR recording is off. Automatically selects an updated primary thumbnail unless you pin a specific snapshot.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Snapshot Scope
+                  </label>
+                  <select
+                    value={snapCfg.scope}
+                    onChange={(e) =>
+                      updateSnapshots({ scope: e.target.value as SnapshotScope })
+                    }
+                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value="all">All Tracked Models</option>
+                    <option value="tiers">Selected Tiers Only</option>
+                    <option value="off">Manual Capture Only</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Stream Settle Delay (90–240s): {snapCfg.initialDelaySec}s
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="range"
+                      min={90}
+                      max={240}
+                      step={15}
+                      value={snapCfg.initialDelaySec}
+                      onChange={(e) =>
+                        updateSnapshots({
+                          initialDelaySec: Number.parseInt(e.target.value, 10),
+                        })
+                      }
+                      className="flex-1 accent-emerald-400"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Recurring Live Interval
+                  </label>
+                  <select
+                    value={snapCfg.intervalMin}
+                    onChange={(e) =>
+                      updateSnapshots({
+                        intervalMin: Number.parseInt(e.target.value, 10) || 30,
+                      })
+                    }
+                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  >
+                    <option value={30}>Every 30 Minutes</option>
+                    <option value={45}>Every 45 Minutes</option>
+                    <option value={60}>Every 60 Minutes</option>
+                    <option value={90}>Every 90 Minutes</option>
+                    <option value={120}>Every 2 Hours</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Max Snapshots Kept Per Model (0 = Unlimited)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={500}
+                    value={snapCfg.maxSnapshotsPerModel}
+                    onChange={(e) =>
+                      updateSnapshots({
+                        maxSnapshotsPerModel: Math.max(
+                          0,
+                          Number.parseInt(e.target.value || '60', 10) || 0
+                        ),
+                      })
+                    }
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer sm:col-span-2 pt-4">
+                  <input
+                    type="checkbox"
+                    checked={snapCfg.autoSelectPrimaryThumbnail}
+                    onChange={(e) =>
+                      updateSnapshots({ autoSelectPrimaryThumbnail: e.target.checked })
+                    }
+                    className="rounded border-white/20 bg-black/40 accent-emerald-500"
+                  />
+                  <span>
+                    Auto-update card thumbnail unless I pin a favorite snapshot
+                  </span>
+                </label>
+              </div>
+
+              {snapCfg.scope === 'tiers' && (
+                <div className="pt-1 flex flex-wrap gap-1.5">
+                  {data.tiers.map((tier) => {
+                    const selected = (snapCfg.targetTierIds || []).includes(tier.id);
+                    return (
+                      <button
+                        key={tier.id}
+                        type="button"
+                        onClick={() => {
+                          const current = new Set(snapCfg.targetTierIds || []);
+                          if (current.has(tier.id)) current.delete(tier.id);
+                          else current.add(tier.id);
+                          updateSnapshots({ targetTierIds: Array.from(current) });
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border ${
+                          selected
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                            : 'bg-white/5 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        {tier.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={snapCfg.generateDvrStoryboards}
+                  onChange={(e) =>
+                    updateSnapshots({ generateDvrStoryboards: e.target.checked })
+                  }
+                  className="rounded border-white/20 bg-black/40 accent-indigo-500"
+                />
+                <span>
+                  Generate 6-frame hover-to-scrub storyboards for saved .mp4 videos
+                </span>
+              </label>
             </div>
           </div>
         )}

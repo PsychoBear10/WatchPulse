@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { Lock, MonitorPlay, PictureInPicture2, RefreshCw, Tv } from 'lucide-react';
+import { Camera, Lock, MonitorPlay, PictureInPicture2, RefreshCw, Tv } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { LiveRoomInfo, LiveStreamResolveResult } from '../../types/models';
 import { buildLivePreviewUrl } from '../../utils/sanitizer';
@@ -96,6 +96,39 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
   const [fallbackToWebview, setFallbackToWebview] = useState(!videoOnly);
   const [isPipActive, setIsPipActive] = useState(false);
   const [pipSupported, setPipSupported] = useState(false);
+  const [snapping, setSnapping] = useState(false);
+
+  const handleCaptureSnapshot = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (snapping || !desktopBridge.isElectron()) return;
+    setSnapping(true);
+    try {
+      let dataUrl: string | undefined;
+      const v = videoRef.current;
+      if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = v.videoWidth;
+          canvas.height = v.videoHeight;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+            dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+          }
+        } catch {
+          // Cross-origin canvas taint fallback: Electron grabs frame via HLS directly
+          dataUrl = undefined;
+        }
+      }
+      await desktopBridge.captureSnapshotNow({
+        username,
+        dataUrl,
+        source: 'manual',
+      });
+    } finally {
+      setTimeout(() => setSnapping(false), 450);
+    }
+  };
 
   useEffect(() => {
     if (typeof window !== 'undefined' && Boolean(window.electronAPI)) {
@@ -374,26 +407,41 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
         className="w-full h-full object-contain bg-black"
       />
 
-      {/* Picture-in-Picture Control Button Overlay (Reveals on hover) */}
-      {showPipOverlay && !compact && pipSupported && (
+      {/* Picture-in-Picture & Snapshot Overlay (Reveals on hover) */}
+      {showPipOverlay && !compact && desktopBridge.isElectron() && (
         <div className="absolute top-3 right-3 z-20 flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
           <button
             type="button"
-            onClick={handleTogglePip}
-            title={
-              isPipActive
-                ? 'Exit Picture-in-Picture mode'
-                : 'Picture-in-Picture — float this model\'s live stream above other views and apps'
-            }
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border backdrop-blur-md transition-all shadow-xl active:scale-95 ${
-              isPipActive
-                ? 'bg-indigo-600 text-white border-indigo-400 ring-2 ring-indigo-400/50 shadow-glow'
+            onClick={handleCaptureSnapshot}
+            title="Capture Frame-Perfect Snapshot to Vault"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border backdrop-blur-md transition-all shadow-xl active:scale-95 ${
+              snapping
+                ? 'bg-emerald-500 text-white border-emerald-300 scale-95'
                 : 'bg-black/65 hover:bg-black/85 text-slate-200 hover:text-white border-white/20 hover:border-white/40'
             }`}
           >
-            <PictureInPicture2 className="w-3.5 h-3.5 text-indigo-300" />
-            <span>{isPipActive ? 'In PiP Window' : 'Picture in Picture'}</span>
+            <Camera className="w-3.5 h-3.5 text-emerald-300" />
+            <span>{snapping ? 'Saved!' : 'Snap'}</span>
           </button>
+          {pipSupported && (
+            <button
+              type="button"
+              onClick={handleTogglePip}
+              title={
+                isPipActive
+                  ? 'Exit Picture-in-Picture mode'
+                  : 'Picture-in-Picture — float this model\'s live stream above other views and apps'
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border backdrop-blur-md transition-all shadow-xl active:scale-95 ${
+                isPipActive
+                  ? 'bg-indigo-600 text-white border-indigo-400 ring-2 ring-indigo-400/50 shadow-glow'
+                  : 'bg-black/65 hover:bg-black/85 text-slate-200 hover:text-white border-white/20 hover:border-white/40'
+              }`}
+            >
+              <PictureInPicture2 className="w-3.5 h-3.5 text-indigo-300" />
+              <span>{isPipActive ? 'In PiP Window' : 'Picture in Picture'}</span>
+            </button>
+          )}
         </div>
       )}
 

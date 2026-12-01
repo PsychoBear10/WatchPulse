@@ -1,6 +1,6 @@
 import Papa from 'papaparse';
 import { ImportCandidate, ModelRecord } from '../types/models';
-import { isLikelyUrl, normalizeExternalUrl, sanitizeUsername } from './sanitizer';
+import { buildOriginalProfileUrl, isLikelyUrl, normalizeExternalUrl, sanitizeUsername } from './sanitizer';
 
 export interface ImportParseResult {
   candidates: ImportCandidate[];
@@ -119,15 +119,15 @@ export function parseImportInput(
     rowIndex: number,
     row: string[]
   ) => {
-    const originalLink =
+    const rawOriginalCandidate =
       rawLink && isLikelyUrl(rawLink)
         ? normalizeExternalUrl(rawLink)
         : rawName && isLikelyUrl(rawName)
           ? normalizeExternalUrl(rawName)
           : '';
 
-    const usernameFromLink = originalLink
-      ? sanitizeUsername(originalLink)
+    const usernameFromLink = rawOriginalCandidate
+      ? sanitizeUsername(rawOriginalCandidate)
       : rawLink
         ? sanitizeUsername(rawLink)
         : '';
@@ -140,6 +140,8 @@ export function parseImportInput(
       );
       return;
     }
+
+    const originalLink = rawOriginalCandidate || buildOriginalProfileUrl(username);
 
     if (seenInBatch.has(username)) {
       warnings.push(`Skipped duplicate in import batch: "${username}"`);

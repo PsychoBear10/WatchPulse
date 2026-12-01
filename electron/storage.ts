@@ -3,10 +3,13 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
   AppData,
+  DvrSettings,
   LiveFeedConfig,
   ManualActivityStats,
   ModelRecord,
+  SnapshotSettings,
   ThemeMode,
+  TraySettings,
   UrlTemplates,
 } from './types';
 
@@ -37,6 +40,39 @@ export const DEFAULT_LIVE_FEED: LiveFeedConfig = {
   refreshIntervalSec: 45,
   maxPages: 10,
   autoRefreshSnapshots: true,
+};
+
+export const DEFAULT_TRAY_SETTINGS: TraySettings = {
+  minimizeToTray: true,
+  closeToTray: true,
+  launchOnStartup: false,
+  startMinimizedInTray: true,
+};
+
+export const DEFAULT_DVR_SETTINGS: DvrSettings = {
+  enabled: false,
+  vaultFolder: '',
+  maxConcurrentRecordings: 3,
+  maxVaultSizeGb: 150,
+  minFreeDiskSpaceGb: 15,
+  diskCapPolicy: 'stop',
+  qualityCap: '1080p',
+  splitSegmentMinutes: 0,
+  minValidDurationSec: 30,
+  reconnectGraceSec: 90,
+  recordPublicOnly: true,
+  ffmpegPath: '',
+};
+
+export const DEFAULT_SNAPSHOT_SETTINGS: SnapshotSettings = {
+  enabled: true,
+  scope: 'all',
+  targetTierIds: [],
+  initialDelaySec: 150,
+  intervalMin: 30,
+  maxSnapshotsPerModel: 60,
+  autoSelectPrimaryThumbnail: true,
+  generateDvrStoryboards: true,
 };
 
 const LEGACY_DEFAULT_FEED_TEMPLATES = new Set([
@@ -121,6 +157,9 @@ export function createDefaultAppData(): AppData {
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',
+      tray: { ...DEFAULT_TRAY_SETTINGS },
+      dvr: { ...DEFAULT_DVR_SETTINGS },
+      snapshots: { ...DEFAULT_SNAPSHOT_SETTINGS, targetTierIds: [] },
     },
   };
 }
@@ -242,12 +281,22 @@ function sanitizeModelRecord(
     }
   }
 
+  const username = typeof m.username === 'string' ? m.username.trim() : '';
+  const rawOriginalLink =
+    typeof m.originalLink === 'string' ? m.originalLink.trim() : '';
+  const cleanHandle = username.replace(/^@+/, '').trim();
+  const originalLink =
+    rawOriginalLink ||
+    (cleanHandle
+      ? `https://chaturbate.com/${encodeURIComponent(cleanHandle)}/`
+      : '');
+
   return {
     id:
       typeof m.id === 'string' && m.id.trim() ? m.id.trim() : `model_${idx}`,
-    username: typeof m.username === 'string' ? m.username.trim() : '',
+    username,
     displayName: typeof m.displayName === 'string' ? m.displayName : '',
-    originalLink: typeof m.originalLink === 'string' ? m.originalLink : '',
+    originalLink,
     tierId,
     order:
       typeof m.order === 'number' && Number.isFinite(m.order) ? m.order : idx,
@@ -269,6 +318,8 @@ function sanitizeModelRecord(
       ? m.activitySyncedAt
       : undefined,
     manualActivityStats,
+    autoDvr: Boolean(m.autoDvr),
+    thumbnailPinned: Boolean(m.thumbnailPinned),
     deletedAt: isValidIsoTimestamp(m.deletedAt) ? m.deletedAt : undefined,
     deletedFromTierId:
       typeof m.deletedFromTierId === 'string' ? m.deletedFromTierId : undefined,
@@ -346,6 +397,7 @@ export function sanitizeAppData(raw: unknown): AppData {
               t.reviewSpreadDays >= 0
                 ? t.reviewSpreadDays
                 : undefined,
+            autoDvr: Boolean(t.autoDvr),
           };
         })
         .sort((a, b) => a.order - b.order)
@@ -539,6 +591,133 @@ export function sanitizeAppData(raw: unknown): AppData {
       settingsRaw.themeMode === 'dark'
         ? settingsRaw.themeMode
         : 'dark') as ThemeMode,
+    tray: (() => {
+      const trayRaw = isRecord(settingsRaw.tray) ? settingsRaw.tray : {};
+      return {
+        minimizeToTray:
+          typeof trayRaw.minimizeToTray === 'boolean'
+            ? trayRaw.minimizeToTray
+            : DEFAULT_TRAY_SETTINGS.minimizeToTray,
+        closeToTray:
+          typeof trayRaw.closeToTray === 'boolean'
+            ? trayRaw.closeToTray
+            : DEFAULT_TRAY_SETTINGS.closeToTray,
+        launchOnStartup:
+          typeof trayRaw.launchOnStartup === 'boolean'
+            ? trayRaw.launchOnStartup
+            : DEFAULT_TRAY_SETTINGS.launchOnStartup,
+        startMinimizedInTray:
+          typeof trayRaw.startMinimizedInTray === 'boolean'
+            ? trayRaw.startMinimizedInTray
+            : DEFAULT_TRAY_SETTINGS.startMinimizedInTray,
+      };
+    })(),
+    dvr: (() => {
+      const dvrRaw = isRecord(settingsRaw.dvr) ? settingsRaw.dvr : {};
+      const qualityCap =
+        dvrRaw.qualityCap === 'source' ||
+        dvrRaw.qualityCap === '1080p' ||
+        dvrRaw.qualityCap === '720p' ||
+        dvrRaw.qualityCap === '480p'
+          ? dvrRaw.qualityCap
+          : DEFAULT_DVR_SETTINGS.qualityCap;
+      const diskCapPolicy =
+        dvrRaw.diskCapPolicy === 'stop' || dvrRaw.diskCapPolicy === 'prune_oldest'
+          ? dvrRaw.diskCapPolicy
+          : DEFAULT_DVR_SETTINGS.diskCapPolicy;
+      return {
+        enabled:
+          typeof dvrRaw.enabled === 'boolean'
+            ? dvrRaw.enabled
+            : DEFAULT_DVR_SETTINGS.enabled,
+        vaultFolder:
+          typeof dvrRaw.vaultFolder === 'string' ? dvrRaw.vaultFolder.trim() : '',
+        maxConcurrentRecordings:
+          typeof dvrRaw.maxConcurrentRecordings === 'number' &&
+          Number.isFinite(dvrRaw.maxConcurrentRecordings)
+            ? Math.min(10, Math.max(1, Math.round(dvrRaw.maxConcurrentRecordings)))
+            : DEFAULT_DVR_SETTINGS.maxConcurrentRecordings,
+        maxVaultSizeGb:
+          typeof dvrRaw.maxVaultSizeGb === 'number' &&
+          Number.isFinite(dvrRaw.maxVaultSizeGb) &&
+          dvrRaw.maxVaultSizeGb >= 0
+            ? Math.round(dvrRaw.maxVaultSizeGb)
+            : DEFAULT_DVR_SETTINGS.maxVaultSizeGb,
+        minFreeDiskSpaceGb:
+          typeof dvrRaw.minFreeDiskSpaceGb === 'number' &&
+          Number.isFinite(dvrRaw.minFreeDiskSpaceGb) &&
+          dvrRaw.minFreeDiskSpaceGb >= 1
+            ? Math.min(2000, Math.round(dvrRaw.minFreeDiskSpaceGb))
+            : DEFAULT_DVR_SETTINGS.minFreeDiskSpaceGb,
+        diskCapPolicy,
+        qualityCap,
+        splitSegmentMinutes:
+          typeof dvrRaw.splitSegmentMinutes === 'number' &&
+          Number.isFinite(dvrRaw.splitSegmentMinutes) &&
+          dvrRaw.splitSegmentMinutes >= 0
+            ? Math.round(dvrRaw.splitSegmentMinutes)
+            : DEFAULT_DVR_SETTINGS.splitSegmentMinutes,
+        minValidDurationSec:
+          typeof dvrRaw.minValidDurationSec === 'number' &&
+          Number.isFinite(dvrRaw.minValidDurationSec) &&
+          dvrRaw.minValidDurationSec >= 0
+            ? Math.round(dvrRaw.minValidDurationSec)
+            : DEFAULT_DVR_SETTINGS.minValidDurationSec,
+        reconnectGraceSec:
+          typeof dvrRaw.reconnectGraceSec === 'number' &&
+          Number.isFinite(dvrRaw.reconnectGraceSec) &&
+          dvrRaw.reconnectGraceSec >= 0
+            ? Math.round(dvrRaw.reconnectGraceSec)
+            : DEFAULT_DVR_SETTINGS.reconnectGraceSec,
+        recordPublicOnly:
+          typeof dvrRaw.recordPublicOnly === 'boolean'
+            ? dvrRaw.recordPublicOnly
+            : DEFAULT_DVR_SETTINGS.recordPublicOnly,
+        ffmpegPath:
+          typeof dvrRaw.ffmpegPath === 'string' ? dvrRaw.ffmpegPath.trim() : '',
+      };
+    })(),
+    snapshots: (() => {
+      const snapRaw = isRecord(settingsRaw.snapshots) ? settingsRaw.snapshots : {};
+      const scope =
+        snapRaw.scope === 'all' || snapRaw.scope === 'tiers' || snapRaw.scope === 'off'
+          ? snapRaw.scope
+          : DEFAULT_SNAPSHOT_SETTINGS.scope;
+      return {
+        enabled:
+          typeof snapRaw.enabled === 'boolean'
+            ? snapRaw.enabled
+            : DEFAULT_SNAPSHOT_SETTINGS.enabled,
+        scope,
+        targetTierIds: Array.isArray(snapRaw.targetTierIds)
+          ? snapRaw.targetTierIds.filter((id): id is string => typeof id === 'string')
+          : [],
+        initialDelaySec:
+          typeof snapRaw.initialDelaySec === 'number' &&
+          Number.isFinite(snapRaw.initialDelaySec)
+            ? Math.min(240, Math.max(90, Math.round(snapRaw.initialDelaySec)))
+            : DEFAULT_SNAPSHOT_SETTINGS.initialDelaySec,
+        intervalMin:
+          typeof snapRaw.intervalMin === 'number' &&
+          Number.isFinite(snapRaw.intervalMin)
+            ? Math.min(240, Math.max(5, Math.round(snapRaw.intervalMin)))
+            : DEFAULT_SNAPSHOT_SETTINGS.intervalMin,
+        maxSnapshotsPerModel:
+          typeof snapRaw.maxSnapshotsPerModel === 'number' &&
+          Number.isFinite(snapRaw.maxSnapshotsPerModel) &&
+          snapRaw.maxSnapshotsPerModel >= 0
+            ? Math.round(snapRaw.maxSnapshotsPerModel)
+            : DEFAULT_SNAPSHOT_SETTINGS.maxSnapshotsPerModel,
+        autoSelectPrimaryThumbnail:
+          typeof snapRaw.autoSelectPrimaryThumbnail === 'boolean'
+            ? snapRaw.autoSelectPrimaryThumbnail
+            : DEFAULT_SNAPSHOT_SETTINGS.autoSelectPrimaryThumbnail,
+        generateDvrStoryboards:
+          typeof snapRaw.generateDvrStoryboards === 'boolean'
+            ? snapRaw.generateDvrStoryboards
+            : DEFAULT_SNAPSHOT_SETTINGS.generateDvrStoryboards,
+      };
+    })(),
   };
 
   const version =

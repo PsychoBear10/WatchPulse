@@ -13,6 +13,7 @@ import { TopNav } from './components/TopNav';
 import { DataGridView } from './components/views/DataGridView';
 import { KanbanView } from './components/views/KanbanView';
 import { LiveMonitorView } from './components/views/LiveMonitorView';
+import { LocalVaultView } from './components/views/LocalVaultView';
 import { PipWindowView } from './components/views/PipWindowView';
 import { RapidSorterView } from './components/views/RapidSorterView';
 import { AppProvider, useAppStore } from './store/useAppStore';
@@ -39,6 +40,7 @@ const StudioShell: React.FC = () => {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [activeLiveModelId, setActiveLiveModelId] = useState<string | null>(null);
+  const [vaultModelFilter, setVaultModelFilter] = useState<string | null>(null);
   const [returnViewFromLive, setReturnViewFromLive] = useState<ActiveView | null>(
     null
   );
@@ -94,6 +96,10 @@ const StudioShell: React.FC = () => {
       } else if (key === '4') {
         e.preventDefault();
         setActiveView('grid');
+      } else if (key === '5') {
+        e.preventDefault();
+        setVaultModelFilter(null);
+        setActiveView('vault');
       } else if (key === 'i') {
         e.preventDefault();
         setImportOpen(true);
@@ -130,6 +136,9 @@ const StudioShell: React.FC = () => {
         onChangeView={(view) => {
           if (view !== 'live') {
             setReturnViewFromLive(null);
+          }
+          if (view === 'vault') {
+            setVaultModelFilter(null);
           }
           setActiveView(view);
         }}
@@ -207,6 +216,19 @@ const StudioShell: React.FC = () => {
             }
           />
         )}
+        {activeView === 'vault' && (
+          <LocalVaultView
+            initialModelUsername={vaultModelFilter}
+            onClearInitialModel={() => setVaultModelFilter(null)}
+            onOpenDvrSettings={() => openSettings('dvr')}
+            onOpenModelCaseFile={(username) => {
+              const target = data.models.find(
+                (m) => m.username.toLowerCase() === username.toLowerCase()
+              );
+              if (target) setEditingModelId(target.id);
+            }}
+          />
+        )}
       </main>
 
       {/* Modals */}
@@ -234,6 +256,11 @@ const StudioShell: React.FC = () => {
         model={editingModel}
         onClose={() => setEditingModelId(null)}
         onRequestDelete={requestDeleteModels}
+        onOpenVaultForModel={(username) => {
+          setEditingModelId(null);
+          setVaultModelFilter(username.toLowerCase());
+          setActiveView('vault');
+        }}
       />
       <DeleteConfirmModal
         models={pendingDeleteModels}

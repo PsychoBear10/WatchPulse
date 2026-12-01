@@ -7,6 +7,7 @@ export interface TierDefinition {
   description?: string;
   reviewCadenceDays?: number;
   reviewSpreadDays?: number;
+  autoDvr?: boolean;
 }
 
 export interface InboxConfig {
@@ -47,6 +48,8 @@ export interface ModelRecord {
   presenceHours?: Record<string, number>;
   activitySyncedAt?: string;
   manualActivityStats?: ManualActivityStats;
+  autoDvr?: boolean;
+  thumbnailPinned?: boolean;
   deletedAt?: string;
   deletedFromTierId?: string;
 }
@@ -70,6 +73,43 @@ export interface LiveFeedConfig {
 
 export type ThemeMode = 'dark' | 'grey' | 'light';
 
+export type DvrQualityCap = 'source' | '1080p' | '720p' | '480p';
+export type DvrDiskCapPolicy = 'stop' | 'prune_oldest';
+export type SnapshotScope = 'all' | 'tiers' | 'off';
+
+export interface TraySettings {
+  minimizeToTray: boolean;
+  closeToTray: boolean;
+  launchOnStartup: boolean;
+  startMinimizedInTray: boolean;
+}
+
+export interface DvrSettings {
+  enabled: boolean;
+  vaultFolder: string;
+  maxConcurrentRecordings: number;
+  maxVaultSizeGb: number;
+  minFreeDiskSpaceGb: number;
+  diskCapPolicy: DvrDiskCapPolicy;
+  qualityCap: DvrQualityCap;
+  splitSegmentMinutes: number;
+  minValidDurationSec: number;
+  reconnectGraceSec: number;
+  recordPublicOnly: boolean;
+  ffmpegPath?: string;
+}
+
+export interface SnapshotSettings {
+  enabled: boolean;
+  scope: SnapshotScope;
+  targetTierIds: string[];
+  initialDelaySec: number;
+  intervalMin: number;
+  maxSnapshotsPerModel: number;
+  autoSelectPrimaryThumbnail: boolean;
+  generateDvrStoryboards: boolean;
+}
+
 export interface AppSettings {
   confirmDelete: boolean;
   deckSourceFilter: string;
@@ -82,6 +122,9 @@ export interface AppSettings {
   urlTemplates: UrlTemplates;
   liveFeed: LiveFeedConfig;
   themeMode?: ThemeMode;
+  tray?: TraySettings;
+  dvr?: DvrSettings;
+  snapshots?: SnapshotSettings;
 }
 
 export interface AppData {
@@ -111,7 +154,7 @@ export interface LiveRoomInfo {
   lastCheckedAt: string;
 }
 
-export type ActiveView = 'live' | 'sorter' | 'kanban' | 'grid';
+export type ActiveView = 'live' | 'sorter' | 'kanban' | 'grid' | 'vault';
 
 export interface ImportCandidate {
   tempId: string;
@@ -197,7 +240,134 @@ export interface AppInfo {
   dataFilePath: string;
   userDataPath: string;
   thumbnailsPath: string;
+  defaultVaultPath?: string;
   platform: string;
+}
+
+export interface FfmpegStatus {
+  available: boolean;
+  ffmpegPath?: string;
+  ffprobePath?: string;
+  version?: string;
+  source?: 'custom' | 'bundled' | 'path' | 'winget' | 'none';
+  error?: string;
+}
+
+export interface VaultMarker {
+  id: string;
+  offsetSec: number;
+  label: string;
+  kind: 'manual' | 'viewer_spike';
+  viewers?: number;
+  createdAt: string;
+}
+
+export interface ViewerTimelinePoint {
+  offsetSec: number;
+  viewers: number;
+}
+
+export interface VaultRecordingItem {
+  id: string;
+  username: string;
+  fileName: string;
+  filePath: string;
+  mediaUrl: string;
+  createdAt: string;
+  durationSec: number;
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+  hasAudio: boolean;
+  isClip: boolean;
+  isRecovered: boolean;
+  isStarred: boolean;
+  storyboardUrl?: string;
+  markers: VaultMarker[];
+  viewerPeak?: number;
+  viewerTimeline?: ViewerTimelinePoint[];
+  sourceShowType?: string;
+}
+
+export interface VaultSnapshotItem {
+  id: string;
+  username: string;
+  fileName: string;
+  filePath: string;
+  mediaUrl: string;
+  createdAt: string;
+  sizeBytes: number;
+  isStarred: boolean;
+  isPrimary: boolean;
+  source: 'auto' | 'manual' | 'dvr';
+}
+
+export interface ActiveRecordingStatus {
+  username: string;
+  tierId: string;
+  startedAt: string;
+  durationSec: number;
+  bytesWritten: number;
+  qualityLabel: string;
+  isManual: boolean;
+  hasAudio: boolean;
+  status: 'starting' | 'recording' | 'finalizing';
+}
+
+export interface DvrStatusSnapshot {
+  active: ActiveRecordingStatus[];
+  recoveryInProgress: number;
+  ffmpeg: FfmpegStatus;
+  vaultFolder: string;
+  vaultBytesUsed: number;
+  freeDiskBytes: number;
+  pausedByGuardrail?: string;
+  pausedManually?: boolean;
+}
+
+export interface VaultOverviewData {
+  vaultFolder: string;
+  vaultBytesUsed: number;
+  freeDiskBytes: number;
+  recordings: VaultRecordingItem[];
+  snapshots: VaultSnapshotItem[];
+}
+
+export interface DvrSyncPayload {
+  models: Array<{
+    id: string;
+    username: string;
+    tierId: string;
+    autoDvr?: boolean;
+    thumbnailPinned?: boolean;
+    thumbnail?: string;
+  }>;
+  tiers: Array<{
+    id: string;
+    name: string;
+    order: number;
+    autoDvr?: boolean;
+  }>;
+  settings: {
+    dvr: DvrSettings;
+    snapshots: SnapshotSettings;
+    tray: TraySettings;
+  };
+  liveRooms: Record<string, LiveRoomInfo>;
+}
+
+export interface SnapshotCapturedEvent {
+  username: string;
+  item: VaultSnapshotItem;
+  autoSetPrimary: boolean;
+}
+
+export interface RecordingFinishedEvent {
+  username: string;
+  item?: VaultRecordingItem;
+  discardedReason?: string;
+  recovered?: boolean;
+  error?: string;
 }
 
 export interface ElectronBridgeAPI {
@@ -233,6 +403,47 @@ export interface ElectronBridgeAPI {
   closeWindow?: () => Promise<void>;
   isWindowMaximized?: () => Promise<boolean>;
   onWindowMaximizeChange?: (callback: (isMaximized: boolean) => void) => () => void;
+
+  // v4.0 DVR, Vault, Snapshot & Tray IPC
+  pickVaultFolder?: () => Promise<{ canceled: boolean; folderPath?: string }>;
+  pickFfmpegBinary?: () => Promise<{ canceled: boolean; filePath?: string }>;
+  openVaultFolder?: (username?: string) => Promise<void>;
+  detectFfmpeg?: (customPath?: string) => Promise<FfmpegStatus>;
+  syncDvrState?: (payload: DvrSyncPayload) => Promise<DvrStatusSnapshot>;
+  getDvrStatus?: () => Promise<DvrStatusSnapshot>;
+  startRecording?: (username: string) => Promise<{ ok: boolean; error?: string }>;
+  stopRecording?: (username: string) => Promise<boolean>;
+  setDvrPaused?: (paused: boolean) => Promise<boolean>;
+  addLiveBookmark?: (username: string, label?: string) => Promise<boolean>;
+  captureSnapshotNow?: (params: {
+    username: string;
+    dataUrl?: string;
+    source?: 'manual' | 'auto' | 'dvr';
+  }) => Promise<SnapshotCapturedEvent | null>;
+  listVaultMedia?: (username?: string) => Promise<VaultOverviewData>;
+  toggleRecordingStar?: (filePath: string) => Promise<boolean>;
+  toggleSnapshotStar?: (filePath: string) => Promise<boolean>;
+  addRecordingMarker?: (params: {
+    filePath: string;
+    offsetSec: number;
+    label: string;
+  }) => Promise<VaultMarker | null>;
+  deleteRecordingMarker?: (params: {
+    filePath: string;
+    markerId: string;
+  }) => Promise<boolean>;
+  trimRecordingClip?: (params: {
+    filePath: string;
+    startSec: number;
+    endSec: number;
+    label?: string;
+    deleteOriginal?: boolean;
+  }) => Promise<{ ok: boolean; clip?: VaultRecordingItem; error?: string }>;
+  deleteVaultItem?: (filePath: string) => Promise<boolean>;
+  onDvrStatusChanged?: (callback: (status: DvrStatusSnapshot) => void) => () => void;
+  onRecordingFinished?: (callback: (event: RecordingFinishedEvent) => void) => () => void;
+  onSnapshotCaptured?: (callback: (event: SnapshotCapturedEvent) => void) => () => void;
+  onRecoveryNotice?: (callback: (message: string) => void) => () => void;
 }
 
 declare global {

@@ -7,6 +7,7 @@ import {
   Inbox,
   Keyboard,
   Plus,
+  Radio,
   Trash2,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
@@ -426,6 +427,23 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
                       />
                       <span className="text-[10px] text-slate-500">d</span>
                     </div>
+
+                    {/* Tier Auto-DVR Switch */}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateTier(tier.id, { autoDvr: !tier.autoDvr })
+                      }
+                      title="Auto-DVR all models in this tier whenever they go Public Live (Audio + Video -> MP4)"
+                      className={`px-2 py-1 rounded-lg text-[10px] font-semibold border flex items-center gap-1 shrink-0 transition-colors ${
+                        tier.autoDvr
+                          ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                          : 'bg-[#0C0F16] border-white/10 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Radio className="w-3 h-3" />
+                      <span>DVR</span>
+                    </button>
 
                     {/* Model count badge */}
                     <span className="px-2 py-1 rounded-md text-[11px] bg-black/35 text-slate-400 border border-white/[0.06] shrink-0">

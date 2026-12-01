@@ -7,9 +7,77 @@
   },
   "releases": [
     {
+      "displayVersion": "v4.01",
+      "semver": "4.0.1",
+      "date": "2026-12-01",
+      "releaseType": "Case File Overhaul & Model-First Local Vault Redesign",
+      "summary": "Upgrades the Model Profile into a full telemetry Case File (with a direct jump button to her Vault without embedded media clutter) and redesigns Local Vault into a visual big-card Model Directory leading to a dedicated per-model media menu with Recordings/Clips and Snapshots tabs.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.0 — preserves all Vault files, models, tiers, guardrails, and settings.",
+      "changes": [
+        {
+          "category": "Full Model Case File (Model Profile Overhaul)",
+          "items": [
+            "Expanded the Model Profile into a complete telemetry Case File surfacing live room status, active DVR capture badge, 30-day hours, active days, avg hours/day, peak schedule window, and Usually Now / Expected prediction confidence.",
+            "Added Lifecycle & Retention stats panel showing creation date, last seen live, Pink 2w+ / Red 1mo+ offline badge state, 30-day auto-demotion countdown, review cadence status, and last sync time.",
+            "Added Vault Summary stats-only card (Recordings count, Clips count, Snapshots count, total storage used, latest capture time, and Thumbnail Pin status) with a dedicated Open Model Media Vault button — without embedding media inside the profile."
+          ]
+        },
+        {
+          "category": "Local Vault Model Directory & Per-Model Media Tabs",
+          "items": [
+            "Replaced the combined flat All Media Vault feed with a big liquid-glass Model Vault Card directory showing hero avatar/snapshot thumbnails, @username, total model storage size, X Rec · Y Clips · Z Snaps counts, latest capture timestamp, and pulsing active ● REC indicators.",
+            "Added directory sorting (Latest Capture, Storage Size, Most Videos, Name A–Z), tier filters, and toggle for models with saved media.",
+            "Clicking any model in Vault (or jumping from her Case File) opens a dedicated Media-Only workspace with 3 separate internal tabs: Recordings, Clips, and Snapshots."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.0",
+      "semver": "4.0.0",
+      "date": "2026-12-01",
+      "releaseType": "Major Release — Auto-DVR, Local Vault, Smart Auto-Thumbnailer & System Tray Daemon",
+      "summary": "Introduces the full Set-and-Forget Auto-DVR engine (background off-screen Audio + Video recording into crash-proof .ts with automatic .mp4 conversion and power-failure recovery), Hands-Free Smart Auto-Thumbnailer with primary thumbnail pinning, Built-in Local Vault with hover-to-scrub storyboards, moment markers, and lossless MP4 clip trimming, plus Windows System Tray background operation and silent startup.",
+      "dataMigrationNote": "Seamless in-place upgrade over v3.09 — preserves all models, custom tiers, hotkeys, thumbnails, presence intelligence, and Recycling Bin history, while initializing default Tray, Auto-DVR Guardrail, and Smart Snapshot settings.",
+      "changes": [
+        {
+          "category": "Crash-Safe Multi-Model Auto-DVR (Always Audio + Video -> .mp4)",
+          "items": [
+            "Engineered background multi-model HLS capture in Electron main process independent of open UI tabs, Stage, or Watch Wall.",
+            "Guarantees full Audio + Video capture even when live preview tiles are muted on screen.",
+            "Captures into crash-safe .ts staging files and losslessly converts every completed stream to fast-seeking .mp4 (with automatic post-power-failure startup recovery of interrupted .ts captures).",
+            "Added per-model Auto-DVR toggles, Tier-wide DVR rules, Stage manual recording + live bookmarks, and a pulsing TopNav Active DVR popover."
+          ]
+        },
+        {
+          "category": "Hands-Free Smart Auto-Thumbnailer & Primary Thumbnail Pin Lock",
+          "items": [
+            "Automatically captures periodic snapshots into each model's Vault library whenever she goes Public Live — even for models without Auto-DVR enabled.",
+            "Configurable 90–240s stream settle delay (skipping connecting/intro screens) and 30/45/60/90/120 min recurring intervals with duplicate/blank-frame filtering.",
+            "Automatically promotes fresh snapshots as primary card avatars unless locked via 1-click Primary Thumbnail Pinning."
+          ]
+        },
+        {
+          "category": "Local Media Vault, Timeline Markers & Lossless Clip Trimmer",
+          "items": [
+            "Added Local Vault main view (Ctrl+5) with tier/model filters, storage analytics, and hover-to-scrub 6-frame storyboard cards.",
+            "Built-in video player supporting byte-range MP4 seeking, speed controls, single-frame stepping, viewer-spike + manual chapter markers, and lossless [In / Out] highlight clip export."
+          ]
+        },
+        {
+          "category": "Windows System Tray Daemon, Boot Start & Guardrails",
+          "items": [
+            "Minimizing hides WatchPulse completely off the Windows Taskbar into the System Tray while keeping Auto-DVR, polling, and Auto-Thumbnailer running at full speed.",
+            "Added Windows Startup launch option (including silent --tray-boot background start) and graceful .ts -> .mp4 finalization on explicit Quit.",
+            "Added Vault folder picker, FFmpeg auto-detection/browse, Max Concurrent Recordings, Quality Cap (Source/1080p/720p/480p), Vault GB Cap, and Min Free Disk Space Safety Floor guardrails."
+          ]
+        }
+      ]
+    },
+    {
       "displayVersion": "v3.09",
       "semver": "3.0.9",
-      "date": "2026-11-25",
+      "date": "2026-11-29",
       "releaseType": "Final v3 Milestone & Comprehensive Quality Overhaul",
       "summary": "Introduces the Live Floating Organic Mesh Aura behind visionOS-grade frosted opaque glass with 60fps GPU execution, alongside a comprehensive 91-bug resolution overhaul spanning Electron process security, IPC stability, debounced persistence race condition defense, Chaturbate HLS quotation parsing, Watch Wall decoder safety, Schedule Matrix 1024px responsive alignment, and complete Light Mode contrast restoration.",
       "dataMigrationNote": "Seamless in-place update over v3.08 / 3.0.8 — fully backward-compatible with all v1.x/v2.x/v3.x databases. Preserves all models, custom tiers, hotkeys, thumbnails, presence intelligence, and Recycling Bin history.",
@@ -29,7 +97,8 @@
           "items": [
             "Implemented Pink 2w+ offline badge for models inactive for 14 or more days, automatically cleared the instant the model comes online.",
             "Implemented Red 1mo+ offline badge for models inactive for 30 or more days with automatic demotion to the unsorted Inbox.",
-            "Added dedicated Activity filter options (Offline 2w+, Offline 1mo+) across Data Grid, Rapid Sorter, and Live Monitor sidebar."
+            "Added dedicated Activity filter options (Offline 2w+, Offline 1mo+) across Data Grid, Rapid Sorter, and Live Monitor sidebar.",
+            "Optimized Kanban card layout by positioning offline and review badges in a dedicated sub-row below the username, granting full width to the model name and eliminating name squishing in narrow columns."
           ]
         },
         {

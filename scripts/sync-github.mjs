@@ -7,7 +7,7 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const targetDir = path.join(rootDir, 'github');
 
-const DIRECTORIES = ['.github', 'build', 'electron', 'scripts', 'src', 'tests'];
+const DIRECTORIES = ['.github', 'build', 'electron', 'public', 'scripts', 'src', 'tests'];
 const ROOT_FILES = [
   'CHANGELOG.docx',
   'changelog.json',

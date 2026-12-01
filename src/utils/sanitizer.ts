@@ -161,6 +161,15 @@ function applyUsernameTemplate(template: string, encodedUsername: string): strin
 }
 
 /**
+ * Generates the canonical profile URL on Chaturbate for a given model handle.
+ */
+export function buildOriginalProfileUrl(username: string): string {
+  const clean = sanitizeUsername(username) || username.trim().toLowerCase();
+  if (!clean) return '';
+  return `https://chaturbate.com/${encodeURIComponent(clean)}/`;
+}
+
+/**
  * Dynamically builds enriched tracker, watchlist, and archive URLs for a model username.
  */
 export function buildModelUrls(

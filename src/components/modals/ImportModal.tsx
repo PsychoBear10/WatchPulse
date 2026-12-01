@@ -13,7 +13,7 @@ import { desktopBridge } from '../../services/bridge';
 import { DuplicatePolicy, useAppStore } from '../../store/useAppStore';
 import { parseImportInput } from '../../utils/csvImporter';
 import { extractCbexplorerListId } from '../../utils/liveFeed';
-import { buildModelUrls, sanitizeUsername } from '../../utils/sanitizer';
+import { buildModelUrls, buildOriginalProfileUrl, isLikelyUrl, normalizeExternalUrl, sanitizeUsername } from '../../utils/sanitizer';
 import { ModalShell } from '../common/ModalShell';
 import { TagInput } from '../common/TagInput';
 
@@ -48,12 +48,30 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
   const [singleInput, setSingleInput] = useState('');
   const [singleDisplayName, setSingleDisplayName] = useState('');
   const [singleOriginalLink, setSingleOriginalLink] = useState('');
+  const [singleOriginalLinkTouched, setSingleOriginalLinkTouched] = useState(false);
   const [singleTierId, setSingleTierId] = useState('inbox');
   const [singleNotes, setSingleNotes] = useState('');
   const [singleTags, setSingleTags] = useState<string[]>([]);
   const [singleCbexplorer, setSingleCbexplorer] = useState(false);
   const [singleError, setSingleError] = useState('');
   const [trashedMatchId, setTrashedMatchId] = useState<string | null>(null);
+
+  const handleSingleInputChange = (val: string) => {
+    setSingleInput(val);
+    if (!singleOriginalLinkTouched) {
+      if (isLikelyUrl(val)) {
+        setSingleOriginalLink(normalizeExternalUrl(val));
+      } else {
+        const clean = sanitizeUsername(val);
+        setSingleOriginalLink(clean ? buildOriginalProfileUrl(clean) : '');
+      }
+    }
+  };
+
+  const handleSingleOriginalLinkChange = (val: string) => {
+    setSingleOriginalLink(val);
+    setSingleOriginalLinkTouched(true);
+  };
 
   const sortedTiers = useMemo(
     () => [...data.tiers].sort((a, b) => a.order - b.order),
@@ -179,10 +197,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
   const submitSingleModel = (keepOpen: boolean) => {
     setSingleError('');
     setTrashedMatchId(null);
+    const cleanUser = sanitizeUsername(singleInput);
+    const resolvedOriginalLink =
+      singleOriginalLink.trim() ||
+      (isLikelyUrl(singleInput.trim())
+        ? normalizeExternalUrl(singleInput.trim())
+        : buildOriginalProfileUrl(cleanUser));
+
     const result = addSingleModel({
       rawUsernameOrUrl: singleInput,
       displayName: singleDisplayName,
-      originalLink: singleOriginalLink,
+      originalLink: resolvedOriginalLink,
       tierId: singleTierId,
       notes: singleNotes,
       tags: singleTags,
@@ -199,6 +224,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
     setSingleInput('');
     setSingleDisplayName('');
     setSingleOriginalLink('');
+    setSingleOriginalLinkTouched(false);
     setSingleNotes('');
     setSingleTags([]);
     setSingleCbexplorer(false);
@@ -539,7 +565,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                 <input
                   type="text"
                   value={singleInput}
-                  onChange={(e) => setSingleInput(e.target.value)}
+                  onChange={(e) => handleSingleInputChange(e.target.value)}
                   placeholder="seduza_hyun or https://chaturbate.com/seduza_hyun/"
                   className="studio-input text-xs"
                   required
@@ -561,13 +587,13 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
 
               <div>
                 <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  Original Link (optional)
+                  Original Link (autofilled)
                 </label>
                 <input
                   type="text"
                   value={singleOriginalLink}
-                  onChange={(e) => setSingleOriginalLink(e.target.value)}
-                  placeholder="https://chaturbate.com/..."
+                  onChange={(e) => handleSingleOriginalLinkChange(e.target.value)}
+                  placeholder={singleSanitized ? buildOriginalProfileUrl(singleSanitized) : "https://chaturbate.com/..."}
                   className="studio-input text-xs"
                 />
               </div>
@@ -596,6 +622,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                 <div className="text-indigo-300 font-semibold">
                   Clean Username: {singleSanitized}
                 </div>
+                <div>Original Profile: {singleOriginalLink.trim() || buildOriginalProfileUrl(singleSanitized)}</div>
                 <div>CBHours: {singleUrls.cbhours}</div>
                 <div>CBExplorer: {singleUrls.cbexplorer}</div>
                 <div>ArchiveBate: {singleUrls.archivebate}</div>

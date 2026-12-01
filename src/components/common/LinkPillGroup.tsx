@@ -9,7 +9,7 @@ import {
 import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
 import { CustomLink } from '../../types/models';
-import { buildModelUrls, normalizeExternalUrl } from '../../utils/sanitizer';
+import { buildModelUrls, buildOriginalProfileUrl, normalizeExternalUrl } from '../../utils/sanitizer';
 
 interface LinkPillGroupProps {
   username: string;
@@ -28,7 +28,9 @@ export const LinkPillGroup: React.FC<LinkPillGroupProps> = ({
 }) => {
   const { data } = useAppStore();
   const urls = buildModelUrls(username, data.settings.urlTemplates);
-  const normalizedOriginal = originalLink ? normalizeExternalUrl(originalLink) : '';
+  const normalizedOriginal = originalLink
+    ? normalizeExternalUrl(originalLink)
+    : buildOriginalProfileUrl(username);
 
   const openUrl = (e: React.MouseEvent, url: string) => {
     e.stopPropagation();

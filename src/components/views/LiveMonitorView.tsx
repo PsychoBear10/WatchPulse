@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Bookmark,
   CalendarClock,
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Circle,
   Clock,
   EyeOff,
   LayoutGrid,
@@ -188,6 +190,11 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     toggleCbexplorer,
     updateSettings,
     notify,
+    activeRecordingsByUsername,
+    startManualRecording,
+    stopRecording,
+    addLiveBookmark,
+    toggleModelAutoDvr,
   } = useAppStore();
 
   const hoverTimerRef = useRef<number | null>(null);
@@ -1416,6 +1423,74 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     </span>
                   </button>
                 )}
+
+                {layoutMode === 'single' && activeModel && desktopBridge.isElectron() && (() => {
+                  const activeRec =
+                    activeRecordingsByUsername[activeModel.username.toLowerCase()];
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          activeRec
+                            ? void stopRecording(activeModel.username)
+                            : void startManualRecording(activeModel.username)
+                        }
+                        title={
+                          activeRec
+                            ? 'Recording Audio + Video in background. Click to stop and finalize MP4.'
+                            : 'Record stream now (Audio + Video -> .mp4 in Vault)'
+                        }
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all active:scale-95 ${
+                          activeRec
+                            ? 'bg-rose-600/90 text-white border-rose-400 shadow-[0_0_12px_rgba(244,63,94,0.45)]'
+                            : 'bg-white/[0.06] hover:bg-rose-500/20 text-slate-200 hover:text-rose-200 border-white/15'
+                        }`}
+                      >
+                        <Circle
+                          className={`w-3 h-3 ${
+                            activeRec
+                              ? 'fill-white text-white animate-pulse'
+                              : 'fill-rose-400 text-rose-400'
+                          }`}
+                        />
+                        <span>
+                          {activeRec
+                            ? `Stop REC (${Math.floor(activeRec.durationSec / 60)}m ${activeRec.durationSec % 60}s)`
+                            : 'Record MP4'}
+                        </span>
+                      </button>
+
+                      {activeRec && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void addLiveBookmark(activeModel.username, 'Stage Bookmark')
+                          }
+                          title="Pin timestamped chapter bookmark on this live recording"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-200"
+                        >
+                          <Bookmark className="w-3.5 h-3.5" />
+                          <span>Mark</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => toggleModelAutoDvr(activeModel.id)}
+                        title="Toggle Auto-DVR (automatically record whenever Public Live, even off-screen)"
+                        className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+                          activeModel.autoDvr
+                            ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                            : 'bg-white/[0.06] border-white/15 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <Radio className="w-3 h-3" />
+                        <span>{activeModel.autoDvr ? 'Auto-DVR ON' : 'Auto-DVR'}</span>
+                      </button>
+                    </>
+                  );
+                })()}
               </>
             )}
 
@@ -1956,6 +2031,35 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                                 Wall
                               </button>
                             )}
+                            {live && desktopBridge.isElectron() && (() => {
+                              const rec = activeRecordingsByUsername[model.username.toLowerCase()];
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (rec) void stopRecording(model.username);
+                                    else void startManualRecording(model.username);
+                                  }}
+                                  title={
+                                    rec
+                                      ? `Recording Audio+Video (${Math.floor(rec.durationSec / 60)}m). Click to stop & save MP4.`
+                                      : 'Start Audio+Video MP4 Recording'
+                                  }
+                                  className={`p-1 rounded-md border transition-opacity ${
+                                    rec
+                                      ? 'bg-rose-600 text-white border-rose-300 opacity-100 animate-pulse'
+                                      : 'bg-black/70 text-rose-300 hover:text-white hover:bg-rose-600/70 border-white/15 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                                  }`}
+                                >
+                                  <Circle
+                                    className={`w-3 h-3 ${
+                                      rec ? 'fill-white' : 'fill-rose-400'
+                                    }`}
+                                  />
+                                </button>
+                              );
+                            })()}
                             {live && (
                               <button
                                 type="button"

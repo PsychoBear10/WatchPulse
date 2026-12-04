@@ -182,6 +182,11 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [open, onClose, matrixResult.peakWindow, now]);
 
+  // Reset active inspector search when switching cells so small cells cannot hide an active query
+  useEffect(() => {
+    setInspectorSearch('');
+  }, [selectedCellCoord?.dayIndex, selectedCellCoord?.hour]);
+
   if (!open) return null;
 
   const curDayIndex = (now.getDay() + 6) % 7; // Mon=0..Sun=6
@@ -234,11 +239,6 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
       setTimeFilter('all');
     }
   };
-
-  // Reset active inspector search when switching cells so small cells cannot hide an active query
-  useEffect(() => {
-    setInspectorSearch('');
-  }, [selectedCellCoord?.dayIndex, selectedCellCoord?.hour]);
 
   // Filtered inspector models
   const inspectorModels = (selectedCell?.models || []).filter((item) => {

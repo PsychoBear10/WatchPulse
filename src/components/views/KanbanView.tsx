@@ -89,12 +89,24 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
   const KANBAN_PAGE_SIZE = 50;
   const [columnLimits, setColumnLimits] = useState<Record<string, number>>({});
 
+  const validColIdSet = useMemo(() => {
+    const s = new Set<string>(['inbox']);
+    for (const t of data.tiers) s.add(t.id);
+    return s;
+  }, [data.tiers]);
+
+  useEffect(() => {
+    if (tagFilter !== 'all' && !allKnownTags.includes(tagFilter)) {
+      setTagFilter('all');
+    }
+  }, [allKnownTags, tagFilter]);
+
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (filteredModels.length > 0) {
       const firstId = filteredModels[0].id;
       const model = filteredModels[0];
-      const colId = model.tierId;
+      const colId = validColIdSet.has(model.tierId) ? model.tierId : 'inbox';
       const colCards = modelsByColumn.get(colId) ?? [];
       const cardIdx = colCards.findIndex((m) => m.id === firstId);
       if (cardIdx !== -1) {
@@ -196,12 +208,21 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
   const totalByColumn = useMemo(() => {
     const counts = new Map<string, number>();
     for (const m of data.models) {
-      counts.set(m.tierId, (counts.get(m.tierId) ?? 0) + 1);
+      const colId = validColIdSet.has(m.tierId) ? m.tierId : 'inbox';
+      counts.set(colId, (counts.get(colId) ?? 0) + 1);
     }
     return counts;
-  }, [data.models]);
+  }, [data.models, validColIdSet]);
 
   const handleDragStart = (e: React.DragEvent, modelId: string) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      target.closest('button, a, select, input, textarea, [data-no-drag]')
+    ) {
+      e.preventDefault();
+      return;
+    }
     setDraggedModelId(modelId);
     e.dataTransfer.effectAllowed = 'move';
     e.dataTransfer.setData('text/plain', modelId);
@@ -234,25 +255,13 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
       .map((m) => m.id);
 
     if (moving.tierId === targetColId) {
-      const visibleCol = modelsByColumn.get(targetColId) ?? [];
-      const fromVisibleIdx = visibleCol.findIndex((m) => m.id === modelId);
-      const overVisibleIdx =
-        dragOverCardId && dragOverCardId !== modelId
-          ? visibleCol.findIndex((m) => m.id === dragOverCardId)
-          : -1;
-
       const remaining = fullTargetIds.filter((id) => id !== modelId);
       let insertIndex = remaining.length;
 
       if (dragOverCardId && dragOverCardId !== modelId) {
         const anchorIdx = remaining.indexOf(dragOverCardId);
         if (anchorIdx !== -1) {
-          insertIndex =
-            fromVisibleIdx !== -1 &&
-            overVisibleIdx !== -1 &&
-            fromVisibleIdx < overVisibleIdx
-              ? anchorIdx + 1
-              : anchorIdx;
+          insertIndex = anchorIdx;
         }
       }
 
@@ -394,7 +403,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-all active:scale-95"
           >
             <Plus className="w-3.5 h-3.5" />
-            + Add Model
+            Add
           </button>
         </div>
       </div>
@@ -435,6 +444,9 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
               >
                 {/* Column Header */}
                 <div
+                  onDragOver={() => {
+                    if (dragOverCardId !== null) setDragOverCardId(null);
+                  }}
                   className="px-3.5 py-3 border-b border-white/[0.07] rounded-t-2xl bg-white/[0.02] flex items-center justify-between gap-2"
                   style={{ borderTop: `3px solid ${col.color}` }}
                 >
@@ -474,7 +486,14 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                 </div>
 
                 {/* Cards Stack */}
-                <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5">
+                <div
+                  onDragOver={(e) => {
+                    if (e.target === e.currentTarget && dragOverCardId !== null) {
+                      setDragOverCardId(null);
+                    }
+                  }}
+                  className="flex-1 overflow-y-auto p-2.5 space-y-2.5"
+                >
                   {colCards.length === 0 ? (
                     <div
                       className={`h-24 rounded-xl border border-dashed flex items-center justify-center text-[11px] transition-colors ${
@@ -501,6 +520,10 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                           onDragEnd={handleDragEnd}
                           onDragOver={(e) => {
                             e.preventDefault();
+                            e.stopPropagation();
+                            if (dragOverColumnId !== col.id) {
+                              setDragOverColumnId(col.id);
+                            }
                             if (dragOverCardId !== model.id) {
                               setDragOverCardId(model.id);
                             }
@@ -674,6 +697,9 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                     {hasMoreCards && (
                       <button
                         type="button"
+                        onDragOver={() => {
+                          if (dragOverCardId !== null) setDragOverCardId(null);
+                        }}
                         onClick={() =>
                           setColumnLimits((prev) => ({
                             ...prev,

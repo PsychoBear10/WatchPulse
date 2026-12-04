@@ -1,9 +1,13 @@
 import {
+  ActiveExternalVodDownload,
   AppData,
   AppInfo,
   DvrSettings,
   DvrStatusSnapshot,
   DvrSyncPayload,
+  ExternalVodDownloadResult,
+  ExternalVodResolveResult,
+  ExternalVodThumbnailResult,
   FfmpegStatus,
   LiveFetchResult,
   LiveFeedConfig,
@@ -14,6 +18,7 @@ import {
   PipParams,
   PipState,
   RecordingFinishedEvent,
+  RenameVaultItemResult,
   SaveFileResult,
   SnapshotCapturedEvent,
   SnapshotSettings,
@@ -66,6 +71,10 @@ export const DEFAULT_DVR_SETTINGS: DvrSettings = {
   reconnectGraceSec: 90,
   recordPublicOnly: true,
   ffmpegPath: '',
+  backupReminderEnabled: true,
+  backupWarningPct: 10,
+  backupCriticalPct: 3,
+  backupSnoozeHours: 24,
 };
 
 export const DEFAULT_SNAPSHOT_SETTINGS: SnapshotSettings = {
@@ -176,7 +185,11 @@ export const desktopBridge = {
       // ignore corrupted fallback storage
     }
     const defaults = createDefaultAppData();
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(defaults));
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(defaults));
+    } catch {
+      // ignore storage quota/privacy mode failures
+    }
     return defaults;
   },
 
@@ -184,7 +197,11 @@ export const desktopBridge = {
     if (window.electronAPI) {
       return window.electronAPI.saveData(data);
     }
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(data));
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(data));
+    } catch {
+      // ignore storage quota/privacy mode failures
+    }
     return data;
   },
 
@@ -204,6 +221,9 @@ export const desktopBridge = {
     if (!url) return false;
     if (window.electronAPI) {
       return window.electronAPI.openExternal(url);
+    }
+    if (!/^https?:\/\//i.test(url.trim())) {
+      return false;
     }
     window.open(url, '_blank', 'noopener,noreferrer');
     return true;
@@ -250,7 +270,7 @@ export const desktopBridge = {
     a.href = url;
     a.download = params.defaultName;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return { canceled: false, filePath: params.defaultName };
   },
 
@@ -258,15 +278,23 @@ export const desktopBridge = {
     if (window.electronAPI) {
       return window.electronAPI.copyText(text);
     }
-    await navigator.clipboard.writeText(text);
-    return true;
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      return false;
+    }
   },
 
   async readClipboardText(): Promise<string> {
     if (window.electronAPI) {
       return window.electronAPI.readClipboardText();
     }
-    return navigator.clipboard.readText();
+    try {
+      return await navigator.clipboard.readText();
+    } catch {
+      return '';
+    }
   },
 
   async getAppInfo(): Promise<AppInfo> {
@@ -287,19 +315,61 @@ export const desktopBridge = {
       return window.electronAPI.fetchLiveJson(url, authHeader);
     }
     const started = Date.now();
+    if (!/^https?:\/\//i.test(String(url || '').trim())) {
+      return {
+        ok: false,
+        status: 0,
+        latencyMs: 0,
+        contentType: '',
+        error: 'Only http:// and https:// URLs are permitted.',
+      };
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12_000);
     try {
       const headers: Record<string, string> = {};
       if (authHeader?.trim()) {
         headers.Authorization = authHeader.trim();
       }
-      const res = await fetch(url, { headers });
-      const data = await res.json();
+      const res = await fetch(url, { headers, signal: controller.signal });
+      const latencyMs = Date.now() - started;
+      const contentType = res.headers.get('content-type') || '';
+      const text = await res.text();
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          latencyMs,
+          contentType,
+          error: `HTTP ${res.status} ${res.statusText}`.trim(),
+          rawSnippet: text.slice(0, 260),
+        };
+      }
+      let data: unknown = text;
+      if (text.trim().startsWith('{') || text.trim().startsWith('[') || contentType.includes('json')) {
+        try {
+          data = JSON.parse(text);
+        } catch (parseErr) {
+          return {
+            ok: false,
+            status: res.status,
+            latencyMs,
+            contentType,
+            error:
+              parseErr instanceof Error
+                ? `Invalid JSON response: ${parseErr.message}`
+                : 'Invalid JSON response',
+            rawSnippet: text.slice(0, 260),
+          };
+        }
+      }
       return {
-        ok: res.ok,
+        ok: true,
         status: res.status,
-        latencyMs: Date.now() - started,
-        contentType: res.headers.get('content-type') || '',
+        latencyMs,
+        contentType,
         data,
+        rawSnippet: text.slice(0, 260),
       };
     } catch (err) {
       return {
@@ -309,6 +379,8 @@ export const desktopBridge = {
         contentType: '',
         error: err instanceof Error ? err.message : 'Fetch failed',
       };
+    } finally {
+      window.clearTimeout(timer);
     }
   },
 
@@ -412,6 +484,34 @@ export const desktopBridge = {
       return window.electronAPI.isWindowMaximized();
     }
     return false;
+  },
+
+  async setFullscreenWindow(): Promise<boolean> {
+    if (window.electronAPI?.setFullscreenWindow) {
+      return window.electronAPI.setFullscreenWindow();
+    }
+    return false;
+  },
+
+  async setStandardMaximizedWindow(): Promise<boolean> {
+    if (window.electronAPI?.setStandardMaximizedWindow) {
+      return window.electronAPI.setStandardMaximizedWindow();
+    }
+    return false;
+  },
+
+  async isWindowFullscreen(): Promise<boolean> {
+    if (window.electronAPI?.isWindowFullscreen) {
+      return window.electronAPI.isWindowFullscreen();
+    }
+    return false;
+  },
+
+  onWindowFullscreenChange(callback: (isFullScreen: boolean) => void): (() => void) {
+    if (window.electronAPI?.onWindowFullscreenChange) {
+      return window.electronAPI.onWindowFullscreenChange(callback);
+    }
+    return () => {};
   },
 
   onWindowMaximizeChange(callback: (isMaximized: boolean) => void): (() => void) {
@@ -531,10 +631,26 @@ export const desktopBridge = {
   async addRecordingMarker(params: {
     filePath: string;
     offsetSec: number;
+    endSec?: number;
     label: string;
+    description?: string;
   }): Promise<VaultMarker | null> {
     if (window.electronAPI?.addRecordingMarker) {
       return window.electronAPI.addRecordingMarker(params);
+    }
+    return null;
+  },
+
+  async updateRecordingMarker(params: {
+    filePath: string;
+    markerId: string;
+    label: string;
+    description?: string;
+    offsetSec?: number;
+    endSec?: number | null;
+  }): Promise<VaultMarker | null> {
+    if (window.electronAPI?.updateRecordingMarker) {
+      return window.electronAPI.updateRecordingMarker(params);
     }
     return null;
   },
@@ -549,12 +665,36 @@ export const desktopBridge = {
     return false;
   },
 
+  async markVaultCloudBackup(params: {
+    filePath: string;
+    backedUp: boolean;
+    cloudUrl?: string;
+  }): Promise<boolean> {
+    if (window.electronAPI?.markVaultCloudBackup) {
+      return window.electronAPI.markVaultCloudBackup(params);
+    }
+    return false;
+  },
+
+  async showVaultItemInFolder(filePath: string): Promise<void> {
+    if (window.electronAPI?.showVaultItemInFolder) {
+      await window.electronAPI.showVaultItemInFolder(filePath);
+    }
+  },
+
+  async showDesktopNotification(title: string, body: string): Promise<void> {
+    if (window.electronAPI?.showDesktopNotification) {
+      await window.electronAPI.showDesktopNotification({ title, body });
+    }
+  },
+
   async trimRecordingClip(params: {
     filePath: string;
     startSec: number;
     endSec: number;
     label?: string;
     deleteOriginal?: boolean;
+    frameAccurate?: boolean;
   }): Promise<{ ok: boolean; clip?: VaultRecordingItem; error?: string }> {
     if (window.electronAPI?.trimRecordingClip) {
       return window.electronAPI.trimRecordingClip(params);
@@ -562,9 +702,116 @@ export const desktopBridge = {
     return { ok: false, error: 'Trim requires desktop app.' };
   },
 
+  async renameVaultClip(params: {
+    filePath: string;
+    newName: string;
+  }): Promise<RenameVaultItemResult> {
+    if (window.electronAPI?.renameVaultClip) {
+      return window.electronAPI.renameVaultClip(params);
+    }
+    return { ok: false, error: 'Rename requires desktop app.' };
+  },
+
   async deleteVaultItem(filePath: string): Promise<boolean> {
     if (window.electronAPI?.deleteVaultItem) {
       return window.electronAPI.deleteVaultItem(filePath);
+    }
+    return false;
+  },
+
+  async pickExternalVodFile(): Promise<{
+    canceled: boolean;
+    filePath?: string;
+    fileName?: string;
+  }> {
+    if (window.electronAPI?.pickExternalVodFile) {
+      return window.electronAPI.pickExternalVodFile();
+    }
+    return { canceled: true };
+  },
+
+  async resolveExternalVodStream(url: string): Promise<ExternalVodResolveResult> {
+    if (window.electronAPI?.resolveExternalVodStream) {
+      return window.electronAPI.resolveExternalVodStream(url);
+    }
+    return { ok: false, error: 'External VOD resolver requires desktop app.' };
+  },
+
+  async downloadExternalVod(params: {
+    username: string;
+    entryId?: string;
+    urlOrPath: string;
+    title?: string;
+    headers?: Record<string, string>;
+  }): Promise<ExternalVodDownloadResult> {
+    if (window.electronAPI?.downloadExternalVod) {
+      return window.electronAPI.downloadExternalVod(params);
+    }
+    return { ok: false, error: 'External VOD download requires desktop app.' };
+  },
+
+  async startExternalVodDownload(params: {
+    username: string;
+    entryId: string;
+    urlOrPath: string;
+    title?: string;
+    rawStreamUrl?: string;
+    headers?: Record<string, string>;
+  }): Promise<{ started: boolean; downloadId?: string; error?: string }> {
+    if (window.electronAPI?.startExternalVodDownload) {
+      return window.electronAPI.startExternalVodDownload(params);
+    }
+    return { started: false, error: 'Background download requires desktop app.' };
+  },
+
+  async cancelExternalVodDownload(idOrEntryId: string): Promise<boolean> {
+    if (window.electronAPI?.cancelExternalVodDownload) {
+      return window.electronAPI.cancelExternalVodDownload(idOrEntryId);
+    }
+    return false;
+  },
+
+  async getExternalVodDownloads(): Promise<ActiveExternalVodDownload[]> {
+    if (window.electronAPI?.getExternalVodDownloads) {
+      return window.electronAPI.getExternalVodDownloads();
+    }
+    return [];
+  },
+
+  onExternalVodDownloadsChanged(
+    callback: (downloads: ActiveExternalVodDownload[]) => void
+  ): (() => void) {
+    if (window.electronAPI?.onExternalVodDownloadsChanged) {
+      return window.electronAPI.onExternalVodDownloadsChanged(callback);
+    }
+    return () => {};
+  },
+
+  async registerExternalVodLocalPath(filePath: string): Promise<boolean> {
+    if (window.electronAPI?.registerExternalVodLocalPath) {
+      return window.electronAPI.registerExternalVodLocalPath(filePath);
+    }
+    return false;
+  },
+
+  async pullExternalVodThumbnail(params: {
+    username: string;
+    entryId: string;
+    urlOrPath: string;
+  }): Promise<ExternalVodThumbnailResult> {
+    if (window.electronAPI?.pullExternalVodThumbnail) {
+      return window.electronAPI.pullExternalVodThumbnail(params);
+    }
+    return { ok: false, error: 'Thumbnail extractor requires desktop app.' };
+  },
+
+  getExternalVodMediaUrl(filePath: string): string {
+    return `local-media://ext?path=${encodeURIComponent(filePath)}`;
+  },
+
+  async revealExternalFile(filePath: string): Promise<boolean> {
+    if (window.electronAPI?.revealExternalFile) {
+      return window.electronAPI.revealExternalFile(filePath);
     }
     return false;
   },

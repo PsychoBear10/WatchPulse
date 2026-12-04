@@ -87,6 +87,7 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
   const hlsRef = useRef<Hls | null>(null);
   const lastReloadRef = useRef(reloadToken);
   const mutedRef = useRef(muted);
+  const snapTimerRef = useRef<number | null>(null);
 
   const [resolving, setResolving] = useState(videoOnly);
   const [hlsUrl, setHlsUrl] = useState<string | null>(null);
@@ -126,20 +127,44 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
         source: 'manual',
       });
     } finally {
-      setTimeout(() => setSnapping(false), 450);
+      if (snapTimerRef.current !== null) {
+        window.clearTimeout(snapTimerRef.current);
+      }
+      snapTimerRef.current = window.setTimeout(() => {
+        snapTimerRef.current = null;
+        setSnapping(false);
+      }, 450);
     }
   };
 
   useEffect(() => {
+    return () => {
+      if (snapTimerRef.current !== null) {
+        window.clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (typeof window !== 'undefined' && Boolean(window.electronAPI)) {
+      let cancelled = false;
       setPipSupported(true);
       const clean = username.trim().toLowerCase();
       void desktopBridge.getPipState().then((state) => {
-        setIsPipActive(Boolean(state.isOpen && state.username === clean));
+        if (!cancelled) {
+          setIsPipActive(Boolean(state.isOpen && state.username === clean));
+        }
       });
-      return desktopBridge.onPipStateChanged((state) => {
-        setIsPipActive(Boolean(state.isOpen && state.username === clean));
+      const unsub = desktopBridge.onPipStateChanged((state) => {
+        if (!cancelled) {
+          setIsPipActive(Boolean(state.isOpen && state.username === clean));
+        }
       });
+      return () => {
+        cancelled = true;
+        unsub();
+      };
     }
 
     setPipSupported(
@@ -162,6 +187,9 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
     return () => {
       video.removeEventListener('enterpictureinpicture', onEnterPip);
       video.removeEventListener('leavepictureinpicture', onLeavePip);
+      if (document.pictureInPictureElement === video) {
+        void document.exitPictureInPicture().catch(() => {});
+      }
     };
   }, [hlsUrl, fallbackToWebview]);
 
@@ -213,8 +241,8 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
     let cancelled = false;
     const forceRefresh = lastReloadRef.current !== reloadToken;
     lastReloadRef.current = reloadToken;
-
     const cleanKey = username.trim().toLowerCase();
+
     const cached = !forceRefresh ? getCachedStreamResolve(cleanKey) : undefined;
     if (
       cached &&

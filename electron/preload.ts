@@ -1,13 +1,28 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
+  ActiveExternalVodDownload,
   AppData,
   AppInfo,
+  DvrStatusSnapshot,
   DvrSyncPayload,
+  ExternalVodDownloadResult,
+  ExternalVodResolveResult,
+  ExternalVodThumbnailResult,
+  FfmpegStatus,
   LiveFetchResult,
+  LiveRoomInfo,
   LiveStreamResolveResult,
   OpenFileResult,
   OpenImageResult,
+  PipParams,
+  PipState,
+  RecordingFinishedEvent,
+  RenameVaultItemResult,
   SaveFileResult,
+  SnapshotCapturedEvent,
+  VaultMarker,
+  VaultOverviewData,
+  VaultRecordingItem,
 } from './types';
 
 // Prevent MaxListenersExceededWarning when 16+ streams or listeners are active
@@ -37,34 +52,26 @@ const electronAPI = {
   getAppInfo: (): Promise<AppInfo> => ipcRenderer.invoke('app:getInfo'),
   fetchLiveJson: (url: string, authHeader?: string): Promise<LiveFetchResult> =>
     ipcRenderer.invoke('live:fetchJson', { url, authHeader }),
-  checkWatchlistModels: (usernames: string[]): Promise<Record<string, unknown>> =>
+  checkWatchlistModels: (usernames: string[]): Promise<Record<string, LiveRoomInfo>> =>
     ipcRenderer.invoke('live:checkWatchlistModels', usernames),
   resolveLiveStream: (username: string): Promise<LiveStreamResolveResult> =>
     ipcRenderer.invoke('live:resolveStream', username),
   deleteThumbnail: (mediaUrl: string): Promise<boolean> =>
     ipcRenderer.invoke('media:deleteThumbnail', mediaUrl),
-  openPip: (params: {
-    username: string;
-    muted?: boolean;
-    videoOnly?: boolean;
-    embedTemplate?: string;
-  }) => ipcRenderer.invoke('pip:open', params),
+  openPip: (params: PipParams): Promise<PipState> =>
+    ipcRenderer.invoke('pip:open', params),
   closePip: (): Promise<boolean> => ipcRenderer.invoke('pip:close'),
-  togglePip: (params: {
-    username: string;
-    muted?: boolean;
-    videoOnly?: boolean;
-    embedTemplate?: string;
-  }) => ipcRenderer.invoke('pip:toggle', params),
-  getPipState: () => ipcRenderer.invoke('pip:getState'),
+  togglePip: (params: PipParams): Promise<PipState> =>
+    ipcRenderer.invoke('pip:toggle', params),
+  getPipState: (): Promise<PipState> => ipcRenderer.invoke('pip:getState'),
   focusMainWindow: (): Promise<void> => ipcRenderer.invoke('pip:focusMainWindow'),
-  onPipStateChanged: (callback: (state: unknown) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, state: unknown) => callback(state);
+  onPipStateChanged: (callback: (state: PipState) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, state: PipState) => callback(state);
     ipcRenderer.on('pip:stateChanged', handler);
     return () => ipcRenderer.removeListener('pip:stateChanged', handler);
   },
-  onPipNavigate: (callback: (params: unknown) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, params: unknown) => callback(params);
+  onPipNavigate: (callback: (params: PipParams) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, params: PipParams) => callback(params);
     ipcRenderer.on('pip:navigate', handler);
     return () => ipcRenderer.removeListener('pip:navigate', handler);
   },
@@ -78,56 +85,147 @@ const electronAPI = {
     ipcRenderer.on('window:maximize-change', handler);
     return () => ipcRenderer.removeListener('window:maximize-change', handler);
   },
+  setFullscreenWindow: (): Promise<boolean> => ipcRenderer.invoke('window:setFullScreen'),
+  setStandardMaximizedWindow: (): Promise<boolean> =>
+    ipcRenderer.invoke('window:setStandardMaximized'),
+  isWindowFullscreen: (): Promise<boolean> => ipcRenderer.invoke('window:isFullScreen'),
+  onWindowFullscreenChange: (callback: (isFullScreen: boolean) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, isFullScreen: boolean) =>
+      callback(isFullScreen);
+    ipcRenderer.on('window:fullscreen-change', handler);
+    return () => ipcRenderer.removeListener('window:fullscreen-change', handler);
+  },
 
   // v4.0 DVR, Vault, Snapshot & Tray IPC
-  pickVaultFolder: () => ipcRenderer.invoke('dialog:pickVaultFolder'),
-  pickFfmpegBinary: () => ipcRenderer.invoke('dialog:pickFfmpegBinary'),
+  pickVaultFolder: (): Promise<{ canceled: boolean; folderPath?: string }> =>
+    ipcRenderer.invoke('dialog:pickVaultFolder'),
+  pickFfmpegBinary: (): Promise<{ canceled: boolean; filePath?: string }> =>
+    ipcRenderer.invoke('dialog:pickFfmpegBinary'),
   openVaultFolder: (username?: string): Promise<void> =>
     ipcRenderer.invoke('shell:openVaultFolder', username),
-  detectFfmpeg: (customPath?: string) => ipcRenderer.invoke('dvr:detectFfmpeg', customPath),
-  syncDvrState: (payload: DvrSyncPayload) => ipcRenderer.invoke('dvr:syncState', payload),
-  getDvrStatus: () => ipcRenderer.invoke('dvr:getStatus'),
-  startRecording: (username: string) => ipcRenderer.invoke('dvr:startRecording', username),
-  stopRecording: (username: string) => ipcRenderer.invoke('dvr:stopRecording', username),
-  setDvrPaused: (paused: boolean) => ipcRenderer.invoke('dvr:setPaused', paused),
-  addLiveBookmark: (username: string, label?: string) =>
+  detectFfmpeg: (customPath?: string): Promise<FfmpegStatus> =>
+    ipcRenderer.invoke('dvr:detectFfmpeg', customPath),
+  syncDvrState: (payload: DvrSyncPayload): Promise<DvrStatusSnapshot | null> =>
+    ipcRenderer.invoke('dvr:syncState', payload),
+  getDvrStatus: (): Promise<DvrStatusSnapshot | null> =>
+    ipcRenderer.invoke('dvr:getStatus'),
+  startRecording: (username: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('dvr:startRecording', username),
+  stopRecording: (username: string): Promise<boolean> =>
+    ipcRenderer.invoke('dvr:stopRecording', username),
+  setDvrPaused: (paused: boolean): Promise<boolean> =>
+    ipcRenderer.invoke('dvr:setPaused', paused),
+  addLiveBookmark: (username: string, label?: string): Promise<boolean> =>
     ipcRenderer.invoke('dvr:addLiveBookmark', { username, label }),
   captureSnapshotNow: (params: {
     username: string;
     dataUrl?: string;
     source?: 'manual' | 'auto' | 'dvr';
-  }) => ipcRenderer.invoke('vault:captureSnapshotNow', params),
-  listVaultMedia: (username?: string) => ipcRenderer.invoke('vault:listMedia', username),
-  toggleRecordingStar: (filePath: string) =>
+  }): Promise<SnapshotCapturedEvent | null> =>
+    ipcRenderer.invoke('vault:captureSnapshotNow', params),
+  listVaultMedia: (username?: string): Promise<VaultOverviewData> =>
+    ipcRenderer.invoke('vault:listMedia', username),
+  toggleRecordingStar: (filePath: string): Promise<boolean> =>
     ipcRenderer.invoke('vault:toggleRecordingStar', filePath),
-  toggleSnapshotStar: (filePath: string) =>
+  toggleSnapshotStar: (filePath: string): Promise<boolean> =>
     ipcRenderer.invoke('vault:toggleSnapshotStar', filePath),
-  addRecordingMarker: (params: { filePath: string; offsetSec: number; label: string }) =>
-    ipcRenderer.invoke('vault:addRecordingMarker', params),
-  deleteRecordingMarker: (params: { filePath: string; markerId: string }) =>
+  addRecordingMarker: (params: {
+    filePath: string;
+    offsetSec: number;
+    endSec?: number;
+    label: string;
+    description?: string;
+  }): Promise<VaultMarker | null> => ipcRenderer.invoke('vault:addRecordingMarker', params),
+  updateRecordingMarker: (params: {
+    filePath: string;
+    markerId: string;
+    label: string;
+    description?: string;
+    offsetSec?: number;
+    endSec?: number | null;
+  }): Promise<VaultMarker | null> => ipcRenderer.invoke('vault:updateRecordingMarker', params),
+  deleteRecordingMarker: (params: { filePath: string; markerId: string }): Promise<boolean> =>
     ipcRenderer.invoke('vault:deleteRecordingMarker', params),
+  markVaultCloudBackup: (params: {
+    filePath: string;
+    backedUp: boolean;
+    cloudUrl?: string;
+  }): Promise<boolean> => ipcRenderer.invoke('vault:markCloudBackup', params),
+  showVaultItemInFolder: (filePath: string): Promise<void> =>
+    ipcRenderer.invoke('vault:showItemInFolder', filePath),
+  showDesktopNotification: (params: { title: string; body: string }): Promise<void> =>
+    ipcRenderer.invoke('app:notify', params),
   trimRecordingClip: (params: {
     filePath: string;
     startSec: number;
     endSec: number;
     label?: string;
     deleteOriginal?: boolean;
-  }) => ipcRenderer.invoke('vault:trimRecordingClip', params),
-  deleteVaultItem: (filePath: string) =>
+    frameAccurate?: boolean;
+  }): Promise<{ ok: boolean; clip?: VaultRecordingItem; error?: string }> =>
+    ipcRenderer.invoke('vault:trimRecordingClip', params),
+  renameVaultClip: (params: {
+    filePath: string;
+    newName: string;
+  }): Promise<RenameVaultItemResult> => ipcRenderer.invoke('vault:renameClip', params),
+  deleteVaultItem: (filePath: string): Promise<boolean> =>
     ipcRenderer.invoke('vault:deleteItem', filePath),
-  onDvrStatusChanged: (callback: (status: unknown) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, status: unknown) =>
+  pickExternalVodFile: (): Promise<{ canceled: boolean; filePath?: string; fileName?: string }> =>
+    ipcRenderer.invoke('dialog:pickExternalVodFile'),
+  resolveExternalVodStream: (url: string): Promise<ExternalVodResolveResult> =>
+    ipcRenderer.invoke('vod:resolveStream', url),
+  downloadExternalVod: (params: {
+    username: string;
+    entryId?: string;
+    urlOrPath: string;
+    title?: string;
+    headers?: Record<string, string>;
+  }): Promise<ExternalVodDownloadResult> => ipcRenderer.invoke('vod:downloadToVault', params),
+  startExternalVodDownload: (params: {
+    username: string;
+    entryId: string;
+    urlOrPath: string;
+    title?: string;
+    rawStreamUrl?: string;
+    headers?: Record<string, string>;
+  }): Promise<{ started: boolean; downloadId?: string; error?: string }> =>
+    ipcRenderer.invoke('vod:startDownload', params),
+  cancelExternalVodDownload: (idOrEntryId: string): Promise<boolean> =>
+    ipcRenderer.invoke('vod:cancelDownload', idOrEntryId),
+  getExternalVodDownloads: (): Promise<ActiveExternalVodDownload[]> =>
+    ipcRenderer.invoke('vod:getDownloads'),
+  onExternalVodDownloadsChanged: (
+    callback: (downloads: ActiveExternalVodDownload[]) => void
+  ): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, downloads: ActiveExternalVodDownload[]) =>
+      callback(downloads);
+    ipcRenderer.on('vod:downloadsChanged', handler);
+    return () => ipcRenderer.removeListener('vod:downloadsChanged', handler);
+  },
+  registerExternalVodLocalPath: (filePath: string): Promise<boolean> =>
+    ipcRenderer.invoke('vod:registerLocalPath', filePath),
+  pullExternalVodThumbnail: (params: {
+    username: string;
+    entryId: string;
+    urlOrPath: string;
+  }): Promise<ExternalVodThumbnailResult> => ipcRenderer.invoke('vod:pullThumbnail', params),
+  revealExternalFile: (filePath: string): Promise<boolean> =>
+    ipcRenderer.invoke('shell:revealExternalFile', filePath),
+  onDvrStatusChanged: (callback: (status: DvrStatusSnapshot) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: DvrStatusSnapshot) =>
       callback(status);
     ipcRenderer.on('dvr:statusChanged', handler);
     return () => ipcRenderer.removeListener('dvr:statusChanged', handler);
   },
-  onRecordingFinished: (callback: (evt: unknown) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, evt: unknown) => callback(evt);
+  onRecordingFinished: (callback: (evt: RecordingFinishedEvent) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, evt: RecordingFinishedEvent) =>
+      callback(evt);
     ipcRenderer.on('dvr:recordingFinished', handler);
     return () => ipcRenderer.removeListener('dvr:recordingFinished', handler);
   },
-  onSnapshotCaptured: (callback: (evt: unknown) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, evt: unknown) => callback(evt);
+  onSnapshotCaptured: (callback: (evt: SnapshotCapturedEvent) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, evt: SnapshotCapturedEvent) =>
+      callback(evt);
     ipcRenderer.on('vault:snapshotCaptured', handler);
     return () => ipcRenderer.removeListener('vault:snapshotCaptured', handler);
   },

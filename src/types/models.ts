@@ -21,6 +21,53 @@ export interface CustomLink {
   id: string;
   label: string;
   url: string;
+  sourceType?: 'online' | 'local';
+}
+
+export interface RenameVaultItemResult {
+  ok: boolean;
+  fileName?: string;
+  filePath?: string;
+  mediaUrl?: string;
+  error?: string;
+}
+
+export interface ExternalVodResolveResult {
+  ok: boolean;
+  streamUrl?: string;
+  rawStreamUrl?: string;
+  streamType?: 'hls' | 'mp4' | 'webview';
+  headers?: Record<string, string>;
+  posterUrl?: string;
+  error?: string;
+}
+
+export interface ExternalVodDownloadResult {
+  ok: boolean;
+  item?: VaultRecordingItem;
+  downloadId?: string;
+  error?: string;
+}
+
+export interface ActiveExternalVodDownload {
+  id: string;
+  entryId: string;
+  username: string;
+  title: string;
+  urlOrPath: string;
+  phase: 'resolving' | 'downloading' | 'finalizing';
+  progressPct: number;
+  downloadedBytes: number;
+  outTimeSec: number;
+  durationSec: number;
+  speedText: string;
+  startedAtMs: number;
+}
+
+export interface ExternalVodThumbnailResult {
+  ok: boolean;
+  mediaUrl?: string;
+  error?: string;
 }
 
 export interface ManualActivityStats {
@@ -97,6 +144,10 @@ export interface DvrSettings {
   reconnectGraceSec: number;
   recordPublicOnly: boolean;
   ffmpegPath?: string;
+  backupReminderEnabled?: boolean;
+  backupWarningPct?: number;
+  backupCriticalPct?: number;
+  backupSnoozeHours?: number;
 }
 
 export interface SnapshotSettings {
@@ -154,7 +205,7 @@ export interface LiveRoomInfo {
   lastCheckedAt: string;
 }
 
-export type ActiveView = 'live' | 'sorter' | 'kanban' | 'grid' | 'vault';
+export type ActiveView = 'home' | 'live' | 'sorter' | 'kanban' | 'grid' | 'vault';
 
 export interface ImportCandidate {
   tempId: string;
@@ -256,7 +307,9 @@ export interface FfmpegStatus {
 export interface VaultMarker {
   id: string;
   offsetSec: number;
+  endSec?: number;
   label: string;
+  description?: string;
   kind: 'manual' | 'viewer_spike';
   viewers?: number;
   createdAt: string;
@@ -282,6 +335,9 @@ export interface VaultRecordingItem {
   isClip: boolean;
   isRecovered: boolean;
   isStarred: boolean;
+  backedUpToCloud?: boolean;
+  backedUpUrl?: string;
+  backedUpAt?: string;
   storyboardUrl?: string;
   markers: VaultMarker[];
   viewerPeak?: number;
@@ -321,6 +377,7 @@ export interface DvrStatusSnapshot {
   vaultFolder: string;
   vaultBytesUsed: number;
   freeDiskBytes: number;
+  totalDiskBytes?: number;
   pausedByGuardrail?: string;
   pausedManually?: boolean;
 }
@@ -329,6 +386,7 @@ export interface VaultOverviewData {
   vaultFolder: string;
   vaultBytesUsed: number;
   freeDiskBytes: number;
+  totalDiskBytes?: number;
   recordings: VaultRecordingItem[];
   snapshots: VaultSnapshotItem[];
 }
@@ -409,8 +467,8 @@ export interface ElectronBridgeAPI {
   pickFfmpegBinary?: () => Promise<{ canceled: boolean; filePath?: string }>;
   openVaultFolder?: (username?: string) => Promise<void>;
   detectFfmpeg?: (customPath?: string) => Promise<FfmpegStatus>;
-  syncDvrState?: (payload: DvrSyncPayload) => Promise<DvrStatusSnapshot>;
-  getDvrStatus?: () => Promise<DvrStatusSnapshot>;
+  syncDvrState?: (payload: DvrSyncPayload) => Promise<DvrStatusSnapshot | null>;
+  getDvrStatus?: () => Promise<DvrStatusSnapshot | null>;
   startRecording?: (username: string) => Promise<{ ok: boolean; error?: string }>;
   stopRecording?: (username: string) => Promise<boolean>;
   setDvrPaused?: (paused: boolean) => Promise<boolean>;
@@ -426,20 +484,80 @@ export interface ElectronBridgeAPI {
   addRecordingMarker?: (params: {
     filePath: string;
     offsetSec: number;
+    endSec?: number;
     label: string;
+    description?: string;
+  }) => Promise<VaultMarker | null>;
+  updateRecordingMarker?: (params: {
+    filePath: string;
+    markerId: string;
+    label: string;
+    description?: string;
+    offsetSec?: number;
+    endSec?: number | null;
   }) => Promise<VaultMarker | null>;
   deleteRecordingMarker?: (params: {
     filePath: string;
     markerId: string;
   }) => Promise<boolean>;
+  markVaultCloudBackup?: (params: {
+    filePath: string;
+    backedUp: boolean;
+    cloudUrl?: string;
+  }) => Promise<boolean>;
+  showVaultItemInFolder?: (filePath: string) => Promise<void>;
+  showDesktopNotification?: (params: { title: string; body: string }) => Promise<void>;
   trimRecordingClip?: (params: {
     filePath: string;
     startSec: number;
     endSec: number;
     label?: string;
     deleteOriginal?: boolean;
+    frameAccurate?: boolean;
   }) => Promise<{ ok: boolean; clip?: VaultRecordingItem; error?: string }>;
+  renameVaultClip?: (params: {
+    filePath: string;
+    newName: string;
+  }) => Promise<RenameVaultItemResult>;
   deleteVaultItem?: (filePath: string) => Promise<boolean>;
+  pickExternalVodFile?: () => Promise<{
+    canceled: boolean;
+    filePath?: string;
+    fileName?: string;
+  }>;
+  resolveExternalVodStream?: (url: string) => Promise<ExternalVodResolveResult>;
+  downloadExternalVod?: (params: {
+    username: string;
+    entryId?: string;
+    urlOrPath: string;
+    title?: string;
+    headers?: Record<string, string>;
+  }) => Promise<ExternalVodDownloadResult>;
+  startExternalVodDownload?: (params: {
+    username: string;
+    entryId: string;
+    urlOrPath: string;
+    title?: string;
+    rawStreamUrl?: string;
+    headers?: Record<string, string>;
+  }) => Promise<{ started: boolean; downloadId?: string; error?: string }>;
+  cancelExternalVodDownload?: (idOrEntryId: string) => Promise<boolean>;
+  getExternalVodDownloads?: () => Promise<ActiveExternalVodDownload[]>;
+  onExternalVodDownloadsChanged?: (
+    callback: (downloads: ActiveExternalVodDownload[]) => void
+  ) => () => void;
+  registerExternalVodLocalPath?: (filePath: string) => Promise<boolean>;
+  pullExternalVodThumbnail?: (params: {
+    username: string;
+    entryId: string;
+    urlOrPath: string;
+  }) => Promise<ExternalVodThumbnailResult>;
+  getExternalVodMediaUrl?: (filePath: string) => string;
+  revealExternalFile?: (filePath: string) => Promise<boolean>;
+  setFullscreenWindow?: () => Promise<boolean>;
+  setStandardMaximizedWindow?: () => Promise<boolean>;
+  isWindowFullscreen?: () => Promise<boolean>;
+  onWindowFullscreenChange?: (callback: (isFullScreen: boolean) => void) => () => void;
   onDvrStatusChanged?: (callback: (status: DvrStatusSnapshot) => void) => () => void;
   onRecordingFinished?: (callback: (event: RecordingFinishedEvent) => void) => () => void;
   onSnapshotCaptured?: (callback: (event: SnapshotCapturedEvent) => void) => () => void;

@@ -19,7 +19,7 @@ export function getTierLabel(
 
 export function escapeCsv(value: string): string {
   if (!value) return value;
-  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /^\s*[=+\-@\t\r]/.test(value) ? `'${value}` : value;
 }
 
 export const escapeCsvFormulaCell = escapeCsv;
@@ -59,10 +59,23 @@ export function exportModelsToJson(
   appData: AppData,
   modelsSubset?: ModelRecord[]
 ): string {
-  const payload: AppData = {
-    ...appData,
-    models: modelsSubset ?? appData.models,
-  };
+  const payload: AppData = modelsSubset
+    ? {
+        ...appData,
+        models: modelsSubset,
+        trashedModels: [],
+        settings: {
+          ...appData.settings,
+          liveFeed: {
+            ...appData.settings.liveFeed,
+            authHeader: '',
+          },
+        },
+      }
+    : {
+        ...appData,
+        models: appData.models,
+      };
   return JSON.stringify(payload, null, 2);
 }
 

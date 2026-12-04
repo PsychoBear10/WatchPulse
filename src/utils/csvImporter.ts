@@ -11,6 +11,13 @@ function normalizeHeader(header: string): string {
   return header.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+const EXACT_USERNAME_HEADERS = new Set([
+  'username',
+  'user',
+  'handle',
+  'account',
+]);
+
 const NAME_HEADERS = new Set([
   'modelname',
   'model',
@@ -21,6 +28,10 @@ const NAME_HEADERS = new Set([
   'performer',
   'account',
 ]);
+
+function stripCsvEscapePrefix(val: string): string {
+  return /^'[=+\-@\t\r]/.test(val) ? val.slice(1) : val;
+}
 
 const LINK_HEADERS = new Set([
   'originallink',
@@ -92,9 +103,13 @@ export function parseImportInput(
     return { candidates: [], warnings };
   }
 
-  // Detect if the first row is a header row
+  // Detect if the first row is a header row (prefer explicit Username/Handle column over Model Name)
   const firstRowNormalized = rows[0].map(normalizeHeader);
-  const nameColIdx = firstRowNormalized.findIndex((h) => NAME_HEADERS.has(h));
+  const exactUsernameIdx = firstRowNormalized.findIndex((h) => EXACT_USERNAME_HEADERS.has(h));
+  const fallbackNameIdx = firstRowNormalized.findIndex((h) => NAME_HEADERS.has(h));
+  const nameColIdx = exactUsernameIdx !== -1 ? exactUsernameIdx : fallbackNameIdx;
+  const displayNameColIdx =
+    fallbackNameIdx !== -1 && fallbackNameIdx !== nameColIdx ? fallbackNameIdx : -1;
   const linkColIdx = firstRowNormalized.findIndex((h) => LINK_HEADERS.has(h));
   const tierColIdx = firstRowNormalized.findIndex((h) => TIER_HEADERS.has(h));
   const notesColIdx = firstRowNormalized.findIndex((h) => NOTES_HEADERS.has(h));
@@ -107,18 +122,24 @@ export function parseImportInput(
     (nameColIdx !== -1 ||
       linkColIdx !== -1 ||
       tierColIdx !== -1 ||
-      notesColIdx !== -1);
+      notesColIdx !== -1 ||
+      tagsColIdx !== -1 ||
+      thumbColIdx !== -1 ||
+      cbexpColIdx !== -1);
 
   const dataRows = hasHeader ? rows.slice(1) : rows;
   const seenInBatch = new Set<string>();
   const candidates: ImportCandidate[] = [];
 
   const pushCandidate = (
-    rawName: string,
-    rawLink: string,
+    rawNameInput: string,
+    rawLinkInput: string,
     rowIndex: number,
-    row: string[]
+    row: string[],
+    explicitDisplayName?: string
   ) => {
+    const rawName = stripCsvEscapePrefix(rawNameInput);
+    const rawLink = stripCsvEscapePrefix(rawLinkInput);
     const rawOriginalCandidate =
       rawLink && isLikelyUrl(rawLink)
         ? normalizeExternalUrl(rawLink)
@@ -149,14 +170,21 @@ export function parseImportInput(
     }
     seenInBatch.add(username);
 
+    const cleanExplicitDisplay = explicitDisplayName
+      ? stripCsvEscapePrefix(explicitDisplayName).trim()
+      : '';
     const cleanDisplayName =
-      rawName &&
-      !isLikelyUrl(rawName) &&
-      sanitizeUsername(rawName) !== rawName.trim()
-        ? rawName.replace(/^@+/, '').trim()
-        : '';
+      cleanExplicitDisplay && cleanExplicitDisplay.toLowerCase() !== username
+        ? cleanExplicitDisplay
+        : rawName &&
+            !isLikelyUrl(rawName) &&
+            sanitizeUsername(rawName) !== rawName.trim()
+          ? rawName.replace(/^@+/, '').trim()
+          : '';
 
     const existing = existingByUsername.get(username);
+    const rawThumb =
+      hasHeader && thumbColIdx !== -1 ? stripCsvEscapePrefix(row[thumbColIdx] ?? '') : undefined;
 
     candidates.push({
       tempId: `imp_${rowIndex}_${username}`,
@@ -165,16 +193,21 @@ export function parseImportInput(
       displayName: cleanDisplayName,
       originalLink,
       tierHint:
-        hasHeader && tierColIdx !== -1 ? row[tierColIdx] ?? '' : undefined,
+        hasHeader && tierColIdx !== -1 ? stripCsvEscapePrefix(row[tierColIdx] ?? '') : undefined,
       notes:
-        hasHeader && notesColIdx !== -1 ? row[notesColIdx] ?? '' : undefined,
-      tags: hasHeader && tagsColIdx !== -1 ? parseTagsCell(row[tagsColIdx]) : [],
+        hasHeader && notesColIdx !== -1 ? stripCsvEscapePrefix(row[notesColIdx] ?? '') : undefined,
+      tags:
+        hasHeader && tagsColIdx !== -1
+          ? parseTagsCell(stripCsvEscapePrefix(row[tagsColIdx] ?? ''))
+          : [],
       cbexplorerAdded:
         hasHeader && cbexpColIdx !== -1
           ? parseBooleanCell(row[cbexpColIdx])
           : false,
       thumbnail:
-        hasHeader && thumbColIdx !== -1 ? row[thumbColIdx] ?? '' : undefined,
+        rawThumb && (isLikelyUrl(rawThumb) || rawThumb.startsWith('local-media://'))
+          ? rawThumb
+          : undefined,
       isDuplicate: Boolean(existing),
       existingModelId: existing?.id,
     });
@@ -184,10 +217,11 @@ export function parseImportInput(
     if (hasHeader) {
       let rawName = nameColIdx !== -1 ? row[nameColIdx] ?? '' : '';
       const rawLink = linkColIdx !== -1 ? row[linkColIdx] ?? '' : '';
+      const rawDisplay = displayNameColIdx !== -1 ? row[displayNameColIdx] ?? '' : undefined;
       if (!rawName && !rawLink) {
         rawName = row[0] ?? '';
       }
-      pushCandidate(rawName, rawLink, index, row);
+      pushCandidate(rawName, rawLink, index, row, rawDisplay);
       return;
     }
 
@@ -215,12 +249,12 @@ export function parseImportInput(
       return;
     }
 
-    const col0 = row[0] ?? '';
-    const col1 = row[1] ?? '';
-    if (isLikelyUrl(col0) && !isLikelyUrl(col1)) {
-      pushCandidate(col1, col0, index, row);
+    const urlCell = nonEmptyCells.find((c) => isLikelyUrl(c)) ?? '';
+    const nameCell = nonEmptyCells.find((c) => !isLikelyUrl(c)) ?? '';
+    if (urlCell) {
+      pushCandidate(nameCell, urlCell, index, row);
     } else {
-      pushCandidate(col0, isLikelyUrl(col1) ? col1 : '', index, row);
+      pushCandidate(row[0] ?? '', row[1] && isLikelyUrl(row[1]) ? row[1] : '', index, row);
     }
   });
 

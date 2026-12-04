@@ -21,6 +21,25 @@ export interface CustomLink {
   id: string;
   label: string;
   url: string;
+  sourceType?: 'online' | 'local';
+}
+
+export interface RenameVaultItemResult {
+  ok: boolean;
+  fileName?: string;
+  filePath?: string;
+  mediaUrl?: string;
+  error?: string;
+}
+
+export interface ExternalVodResolveResult {
+  ok: boolean;
+  streamUrl?: string;
+  rawStreamUrl?: string;
+  streamType?: 'hls' | 'mp4' | 'webview';
+  headers?: Record<string, string>;
+  posterUrl?: string;
+  error?: string;
 }
 
 export interface ManualActivityStats {
@@ -97,6 +116,10 @@ export interface DvrSettings {
   reconnectGraceSec: number;
   recordPublicOnly: boolean;
   ffmpegPath?: string;
+  backupReminderEnabled?: boolean;
+  backupWarningPct?: number;
+  backupCriticalPct?: number;
+  backupSnoozeHours?: number;
 }
 
 export interface SnapshotSettings {
@@ -217,7 +240,9 @@ export interface FfmpegStatus {
 export interface VaultMarker {
   id: string;
   offsetSec: number;
+  endSec?: number;
   label: string;
+  description?: string;
   kind: 'manual' | 'viewer_spike';
   viewers?: number;
   createdAt: string;
@@ -243,6 +268,9 @@ export interface VaultRecordingItem {
   isClip: boolean;
   isRecovered: boolean;
   isStarred: boolean;
+  backedUpToCloud?: boolean;
+  backedUpUrl?: string;
+  backedUpAt?: string;
   storyboardUrl?: string;
   markers: VaultMarker[];
   viewerPeak?: number;
@@ -282,6 +310,7 @@ export interface DvrStatusSnapshot {
   vaultFolder: string;
   vaultBytesUsed: number;
   freeDiskBytes: number;
+  totalDiskBytes?: number;
   pausedByGuardrail?: string;
   pausedManually?: boolean;
 }
@@ -290,6 +319,7 @@ export interface VaultOverviewData {
   vaultFolder: string;
   vaultBytesUsed: number;
   freeDiskBytes: number;
+  totalDiskBytes?: number;
   recordings: VaultRecordingItem[];
   snapshots: VaultSnapshotItem[];
 }
@@ -328,5 +358,32 @@ export interface RecordingFinishedEvent {
   item?: VaultRecordingItem;
   discardedReason?: string;
   recovered?: boolean;
+  error?: string;
+}
+
+export interface ActiveExternalVodDownload {
+  id: string;
+  entryId: string;
+  username: string;
+  title: string;
+  urlOrPath: string;
+  phase: 'resolving' | 'downloading' | 'finalizing';
+  progressPct: number;
+  downloadedBytes: number;
+  outTimeSec: number;
+  durationSec: number;
+  speedText: string;
+  startedAtMs: number;
+}
+
+export interface ExternalVodThumbnailResult {
+  ok: boolean;
+  mediaUrl?: string;
+  error?: string;
+}
+
+export interface ExternalVodDownloadResult {
+  started: boolean;
+  downloadId?: string;
   error?: string;
 }

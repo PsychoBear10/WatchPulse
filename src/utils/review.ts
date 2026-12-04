@@ -72,23 +72,39 @@ export function getModelReviewOffsetDays(
  */
 export function computeStratifiedReviewOffsets(
   models: ModelRecord[],
-  spreadDays = DEFAULT_REVIEW_SPREAD_DAYS
+  spreadDays = DEFAULT_REVIEW_SPREAD_DAYS,
+  tiers: TierDefinition[] = []
 ): Map<string, number> {
+  const tierSpreadById = new Map<string, number>();
+  for (const t of tiers) {
+    if (t.reviewSpreadDays !== undefined) {
+      tierSpreadById.set(t.id, t.reviewSpreadDays);
+    }
+  }
+
   const offsets = new Map<string, number>();
-  if (spreadDays <= 1 || models.length === 0) {
-    for (const m of models) offsets.set(m.id, 0);
+  if (models.length === 0) {
     return offsets;
   }
 
   const byTier = new Map<string, ModelRecord[]>();
   for (const m of models) {
-    if (m.tierId === 'inbox') continue;
+    if (m.tierId === 'inbox') {
+      offsets.set(m.id, 0);
+      continue;
+    }
     const list = byTier.get(m.tierId) ?? [];
     list.push(m);
     byTier.set(m.tierId, list);
   }
 
-  for (const [, tierModels] of byTier) {
+  for (const [tierId, tierModels] of byTier) {
+    const tierSpread = tierSpreadById.get(tierId) ?? spreadDays;
+    if (tierSpread <= 1) {
+      for (const m of tierModels) offsets.set(m.id, 0);
+      continue;
+    }
+
     // Deterministically shuffle using hash of modelId + anchor
     const sorted = [...tierModels].sort((a, b) => {
       const anchorA = a.lastReviewedAt || a.updatedAt || a.createdAt;
@@ -99,7 +115,7 @@ export function computeStratifiedReviewOffsets(
     });
 
     sorted.forEach((model, idx) => {
-      offsets.set(model.id, idx % spreadDays);
+      offsets.set(model.id, idx % tierSpread);
     });
   }
 
@@ -199,7 +215,7 @@ export function createModelReviewStatusHelper(
 ) {
   const tierById = new Map<string, TierDefinition>();
   for (const t of tiers) tierById.set(t.id, t);
-  const stratifiedOffsets = computeStratifiedReviewOffsets(models, reviewSpreadDays);
+  const stratifiedOffsets = computeStratifiedReviewOffsets(models, reviewSpreadDays, tiers);
 
   return {
     getStatus: (model: ModelRecord, isLiveOverride?: boolean): ReviewStatus => {
@@ -247,11 +263,19 @@ export function autoDemoteStaleOfflineModels(
   nowMs = Date.now(),
   liveRooms?: Record<string, unknown> | Set<string>
 ): StaleOfflineDemotionResult {
-  const thresholdDays = Math.max(1, staleDays);
+  if (typeof staleDays === 'number' && Number.isFinite(staleDays) && staleDays <= 0) {
+    return {
+      models,
+      demotedCount: 0,
+      demotedUsernames: [],
+    };
+  }
+  const thresholdDays = Math.max(1, staleDays || 30);
   const demotedUsernames: string[] = [];
   const nowIso = new Date(nowMs).toISOString();
 
   let hasChanges = false;
+  const affectedTiers = new Set<string>();
   const nextModels = models.map((m) => {
     // If already in unsorted/inbox, nothing to do
     if (m.tierId === 'inbox') return m;
@@ -267,11 +291,20 @@ export function autoDemoteStaleOfflineModels(
     }
     if (isLive) return m;
 
+    // Respect recent manual review/sort so triaged offline models aren't immediately snapped back to Inbox
+    if (m.lastReviewedAt) {
+      const daysSinceReview = getDaysSince(m.lastReviewedAt, nowMs);
+      if (daysSinceReview !== null && daysSinceReview < thresholdDays) {
+        return m;
+      }
+    }
+
     const offlineAnchor = m.lastSeenLiveAt || m.createdAt;
     const daysOffline = getDaysSince(offlineAnchor, nowMs);
 
     if (daysOffline !== null && daysOffline >= thresholdDays) {
       hasChanges = true;
+      affectedTiers.add(m.tierId);
       demotedUsernames.push(m.username);
       return {
         ...m,
@@ -281,6 +314,18 @@ export function autoDemoteStaleOfflineModels(
     }
     return m;
   });
+
+  if (hasChanges && affectedTiers.size > 0) {
+    for (const tid of affectedTiers) {
+      let seq = 0;
+      for (let i = 0; i < nextModels.length; i += 1) {
+        if (nextModels[i].tierId === tid) {
+          nextModels[i] = { ...nextModels[i], order: seq };
+          seq += 1;
+        }
+      }
+    }
+  }
 
   return {
     models: hasChanges ? nextModels : models,

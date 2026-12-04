@@ -4,11 +4,14 @@ import * as path from 'node:path';
 import { DvrStatusSnapshot, TraySettings } from './types';
 
 function resolveTrayIcon(): Electron.NativeImage {
+  const resPath = process.resourcesPath || '';
   const candidates = [
+    path.join(resPath, 'app.asar.unpacked', 'build', 'icon.png'),
+    path.join(resPath, 'app.asar.unpacked', 'build', 'icon.ico'),
+    path.join(resPath, 'build', 'icon.png'),
+    path.join(resPath, 'build', 'icon.ico'),
     path.join(__dirname, '..', 'build', 'icon.png'),
     path.join(__dirname, '..', 'build', 'icon.ico'),
-    path.join(process.resourcesPath || '', 'build', 'icon.png'),
-    path.join(process.resourcesPath || '', 'build', 'icon.ico'),
     path.join(__dirname, '..', 'dist', 'icon.png'),
   ];
   for (const p of candidates) {

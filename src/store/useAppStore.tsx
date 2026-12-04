@@ -15,6 +15,7 @@ import {
   desktopBridge,
 } from '../services/bridge';
 import {
+  ActiveExternalVodDownload,
   ActiveRecordingStatus,
   AppData,
   AppInfo,
@@ -42,6 +43,10 @@ import {
 } from '../utils/appDataSanitizer';
 import { autoDemoteStaleOfflineModels } from '../utils/review';
 import { buildFeedPageUrl, extractRoomsFromPayload } from '../utils/liveFeed';
+import {
+  VaultStorageHealth,
+  evaluateVaultStorageHealth,
+} from '../utils/vaultStorageHealth';
 import { buildOriginalProfileUrl, isLikelyUrl, normalizeExternalUrl, sanitizeUsername } from '../utils/sanitizer';
 
 function makeId(prefix: string): string {
@@ -198,6 +203,7 @@ interface AppContextValue {
   // v4.0 DVR, Vault & Smart Snapshot controls
   dvrStatus: DvrStatusSnapshot | null;
   activeRecordingsByUsername: Record<string, ActiveRecordingStatus>;
+  activeVodDownloads: ActiveExternalVodDownload[];
   toggleModelAutoDvr: (modelId: string) => void;
   toggleTierAutoDvr: (tierId: string) => void;
   setModelPrimaryThumbnail: (modelId: string, mediaUrl: string, pin?: boolean) => void;
@@ -210,6 +216,18 @@ interface AppContextValue {
     username: string,
     dataUrl?: string
   ) => Promise<SnapshotCapturedEvent | null>;
+  startBackgroundVodDownload: (params: {
+    username: string;
+    entryId: string;
+    urlOrPath: string;
+    title?: string;
+    rawStreamUrl?: string;
+    headers?: Record<string, string>;
+  }) => Promise<boolean>;
+  cancelBackgroundVodDownload: (idOrEntryId: string) => Promise<void>;
+  vaultStorageHealth: VaultStorageHealth;
+  backupSnoozedUntilMs: number;
+  snoozeBackupReminder: (hoursOverride?: number) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -294,13 +312,49 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     totalFeedRooms: 0,
   });
   const [dvrStatus, setDvrStatus] = useState<DvrStatusSnapshot | null>(null);
+  const [activeVodDownloads, setActiveVodDownloads] = useState<
+    ActiveExternalVodDownload[]
+  >([]);
+  const [backupSnoozedUntilMs, setBackupSnoozedUntilMs] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem('watchpulse_backup_alert_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { snoozedUntilMs?: number };
+        if (typeof parsed.snoozedUntilMs === 'number') return parsed.snoozedUntilMs;
+      }
+    } catch {
+      // ignore
+    }
+    return 0;
+  });
+  const backupAlertLevelRef = useRef<'none' | 'warning' | 'critical'>((() => {
+    try {
+      const raw = localStorage.getItem('watchpulse_backup_alert_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { lastAlertLevel?: string };
+        if (parsed.lastAlertLevel === 'warning' || parsed.lastAlertLevel === 'critical') {
+          return parsed.lastAlertLevel;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return 'none';
+  })());
 
+  const [backupSnoozeTick, setBackupSnoozeTick] = useState(0);
   const saveTimerRef = useRef<number | null>(null);
   const savedBadgeTimerRef = useRef<number | null>(null);
   const lazyFlushTimerRef = useRef<number | null>(null);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const hasPendingSaveRef = useRef(false);
+  const mutationSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const dvrSyncSeqRef = useRef(0);
   const pollSeqRef = useRef(0);
+  const initialPollDoneRef = useRef(false);
+  const liveRoomsRef = useRef<Record<string, LiveRoomInfo>>({});
+  liveRoomsRef.current = liveRoomsByUsername;
   const lastPresenceFlushRef = useRef(0);
   const latestDataRef = useRef<AppData>(data);
   latestDataRef.current = data;
@@ -391,17 +445,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           }
         }
 
-        // Auto-demote models offline for >= 1 month (30 days) to unsorted / inbox
-        const initialDemotion = autoDemoteStaleOfflineModels(
-          hydrated.models,
-          hydrated.settings.staleOfflineDays || 30
-        );
-        if (initialDemotion.demotedCount > 0) {
-          hydrated = {
-            ...hydrated,
-            models: initialDemotion.models,
-          };
-          void desktopBridge.saveData(hydrated);
+        // Auto-demote offline models on startup only when live polling is disabled
+        // (when polling is enabled, the initial demotion runs after the first live poll resolves so currently-live models aren't demoted)
+        if (!hydrated.settings.liveFeed.enabled && (hydrated.settings.staleOfflineDays ?? 30) > 0) {
+          const initialDemotion = autoDemoteStaleOfflineModels(
+            hydrated.models,
+            hydrated.settings.staleOfflineDays ?? 30
+          );
+          if (initialDemotion.demotedCount > 0) {
+            hydrated = {
+              ...hydrated,
+              models: initialDemotion.models,
+            };
+            void desktopBridge.saveData(hydrated);
+          }
         }
 
         latestDataRef.current = hydrated;
@@ -434,19 +491,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     setSaveState('saving');
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
+      const mutSeqAtSend = mutationSeqRef.current;
+      const mySaveSeq = ++saveSeqRef.current;
       desktopBridge
         .saveData(latestDataRef.current)
         .then(() => {
-          if (saveTimerRef.current === null) {
+          if (saveTimerRef.current === null && mutSeqAtSend === mutationSeqRef.current) {
             hasPendingSaveRef.current = false;
           }
-          setSaveState('saved');
-          savedBadgeTimerRef.current = window.setTimeout(() => {
-            setSaveState('idle');
-          }, 1600);
+          if (
+            mySaveSeq === saveSeqRef.current &&
+            mutSeqAtSend === mutationSeqRef.current
+          ) {
+            setSaveState('saved');
+            savedBadgeTimerRef.current = window.setTimeout(() => {
+              setSaveState('idle');
+            }, 1600);
+          }
         })
         .catch(() => {
-          setSaveState('error');
+          if (
+            mySaveSeq === saveSeqRef.current &&
+            mutSeqAtSend === mutationSeqRef.current
+          ) {
+            setSaveState('error');
+          }
         });
     }, 180);
   }, []);
@@ -475,8 +544,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       updater: (prev: AppData) => AppData,
       undoLabel?: string,
       options?: { suppressPersist?: boolean }
-    ) => {
+    ): UndoEntry | undefined => {
       const prev = latestDataRef.current;
+      let createdEntry: UndoEntry | undefined;
       if (undoLabel) {
         const entry: UndoEntry = {
           id: makeId('undo'),
@@ -486,11 +556,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           previousTiers: prev.tiers,
           previousDeckSourceFilter: prev.settings.deckSourceFilter,
         };
+        createdEntry = entry;
         const nextStack = [...undoStackRef.current.slice(-29), entry];
         undoStackRef.current = nextStack;
         setUndoStack(nextStack);
       }
 
+      mutationSeqRef.current += 1;
       const next = updater(prev);
       latestDataRef.current = next;
       setData(next);
@@ -511,6 +583,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         }
         persistData(next);
       }
+      return createdEntry;
     },
     [persistData]
   );
@@ -527,9 +600,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     const restoredTiers = last.previousTiers ?? prev.tiers;
     const validTierIds = new Set(restoredTiers.map((t) => t.id));
     validTierIds.add('inbox');
-    const restoredModels = last.previousModels.map((m) =>
-      validTierIds.has(m.tierId) ? m : { ...m, tierId: 'inbox' }
-    );
+    // Preserve background presence/activity telemetry updated asynchronously after the undone snapshot
+    const liveById = new Map(prev.models.map((m) => [m.id, m]));
+    const restoredModels = last.previousModels.map((m) => {
+      const liveM = liveById.get(m.id);
+      const safeTier = validTierIds.has(m.tierId) ? m.tierId : 'inbox';
+      if (!liveM) {
+        return { ...m, tierId: safeTier };
+      }
+      const nextPresence =
+        liveM.presenceHours && Object.keys(liveM.presenceHours).length > 0
+          ? { ...(m.presenceHours || {}), ...liveM.presenceHours }
+          : m.presenceHours;
+      return {
+        ...m,
+        tierId: safeTier,
+        presenceHours: nextPresence,
+        lastSeenLiveAt: liveM.lastSeenLiveAt || m.lastSeenLiveAt,
+        activitySyncedAt: liveM.activitySyncedAt || m.activitySyncedAt,
+      };
+    });
     const next: AppData = {
       ...prev,
       tiers: restoredTiers,
@@ -546,6 +636,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             }
           : prev.settings,
     };
+    mutationSeqRef.current += 1;
     latestDataRef.current = next;
     setData(next);
     persistData(next);
@@ -593,10 +684,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             continue;
           }
 
+          const validImportTiers = new Set(prev.tiers.map((t) => t.id));
+          validImportTiers.add('inbox');
+          const safeTargetTierId = validImportTiers.has(targetTierId)
+            ? targetTierId
+            : 'inbox';
           const resolvedTierId =
             cand.tierHint && tierNameMap.has(cand.tierHint.trim().toLowerCase())
               ? (tierNameMap.get(cand.tierHint.trim().toLowerCase()) as string)
-              : targetTierId;
+              : safeTargetTierId;
 
           const existingIdx = byUsername.get(cleanUsername);
           if (existingIdx !== undefined) {
@@ -666,18 +762,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
             const { deletedAt: _d, deletedFromTierId: _dt, ...cleanModel } = trashedExisting;
             maxOrder += 1;
+            const assignedTierId = hasExplicitTierHint
+              ? resolvedTierId
+              : cleanModel.tierId && validImportTiers.has(cleanModel.tierId)
+                ? cleanModel.tierId
+                : resolvedTierId;
             const restoredRecord: ModelRecord = {
               ...cleanModel,
               displayName: cand.displayName || trashedExisting.displayName,
               originalLink: cand.originalLink || trashedExisting.originalLink || buildOriginalProfileUrl(cleanUsername),
-              tierId: hasExplicitTierHint ? resolvedTierId : (cleanModel.tierId || resolvedTierId),
+              tierId: assignedTierId,
               order: maxOrder,
               notes: nextNotes,
               tags: mergedTags,
               thumbnail: cand.thumbnail || trashedExisting.thumbnail,
               cbexplorerAdded: trashedExisting.cbexplorerAdded || cand.cbexplorerAdded,
               updatedAt: now,
-              lastReviewedAt: resolvedTierId !== 'inbox' ? now : undefined,
+              lastReviewedAt: assignedTierId !== 'inbox' ? (trashedExisting.lastReviewedAt || now) : undefined,
             };
 
             byUsername.set(cleanUsername, nextModels.length);
@@ -754,6 +855,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         (acc, m) => Math.max(acc, m.order),
         -1
       );
+      const validSingleTierIds = new Set(latestDataRef.current.tiers.map((t) => t.id));
+      validSingleTierIds.add('inbox');
+      const safeSingleTierId =
+        input.tierId && validSingleTierIds.has(input.tierId) ? input.tierId : 'inbox';
 
       const created: ModelRecord = {
         id: makeId('mdl'),
@@ -764,7 +869,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           (isLikelyUrl(input.rawUsernameOrUrl.trim())
             ? normalizeExternalUrl(input.rawUsernameOrUrl.trim())
             : buildOriginalProfileUrl(cleanUsername)),
-        tierId: input.tierId || 'inbox',
+        tierId: safeSingleTierId,
         order: maxOrder + 1,
         cbexplorerAdded: Boolean(input.cbexplorerAdded),
         thumbnail: input.thumbnail?.trim() ?? '',
@@ -773,8 +878,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         customLinks: [],
         createdAt: now,
         updatedAt: now,
-        lastReviewedAt:
-          (input.tierId || 'inbox') !== 'inbox' ? now : undefined,
+        lastReviewedAt: safeSingleTierId !== 'inbox' ? now : undefined,
       };
 
       commitData(
@@ -841,7 +945,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         const after = latestDataRef.current;
         const stillReferenced =
           after.models.some((m) => m.thumbnail === oldThumb) ||
-          (after.trashedModels ?? []).some((m) => m.thumbnail === oldThumb);
+          (after.trashedModels ?? []).some((m) => m.thumbnail === oldThumb) ||
+          undoStackRef.current.some((u) =>
+            u.previousModels.some((m) => m.thumbnail === oldThumb)
+          );
         if (!stillReferenced) {
           void desktopBridge.deleteThumbnail(oldThumb);
         }
@@ -947,7 +1054,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       if (ids.length === 0) return;
       const idSet = new Set(ids);
       const retentionDays = latestDataRef.current.settings.trashRetentionDays || 45;
-      commitData((prev) => {
+      const createdUndo = commitData((prev) => {
         const now = new Date().toISOString();
         const remaining: ModelRecord[] = [];
         const newlyTrashed: ModelRecord[] = [];
@@ -971,12 +1078,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         };
       }, ids.length === 1 ? 'Move to Recycling Bin' : `Move ${ids.length} models to Recycling Bin`);
 
+      const targetUndoId = createdUndo?.id;
       notify(
         ids.length === 1
           ? `Moved 1 model to Recycling Bin (${retentionDays}d retention)`
           : `Moved ${ids.length} models to Recycling Bin (${retentionDays}d retention)`,
         'warning',
-        () => undoLast()
+        () => {
+          const top = undoStackRef.current[undoStackRef.current.length - 1];
+          if (targetUndoId && top?.id === targetUndoId) {
+            undoLast();
+          } else {
+            notify('Undo toast expired because newer edits were made.', 'info');
+          }
+        }
       );
     },
     [commitData, notify, undoLast]
@@ -986,6 +1101,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     (ids: string[]) => {
       if (ids.length === 0) return;
       const idSet = new Set(ids);
+      const snapshot = latestDataRef.current;
+      const snapshotUsers = new Set(snapshot.models.map((m) => m.username.toLowerCase()));
+      const matchingTrashed = (snapshot.trashedModels ?? []).filter((m) => idSet.has(m.id));
+      const anyRestorable = matchingTrashed.some(
+        (m) => !snapshotUsers.has(m.username.toLowerCase())
+      );
+      if (!anyRestorable) {
+        if (matchingTrashed.length > 0) {
+          notify('Cannot restore: model with same username already exists in workspace.', 'warning');
+        }
+        return;
+      }
+
       let restoredCount = 0;
       let duplicateCount = 0;
 
@@ -1086,6 +1214,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           }
         }
       }
+      // Scrub permanently deleted IDs from undo history so Ctrl+Z never resurrects purged models
+      const purgedUndoStack = undoStackRef.current.map((entry) => ({
+        ...entry,
+        previousModels: entry.previousModels.filter((m) => !idSet.has(m.id)),
+        previousTrashedModels: (entry.previousTrashedModels ?? []).filter(
+          (m) => !idSet.has(m.id)
+        ),
+      }));
+      undoStackRef.current = purgedUndoStack;
+      setUndoStack(purgedUndoStack);
       commitData((prev) => ({
         ...prev,
         trashedModels: (prev.trashedModels ?? []).filter((m) => !idSet.has(m.id)),
@@ -1119,6 +1257,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           void desktopBridge.deleteThumbnail(thumb);
         }
       }
+    }
+    const purgedIds = new Set(allTrashed.map((m) => m.id));
+    if (purgedIds.size > 0) {
+      const purgedUndoStack = undoStackRef.current.map((entry) => ({
+        ...entry,
+        previousModels: entry.previousModels.filter((m) => !purgedIds.has(m.id)),
+        previousTrashedModels: (entry.previousTrashedModels ?? []).filter(
+          (m) => !purgedIds.has(m.id)
+        ),
+      }));
+      undoStackRef.current = purgedUndoStack;
+      setUndoStack(purgedUndoStack);
     }
     commitData((prev) => ({
       ...prev,
@@ -1207,7 +1357,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           ...prev.tiers,
           { ...created, order: prev.tiers.length },
         ],
-      }));
+      }), `Add tier "${created.name}"`);
       return created;
     },
     [commitData]
@@ -1218,7 +1368,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       commitData((prev) => ({
         ...prev,
         tiers: prev.tiers.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-      }));
+      }), 'Update tier');
     },
     [commitData]
   );
@@ -1239,7 +1389,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           reordered.push({ ...leftover, order: reordered.length });
         }
         return { ...prev, tiers: reordered };
-      });
+      }, 'Reorder tiers');
     },
     [commitData]
   );
@@ -1266,6 +1416,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             ? 'inbox'
             : prev.settings.deckSourceFilter;
 
+        const nextSnapshots = prev.settings.snapshots
+          ? {
+              ...prev.settings.snapshots,
+              targetTierIds: (prev.settings.snapshots.targetTierIds || []).filter(
+                (tid) => tid !== id
+              ),
+            }
+          : prev.settings.snapshots;
+
         return {
           ...prev,
           tiers: remainingTiers,
@@ -1273,6 +1432,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           settings: {
             ...prev.settings,
             deckSourceFilter: nextSource,
+            snapshots: nextSnapshots,
           },
         };
       }, 'Delete tier');
@@ -1415,15 +1575,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       const nowIso = new Date().toISOString();
       const nowDate = new Date();
 
-      setLiveRoomsByUsername((prev) => {
-        const next: Record<string, LiveRoomInfo> = replaceExisting
-          ? {}
-          : { ...prev };
-        for (const room of rooms) {
-          next[room.username.toLowerCase()] = room;
-        }
-        return next;
-      });
+      const nextRooms: Record<string, LiveRoomInfo> = replaceExisting
+        ? {}
+        : { ...liveRoomsRef.current };
+      for (const room of rooms) {
+        nextRooms[room.username.toLowerCase()] = room;
+      }
+      liveRoomsRef.current = nextRooms;
+      setLiveRoomsByUsername(nextRooms);
 
       const matchedSet = new Set(rooms.map((r) => r.username.toLowerCase()));
       if (matchedSet.size > 0) {
@@ -1446,7 +1605,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         loading: false,
         lastPolledAt: nowIso,
         error: null,
-        totalMatched: matchedSet.size,
+        totalMatched: Object.keys(nextRooms).length,
       }));
     },
     [commitData]
@@ -1456,27 +1615,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     (username: string) => {
       const key = username.toLowerCase();
       const nowIso = new Date().toISOString();
-      const currentlyLive = Boolean(liveRoomsByUsername[key]);
+      const currentlyLive = Boolean(liveRoomsRef.current[key]);
 
-      setLiveRoomsByUsername((prev) => {
-        const next = { ...prev };
-        if (next[key]) {
-          delete next[key];
-        } else {
-          next[key] = {
-            username: key,
-            currentShow: 'public',
-            numUsers: 0,
-            roomSubject: '',
-            tags: [],
-            isHd: false,
-            imageUrl: '',
-            iframeEmbed: '',
-            lastCheckedAt: nowIso,
-          };
-        }
-        return next;
-      });
+      const next = { ...liveRoomsRef.current };
+      if (next[key]) {
+        delete next[key];
+      } else {
+        next[key] = {
+          username: key,
+          currentShow: 'public',
+          numUsers: 0,
+          roomSubject: '',
+          tags: [],
+          isHd: false,
+          imageUrl: '',
+          iframeEmbed: '',
+          lastCheckedAt: nowIso,
+        };
+      }
+      liveRoomsRef.current = next;
+      setLiveRoomsByUsername(next);
 
       if (!currentlyLive) {
         commitData((prev) => ({
@@ -1489,7 +1647,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         }));
       }
     },
-    [commitData, liveRoomsByUsername]
+    [commitData]
   );
 
   const refreshLiveFeed = useCallback(
@@ -1521,7 +1679,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         const url = buildFeedPageUrl(feedCfg, page, pageSize);
         const res = await desktopBridge.fetchLiveJson(url, feedCfg.authHeader);
         if (pollSeq !== pollSeqRef.current) {
-          setLivePollingState((prev) => ({ ...prev, loading: false }));
           return;
         }
         lastStatus = res.status;
@@ -1531,14 +1688,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           break;
         }
 
-        const { rooms, totalReported } = extractRoomsFromPayload(res.data, nowIso);
-        totalFeedRooms += rooms.length;
+        const { rooms, totalReported, rawCount } = extractRoomsFromPayload(res.data, nowIso);
+        totalFeedRooms += rawCount ?? rooms.length;
         for (const room of rooms) {
           collected[room.username] = room;
         }
 
         if (
-          rooms.length < pageSize ||
+          (rawCount ?? rooms.length) < pageSize ||
           (totalReported !== undefined && totalFeedRooms >= totalReported) ||
           !feedCfg.endpointTemplate.includes('{offset}')
         ) {
@@ -1547,7 +1704,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       if (pollSeq !== pollSeqRef.current) {
-        setLivePollingState((prev) => ({ ...prev, loading: false }));
         return;
       }
 
@@ -1589,7 +1745,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       if (pollSeq !== pollSeqRef.current) {
-        setLivePollingState((prev) => ({ ...prev, loading: false }));
         return;
       }
 
@@ -1618,7 +1773,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         }
       }
 
+      liveRoomsRef.current = matchedMap;
       setLiveRoomsByUsername(matchedMap);
+      initialPollDoneRef.current = true;
 
       const matchedCount = Object.keys(matchedMap).length;
       if (matchedCount > 0) {
@@ -1916,37 +2073,54 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   // Periodic background live-feed sync when enabled & configured
+  const feedEnabled = data.settings.liveFeed.enabled;
+  const feedAutoRefresh = data.settings.liveFeed.autoRefreshSnapshots;
+  const feedEndpoint = data.settings.liveFeed.endpointTemplate;
+  const feedWm = data.settings.liveFeed.affiliateWm ?? '';
+  const feedAuthHeader = data.settings.liveFeed.authHeader ?? '';
+  const feedMaxPages = data.settings.liveFeed.maxPages || 1;
+  const feedIntervalSec = data.settings.liveFeed.refreshIntervalSec || 30;
+  const hasWatchlistModels = data.models.length > 0;
+
   useEffect(() => {
     if (!isLoaded) return;
-    const cfg = data.settings.liveFeed;
-    if (!cfg.enabled || !cfg.autoRefreshSnapshots) return;
-    const needsWm = cfg.endpointTemplate.includes('{wm}');
-    if (needsWm && !(cfg.affiliateWm ?? '').trim()) return;
-    if (data.models.length === 0) return;
+    if (!feedEnabled || !feedAutoRefresh) return;
+    const needsWm = feedEndpoint.includes('{wm}');
+    if (needsWm && !feedWm.trim()) return;
+    if (!hasWatchlistModels) return;
 
     void refreshLiveFeed(false);
-    const intervalMs = Math.max(10, cfg.refreshIntervalSec || 30) * 1000;
+    const intervalMs = Math.max(10, feedIntervalSec) * 1000;
     const id = window.setInterval(() => {
       void refreshLiveFeed(false);
     }, intervalMs);
     return () => window.clearInterval(id);
   }, [
-    data.models.length,
-    data.settings.liveFeed,
+    feedAuthHeader,
+    feedAutoRefresh,
+    feedEnabled,
+    feedEndpoint,
+    feedIntervalSec,
+    feedMaxPages,
+    feedWm,
+    hasWatchlistModels,
     isLoaded,
     refreshLiveFeed,
   ]);
 
-  // Auto-demote models offline for >= 1 month (30 days) to unsorted list (inbox)
+  // Auto-demote models offline for >= 1 month (or staleOfflineDays) to unsorted list (inbox)
   useEffect(() => {
-    if (!isLoaded || data.models.length === 0) return;
+    if (!isLoaded || !hasWatchlistModels) return;
     const checkStaleOffline = () => {
       const current = latestDataRef.current;
+      const staleDays = current.settings.staleOfflineDays ?? 30;
+      if (staleDays <= 0) return;
+      if (current.settings.liveFeed.enabled && !initialPollDoneRef.current) return;
       const demoted = autoDemoteStaleOfflineModels(
         current.models,
-        current.settings.staleOfflineDays || 30,
+        staleDays,
         Date.now(),
-        liveRoomsByUsername
+        liveRoomsRef.current
       );
       if (demoted.demotedCount > 0) {
         commitData(
@@ -1957,7 +2131,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           `Auto-demote ${demoted.demotedCount} stale offline model(s) to Unsorted`
         );
         notify(
-          `Moved ${demoted.demotedCount} model(s) to Unsorted (offline for 1+ month)`,
+          `Moved ${demoted.demotedCount} model(s) to Unsorted (offline for ${staleDays}+ days)`,
           'info'
         );
       }
@@ -1965,7 +2139,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
     const timer = window.setInterval(checkStaleOffline, 30_000);
     return () => window.clearInterval(timer);
-  }, [commitData, data.models.length, isLoaded, liveRoomsByUsername, notify]);
+  }, [commitData, hasWatchlistModels, isLoaded, notify]);
 
   // v4.0 Sync live state, DVR guardrails, Tray config & Auto-Snapshot rules to Electron
   useEffect(() => {
@@ -1992,8 +2166,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       },
       liveRooms: liveRoomsByUsername,
     };
+    const seq = ++dvrSyncSeqRef.current;
     void desktopBridge.syncDvrState(payload).then((status) => {
-      if (status) setDvrStatus(status);
+      if (status && seq === dvrSyncSeqRef.current) setDvrStatus(status);
     });
   }, [data.models, data.settings.dvr, data.settings.snapshots, data.settings.tray, data.tiers, isLoaded, liveRoomsByUsername]);
 
@@ -2003,9 +2178,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     void desktopBridge.getDvrStatus().then((status) => {
       if (status) setDvrStatus(status);
     });
+    void desktopBridge.getExternalVodDownloads().then((list) => {
+      if (Array.isArray(list)) setActiveVodDownloads(list);
+    });
 
     const unsubStatus = desktopBridge.onDvrStatusChanged((status) => {
       setDvrStatus(status);
+    });
+    const unsubVodDownloads = desktopBridge.onExternalVodDownloadsChanged((list) => {
+      if (Array.isArray(list)) setActiveVodDownloads(list);
     });
 
     const unsubFinished = desktopBridge.onRecordingFinished((evt) => {
@@ -2020,12 +2201,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
     const unsubSnap = desktopBridge.onSnapshotCaptured((evt) => {
       if (evt.autoSetPrimary) {
+        const evtKey = sanitizeUsername(evt.username);
+        const nowIso = new Date().toISOString();
         commitData((prev) => ({
           ...prev,
           models: prev.models.map((m) =>
-            m.username.toLowerCase() === evt.username.toLowerCase() &&
-            !m.thumbnailPinned
-              ? { ...m, thumbnail: evt.item.mediaUrl }
+            sanitizeUsername(m.username) === evtKey && !m.thumbnailPinned
+              ? { ...m, thumbnail: evt.item.mediaUrl, updatedAt: nowIso }
               : m
           ),
         }));
@@ -2038,6 +2220,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
     return () => {
       unsubStatus();
+      unsubVodDownloads();
       unsubFinished();
       unsubSnap();
       unsubRecovery();
@@ -2072,6 +2255,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const setModelPrimaryThumbnail = useCallback(
     (modelId: string, mediaUrl: string, pin = true) => {
+      const current = latestDataRef.current;
+      const target = current.models.find((m) => m.id === modelId);
+      const oldThumb = target?.thumbnail;
       commitData(
         (prev) => ({
           ...prev,
@@ -2088,6 +2274,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         }),
         pin ? 'Pin Primary Thumbnail' : undefined
       );
+      if (
+        oldThumb &&
+        oldThumb !== mediaUrl &&
+        oldThumb.startsWith('local-media://thumb/')
+      ) {
+        const after = latestDataRef.current;
+        const stillReferenced =
+          after.models.some((m) => m.thumbnail === oldThumb) ||
+          (after.trashedModels ?? []).some((m) => m.thumbnail === oldThumb) ||
+          undoStackRef.current.some((u) =>
+            u.previousModels.some((m) => m.thumbnail === oldThumb)
+          );
+        if (!stillReferenced) {
+          void desktopBridge.deleteThumbnail(oldThumb);
+        }
+      }
       if (pin) {
         notify('Primary thumbnail pinned (auto-thumbnailer will preserve it).', 'success');
       }
@@ -2134,9 +2336,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const toggleDvrPaused = useCallback(async () => {
     const nextPaused = !(dvrStatus?.pausedManually ?? false);
-    await desktopBridge.setDvrPaused(nextPaused);
+    const resultingPaused = await desktopBridge.setDvrPaused(nextPaused);
+    setDvrStatus((prev) =>
+      prev ? { ...prev, pausedManually: resultingPaused } : prev
+    );
     notify(
-      nextPaused ? 'Auto-DVR paused (background watch continues).' : 'Auto-DVR resumed.',
+      resultingPaused
+        ? 'Auto-DVR paused (background watch continues).'
+        : 'Auto-DVR resumed.',
       'info'
     );
   }, [dvrStatus?.pausedManually, notify]);
@@ -2169,6 +2376,142 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     },
     [notify]
   );
+
+  const startBackgroundVodDownload = useCallback(
+    async (params: {
+      username: string;
+      entryId: string;
+      urlOrPath: string;
+      title?: string;
+      rawStreamUrl?: string;
+      headers?: Record<string, string>;
+    }) => {
+      const res = await desktopBridge.startExternalVodDownload(params);
+      if (!res.started) {
+        notify(res.error || 'Could not start External VOD download.', 'error');
+        return false;
+      }
+      notify(
+        `Downloading "${params.title || 'External VOD'}" in background (track under DVR).`,
+        'info'
+      );
+      return true;
+    },
+    [notify]
+  );
+
+  const cancelBackgroundVodDownload = useCallback(
+    async (idOrEntryId: string) => {
+      const ok = await desktopBridge.cancelExternalVodDownload(idOrEntryId);
+      if (ok) {
+        notify('Cancelled External VOD download.', 'info');
+      }
+    },
+    [notify]
+  );
+
+  const vaultStorageHealth = useMemo(
+    () =>
+      evaluateVaultStorageHealth({
+        vaultBytesUsed: dvrStatus?.vaultBytesUsed ?? 0,
+        freeDiskBytes: dvrStatus?.freeDiskBytes ?? 0,
+        totalDiskBytes: dvrStatus?.totalDiskBytes ?? 0,
+        dvrSettings: data.settings.dvr,
+      }),
+    [
+      data.settings.dvr,
+      dvrStatus?.freeDiskBytes,
+      dvrStatus?.totalDiskBytes,
+      dvrStatus?.vaultBytesUsed,
+    ]
+  );
+
+  const persistBackupAlertMeta = useCallback(
+    (snoozeMs: number, level: 'none' | 'warning' | 'critical') => {
+      backupAlertLevelRef.current = level;
+      try {
+        localStorage.setItem(
+          'watchpulse_backup_alert_v1',
+          JSON.stringify({ snoozedUntilMs: snoozeMs, lastAlertLevel: level })
+        );
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
+
+  const snoozeBackupReminder = useCallback(
+    (hoursOverride?: number) => {
+      const hours = hoursOverride ?? vaultStorageHealth.snoozeHours;
+      const until = Date.now() + Math.max(1, hours) * 3600_000;
+      setBackupSnoozedUntilMs(until);
+      // Reset lastAlertLevel to 'none' so reminder fires cleanly again when snooze expires
+      persistBackupAlertMeta(until, 'none');
+      notify(`Cloud backup reminder snoozed for ${hours}h.`, 'info');
+    },
+    [notify, persistBackupAlertMeta, vaultStorageHealth.snoozeHours]
+  );
+
+  useEffect(() => {
+    if (!isLoaded || !desktopBridge.isElectron()) return;
+    if (Date.now() >= backupSnoozedUntilMs) return;
+    const remainingMs = Math.min(2_147_483_647, Math.max(250, backupSnoozedUntilMs - Date.now() + 250));
+    const timer = window.setTimeout(() => {
+      setBackupSnoozeTick((t) => t + 1);
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [backupSnoozedUntilMs, isLoaded]);
+
+  useEffect(() => {
+    if (!isLoaded || !dvrStatus || !desktopBridge.isElectron()) return;
+    if (
+      dvrStatus.freeDiskBytes === 0 &&
+      (dvrStatus.totalDiskBytes ?? 0) === 0 &&
+      dvrStatus.vaultBytesUsed === 0
+    ) {
+      return;
+    }
+    if (!vaultStorageHealth.isWarning) {
+      if (backupAlertLevelRef.current !== 'none') {
+        persistBackupAlertMeta(backupSnoozedUntilMs, 'none');
+      }
+      return;
+    }
+    if (Date.now() < backupSnoozedUntilMs) return;
+
+    const targetLevel: 'warning' | 'critical' = vaultStorageHealth.isCritical
+      ? 'critical'
+      : 'warning';
+    const shouldNotify =
+      (targetLevel === 'warning' && backupAlertLevelRef.current === 'none') ||
+      (targetLevel === 'critical' && backupAlertLevelRef.current !== 'critical');
+
+    if (shouldNotify) {
+      persistBackupAlertMeta(backupSnoozedUntilMs, targetLevel);
+      const pctStr =
+        vaultStorageHealth.lowestRemainingPct !== null
+          ? `${vaultStorageHealth.lowestRemainingPct}%`
+          : `<=${vaultStorageHealth.warningPct}%`;
+      const sourceLabel =
+        vaultStorageHealth.triggerSource === 'vault_cap'
+          ? 'Vault storage cap'
+          : 'Vault drive';
+      const title =
+        targetLevel === 'critical'
+          ? `WatchPulse Critical Storage (${pctStr} left)`
+          : `WatchPulse Low Storage (${pctStr} left)`;
+      const body = `${sourceLabel} has ${pctStr} remaining. Open Vault -> Purge Queue to back up oldest unstarred videos to cloud & link as External VOD.`;
+      void desktopBridge.showDesktopNotification(title, body);
+    }
+  }, [
+    backupSnoozeTick,
+    backupSnoozedUntilMs,
+    dvrStatus,
+    isLoaded,
+    persistBackupAlertMeta,
+    vaultStorageHealth,
+  ]);
 
   const activeRecordingsByUsername = useMemo(() => {
     const map: Record<string, ActiveRecordingStatus> = {};
@@ -2237,6 +2580,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       loadDemoModels,
       dvrStatus,
       activeRecordingsByUsername,
+      activeVodDownloads,
       toggleModelAutoDvr,
       toggleTierAutoDvr,
       setModelPrimaryThumbnail,
@@ -2246,6 +2590,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       toggleDvrPaused,
       addLiveBookmark,
       captureStreamSnapshot,
+      startBackgroundVodDownload,
+      cancelBackgroundVodDownload,
+      vaultStorageHealth,
+      backupSnoozedUntilMs,
+      snoozeBackupReminder,
     }),
     [
       data,
@@ -2293,6 +2642,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       loadDemoModels,
       dvrStatus,
       activeRecordingsByUsername,
+      activeVodDownloads,
       toggleModelAutoDvr,
       toggleTierAutoDvr,
       setModelPrimaryThumbnail,
@@ -2302,6 +2652,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       toggleDvrPaused,
       addLiveBookmark,
       captureStreamSnapshot,
+      startBackgroundVodDownload,
+      cancelBackgroundVodDownload,
+      vaultStorageHealth,
+      backupSnoozedUntilMs,
+      snoozeBackupReminder,
     ]
   );
 

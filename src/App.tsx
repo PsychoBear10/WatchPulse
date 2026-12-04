@@ -12,6 +12,7 @@ import { FloatingAuraBackground } from './components/common/FloatingAuraBackgrou
 import { TopNav } from './components/TopNav';
 import { DataGridView } from './components/views/DataGridView';
 import { KanbanView } from './components/views/KanbanView';
+import { HomeView } from './components/views/HomeView';
 import { LiveMonitorView } from './components/views/LiveMonitorView';
 import { LocalVaultView } from './components/views/LocalVaultView';
 import { PipWindowView } from './components/views/PipWindowView';
@@ -30,7 +31,7 @@ const StudioShell: React.FC = () => {
     bulkUpdateModels,
   } = useAppStore();
 
-  const [activeView, setActiveView] = useState<ActiveView>('live');
+  const [activeView, setActiveView] = useState<ActiveView>('home');
   const [importOpen, setImportOpen] = useState(false);
   const [tierManagerOpen, setTierManagerOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -40,11 +41,30 @@ const StudioShell: React.FC = () => {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [activeLiveModelId, setActiveLiveModelId] = useState<string | null>(null);
+  const [backgroundStageEnabled, setBackgroundStageEnabled] = useState(false);
+  const [returnStageNonce, setReturnStageNonce] = useState(0);
   const [vaultModelFilter, setVaultModelFilter] = useState<string | null>(null);
   const [returnViewFromLive, setReturnViewFromLive] = useState<ActiveView | null>(
     null
   );
   const [pendingDeleteModels, setPendingDeleteModels] = useState<ModelRecord[]>([]);
+
+  useEffect(() => {
+    if (activeView !== 'live' && returnViewFromLive) {
+      setReturnViewFromLive(null);
+    }
+  }, [activeView, returnViewFromLive]);
+
+  const backgroundStageModel: ModelRecord | null =
+    backgroundStageEnabled && activeLiveModelId
+      ? data.models.find((m) => m.id === activeLiveModelId) ?? null
+      : null;
+
+  useEffect(() => {
+    if (backgroundStageEnabled && !backgroundStageModel) {
+      setBackgroundStageEnabled(false);
+    }
+  }, [backgroundStageEnabled, backgroundStageModel]);
 
   const editingModel: ModelRecord | null = editingModelId
     ? data.models.find((m) => m.id === editingModelId) ?? null
@@ -84,39 +104,51 @@ const StudioShell: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
       const key = e.key.toLowerCase();
-      if (key === '1') {
+      if (key === 'h' || key === '0') {
         e.preventDefault();
+        setReturnViewFromLive(null);
+        setActiveView('home');
+      } else if (key === '1') {
+        e.preventDefault();
+        setReturnViewFromLive(null);
         setActiveView('live');
       } else if (key === '2') {
         e.preventDefault();
+        setReturnViewFromLive(null);
         setActiveView('sorter');
       } else if (key === '3') {
         e.preventDefault();
+        setReturnViewFromLive(null);
         setActiveView('kanban');
       } else if (key === '4') {
         e.preventDefault();
+        setReturnViewFromLive(null);
         setActiveView('grid');
       } else if (key === '5') {
         e.preventDefault();
+        setReturnViewFromLive(null);
         setVaultModelFilter(null);
         setActiveView('vault');
-      } else if (key === 'i') {
+      } else if (!hasOpenModal && key === 'i') {
         e.preventDefault();
         setImportOpen(true);
-      } else if (key === 'e') {
+      } else if (!hasOpenModal && key === 'e') {
         e.preventDefault();
         setExportOpen(true);
-      } else if (key === 't') {
+      } else if (!hasOpenModal && key === 't') {
         e.preventDefault();
         setTierManagerOpen(true);
-      } else if (key === 'm') {
+      } else if (!hasOpenModal && key === 'm') {
         e.preventDefault();
         setScheduleMatrixOpen((prev) => !prev);
+      } else if (hasOpenModal && key === 'm' && scheduleMatrixOpen) {
+        e.preventDefault();
+        setScheduleMatrixOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [hasOpenModal, scheduleMatrixOpen]);
 
   if (!isLoaded) {
     return (
@@ -142,6 +174,21 @@ const StudioShell: React.FC = () => {
           }
           setActiveView(view);
         }}
+        backgroundStageModel={
+          backgroundStageModel
+            ? {
+                id: backgroundStageModel.id,
+                username: backgroundStageModel.username,
+                displayName:
+                  backgroundStageModel.displayName || backgroundStageModel.username,
+              }
+            : null
+        }
+        onReturnToBackgroundStage={() => {
+          setReturnStageNonce((n) => n + 1);
+          setActiveView('live');
+        }}
+        onStopBackgroundStage={() => setBackgroundStageEnabled(false)}
         onOpenImport={() => setImportOpen(true)}
         onOpenExport={() => setExportOpen(true)}
         onOpenTrash={() => setTrashOpen(true)}
@@ -184,38 +231,64 @@ const StudioShell: React.FC = () => {
             onRequestDelete={requestDeleteModels}
           />
         )}
-        {activeView === 'live' && (
-          <LiveMonitorView
-            selectedModelId={activeLiveModelId}
-            onSelectModel={setActiveLiveModelId}
-            onEditModel={(model) => setEditingModelId(model.id)}
-            onOpenTierManager={() => setTierManagerOpen(true)}
-            onOpenImport={() => setImportOpen(true)}
-            onOpenScheduleMatrix={() => setScheduleMatrixOpen(true)}
-            onJumpToResortDue={() => {
-              updateSettings({ deckSourceFilter: '__due__' });
-              setActiveView('sorter');
+        {(activeView === 'live' || Boolean(backgroundStageModel)) && (
+          <div
+            aria-hidden={activeView !== 'live'}
+            className={
+              activeView === 'live'
+                ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+                : 'fixed inset-0 opacity-0 pointer-events-none -z-10 flex flex-col overflow-hidden'
+            }
+          >
+            <LiveMonitorView
+              selectedModelId={activeLiveModelId}
+              onSelectModel={setActiveLiveModelId}
+              backgroundStageEnabled={backgroundStageEnabled}
+              onSetBackgroundStage={setBackgroundStageEnabled}
+              forceStageNonce={returnStageNonce}
+              onEditModel={(model) => setEditingModelId(model.id)}
+              onOpenTierManager={() => setTierManagerOpen(true)}
+              onOpenImport={() => setImportOpen(true)}
+              onOpenScheduleMatrix={() => setScheduleMatrixOpen(true)}
+              onJumpToResortDue={() => {
+                updateSettings({ deckSourceFilter: '__due__' });
+                setActiveView('sorter');
+              }}
+              returnLabel={
+                returnViewFromLive === 'home'
+                  ? 'Back to Home'
+                  : returnViewFromLive === 'sorter'
+                    ? 'Back to Triage'
+                    : returnViewFromLive === 'kanban'
+                      ? 'Back to Board'
+                      : returnViewFromLive === 'grid'
+                        ? 'Back to Grid'
+                        : null
+              }
+              onReturnBack={
+                returnViewFromLive
+                  ? () => {
+                      const dest = returnViewFromLive;
+                      setReturnViewFromLive(null);
+                      setActiveView(dest);
+                    }
+                  : undefined
+              }
+            />
+          </div>
+        )}
+        {activeView === 'home' && (
+          <HomeView
+            onOpenCaseFile={(modelId) => setEditingModelId(modelId)}
+            onOpenStage={(model) => openBlendedLiveView(model, 'home')}
+            onOpenVault={(username) => {
+              setVaultModelFilter(username);
+              setActiveView('vault');
             }}
-            returnLabel={
-              returnViewFromLive === 'sorter'
-                ? 'Back to Triage Deck'
-                : returnViewFromLive === 'kanban'
-                  ? 'Back to Visual Board'
-                  : returnViewFromLive === 'grid'
-                    ? 'Back to Data Grid'
-                    : null
-            }
-            onReturnBack={
-              returnViewFromLive
-                ? () => {
-                    const dest = returnViewFromLive;
-                    setReturnViewFromLive(null);
-                    setActiveView(dest);
-                  }
-                : undefined
-            }
+            onAddModel={() => setImportOpen(true)}
           />
         )}
+
         {activeView === 'vault' && (
           <LocalVaultView
             initialModelUsername={vaultModelFilter}
@@ -243,7 +316,9 @@ const StudioShell: React.FC = () => {
         open={scheduleMatrixOpen}
         onClose={() => setScheduleMatrixOpen(false)}
         onSelectModel={(id) => {
+          setReturnViewFromLive(activeView !== 'live' ? activeView : null);
           setActiveLiveModelId(id);
+          setReturnStageNonce((n) => n + 1);
           setActiveView('live');
         }}
       />

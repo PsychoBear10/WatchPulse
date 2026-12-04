@@ -225,6 +225,30 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     }
   };
 
+  const validModelIdSet = useMemo(
+    () => new Set(data.models.map((m) => m.id)),
+    [data.models]
+  );
+
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      for (const id of prev) {
+        if (!validModelIdSet.has(id)) {
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validModelIdSet.has(id)) next.add(id);
+      }
+      return next;
+    });
+  }, [validModelIdSet]);
+
   const toggleRow = (id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -259,7 +283,6 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     const idSet = new Set(selectedArray);
     const targets = data.models.filter((m) => idSet.has(m.id));
     onRequestDelete(targets);
-    setSelectedIds(new Set());
   };
 
   return (
@@ -389,7 +412,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-all active:scale-95"
           >
             <Plus className="w-3.5 h-3.5" />
-            + Add Model
+            Add
           </button>
         </div>
       </div>
@@ -629,7 +652,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                         <select
                           value={model.tierId}
                           onChange={(e) => moveModelToTier(model.id, e.target.value)}
-                          className="w-full bg-[#151924] border border-white/10 rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                          className="studio-input text-xs !px-2 !py-1 cursor-pointer"
                         >
                           <option value="inbox">{data.inbox.name}</option>
                           {sortedTiers.map((t) => (
@@ -734,7 +757,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
       </div>
 
       {filteredAndSorted.length > 0 && (
-        <div className="px-5 py-2.5 border-t border-white/[0.07] bg-[#0C0F16] flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400 shrink-0">
+        <div className="px-5 py-2.5 border-t border-white/[0.07] liquid-bar flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400 shrink-0">
           <div>
             Showing{' '}
             <span className="font-semibold text-slate-200">
@@ -759,7 +782,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               <select
                 value={pageSize}
                 onChange={(e) => setPageSize(Number(e.target.value))}
-                className="bg-[#151924] border border-white/10 rounded-md px-2 py-1 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                className="studio-input !w-auto text-xs !px-2 !py-1 cursor-pointer"
               >
                 <option value={100}>100</option>
                 <option value={250}>250</option>

@@ -1,5 +1,7 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
+
+const openModalStack: string[] = [];
 
 interface ModalShellProps {
   open: boolean;
@@ -24,27 +26,66 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   children,
   footer,
 }) => {
+  const modalId = useId();
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const backdropMouseDownRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    openModalStack.push(modalId);
+    const prevActive =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (dialogRef.current && !dialogRef.current.contains(document.activeElement)) {
+      dialogRef.current.focus({ preventScroll: true });
+    }
+    return () => {
+      const idx = openModalStack.lastIndexOf(modalId);
+      if (idx !== -1) openModalStack.splice(idx, 1);
+      if (prevActive && document.body.contains(prevActive)) {
+        prevActive.focus({ preventScroll: true });
+      }
+    };
+  }, [modalId, open]);
+
   useEffect(() => {
     if (!open || disableEscapeClose) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
+        if (openModalStack[openModalStack.length - 1] !== modalId) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [disableEscapeClose, open, onClose]);
+  }, [disableEscapeClose, modalId, open]);
 
   if (!open) return null;
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto py-4 sm:py-6 bg-black/65 backdrop-blur-md transition-all"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <div
-        className={`w-full ${maxWidthClass} ${heightClass} flex flex-col liquid-glass-card rounded-2xl shadow-elevation overflow-hidden animate-card-enter relative my-auto`}
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className={`w-full ${maxWidthClass} ${heightClass} flex flex-col liquid-glass-card rounded-2xl shadow-elevation overflow-hidden animate-card-enter relative my-auto focus:outline-none`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Specular Ambient Header Glow (Luminous Cyan & Royal Azure Glow) */}
@@ -52,7 +93,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
 
         <div className="flex items-start justify-between gap-4 px-6 py-4 border-b border-white/[0.08] liquid-glass-header relative z-10 shrink-0">
           <div>
-            <h2 className="text-base font-semibold text-white">{title}</h2>
+            <h2 id={titleId} className="text-base font-semibold text-white">{title}</h2>
             {subtitle && (
               <p className="text-xs text-slate-400 mt-0.5">{subtitle}</p>
             )}

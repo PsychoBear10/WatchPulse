@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useId } from 'react';
+import { formatWatchPulseVersionBadge } from '../../utils/appVersion';
 
 interface WatchPulseLogoProps {
   size?: 'sm' | 'md' | 'lg' | 'xl';
@@ -13,6 +14,10 @@ export const WatchPulseLogo: React.FC<WatchPulseLogoProps> = ({
   withText = false,
   subtitle,
 }) => {
+  const uid = useId().replace(/:/g, '');
+  const irisGradId = `wpIrisGrad_${uid}`;
+  const specularId = `wpSpecular_${uid}`;
+  const coreGlowId = `wpCoreGlow_${uid}`;
   const pixelSize =
     size === 'sm' ? 24 : size === 'md' ? 32 : size === 'lg' ? 44 : 64;
 
@@ -37,18 +42,18 @@ export const WatchPulseLogo: React.FC<WatchPulseLogoProps> = ({
           xmlns="http://www.w3.org/2000/svg"
         >
           <defs>
-            <linearGradient id="wpIrisGrad" x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+            <linearGradient id={irisGradId} x1="4" y1="4" x2="36" y2="36" gradientUnits="userSpaceOnUse">
               <stop offset="0%" stopColor="#818CF8" />
               <stop offset="50%" stopColor="#38BDF8" />
               <stop offset="100%" stopColor="#10B981" />
             </linearGradient>
 
-            <linearGradient id="wpSpecular" x1="20" y1="6" x2="20" y2="34" gradientUnits="userSpaceOnUse">
+            <linearGradient id={specularId} x1="20" y1="6" x2="20" y2="34" gradientUnits="userSpaceOnUse">
               <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.85" />
               <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.1" />
             </linearGradient>
 
-            <radialGradient id="wpCoreGlow" cx="50%" cy="50%" r="50%">
+            <radialGradient id={coreGlowId} cx="50%" cy="50%" r="50%">
               <stop offset="0%" stopColor="#34D399" stopOpacity="1" />
               <stop offset="65%" stopColor="#059669" stopOpacity="0.9" />
               <stop offset="100%" stopColor="#047857" stopOpacity="0.3" />
@@ -58,7 +63,7 @@ export const WatchPulseLogo: React.FC<WatchPulseLogoProps> = ({
           {/* Outer Liquid Aperture Wave / Watching Arc */}
           <path
             d="M6 20C9.5 12 14.5 8 20 8C25.5 8 30.5 12 34 20C30.5 28 25.5 32 20 32C14.5 32 9.5 28 6 20Z"
-            stroke="url(#wpIrisGrad)"
+            stroke={`url(#${irisGradId})`}
             strokeWidth="2.5"
             strokeLinecap="round"
             strokeLinejoin="round"
@@ -70,7 +75,7 @@ export const WatchPulseLogo: React.FC<WatchPulseLogoProps> = ({
             cx="20"
             cy="20"
             r="7.5"
-            stroke="url(#wpIrisGrad)"
+            stroke={`url(#${irisGradId})`}
             strokeWidth="1.75"
             strokeDasharray="1.5 2.5"
             className="animate-spin-slow opacity-80"
@@ -91,7 +96,7 @@ export const WatchPulseLogo: React.FC<WatchPulseLogoProps> = ({
             cx="20"
             cy="20"
             r="3.2"
-            fill="url(#wpCoreGlow)"
+            fill={`url(#${coreGlowId})`}
           />
 
           {/* Specular Highlight Glint */}
@@ -124,7 +129,7 @@ export const WatchPulseLogo: React.FC<WatchPulseLogoProps> = ({
         <div className="text-sm font-semibold tracking-tight text-white flex items-center gap-1.5">
           <span>WatchPulse</span>
           <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">
-            v3.0
+            {formatWatchPulseVersionBadge()}
           </span>
         </div>
         {subtitle && (

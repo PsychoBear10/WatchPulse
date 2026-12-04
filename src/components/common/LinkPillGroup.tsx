@@ -9,7 +9,13 @@ import {
 import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
 import { CustomLink } from '../../types/models';
-import { buildModelUrls, buildOriginalProfileUrl, normalizeExternalUrl } from '../../utils/sanitizer';
+import {
+  buildModelUrls,
+  buildOriginalProfileUrl,
+  cleanExternalVodInput,
+  isLocalVodPath,
+  normalizeExternalUrl,
+} from '../../utils/sanitizer';
 
 interface LinkPillGroupProps {
   username: string;
@@ -31,6 +37,22 @@ export const LinkPillGroup: React.FC<LinkPillGroupProps> = ({
   const normalizedOriginal = originalLink
     ? normalizeExternalUrl(originalLink)
     : buildOriginalProfileUrl(username);
+
+  const openCustomLink = (e: React.MouseEvent, link: CustomLink) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const cleaned = cleanExternalVodInput(link.url);
+    if (link.sourceType === 'local' || isLocalVodPath(cleaned)) {
+      if (desktopBridge.isElectron()) {
+        void desktopBridge.revealExternalFile(cleaned);
+      }
+      return;
+    }
+    const url = normalizeExternalUrl(cleaned);
+    if (url) {
+      void desktopBridge.openExternal(url);
+    }
+  };
 
   const openUrl = (e: React.MouseEvent, url: string) => {
     e.stopPropagation();
@@ -96,7 +118,7 @@ export const LinkPillGroup: React.FC<LinkPillGroupProps> = ({
           <button
             key={link.id}
             type="button"
-            onClick={(e) => openUrl(e, normalizeExternalUrl(link.url))}
+            onClick={(e) => openCustomLink(e, link)}
             title={link.url}
             className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-500/10 text-amber-200 border border-amber-500/25 hover:bg-amber-500/20 transition-colors inline-flex items-center gap-0.5"
           >
@@ -171,7 +193,7 @@ export const LinkPillGroup: React.FC<LinkPillGroupProps> = ({
         <button
           key={link.id}
           type="button"
-          onClick={(e) => openUrl(e, normalizeExternalUrl(link.url))}
+          onClick={(e) => openCustomLink(e, link)}
           title={link.url}
           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/10 text-amber-200 border border-amber-500/25 hover:bg-amber-500/20 transition-all"
         >

@@ -1,6 +1,7 @@
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   AppData,
   DvrSettings,
@@ -62,6 +63,10 @@ export const DEFAULT_DVR_SETTINGS: DvrSettings = {
   reconnectGraceSec: 90,
   recordPublicOnly: true,
   ffmpegPath: '',
+  backupReminderEnabled: true,
+  backupWarningPct: 10,
+  backupCriticalPct: 3,
+  backupSnoozeHours: 24,
 };
 
 export const DEFAULT_SNAPSHOT_SETTINGS: SnapshotSettings = {
@@ -223,17 +228,48 @@ function sanitizeModelRecord(
         .filter(
           (link) => typeof link.url === 'string' && link.url.trim().length > 0
         )
-        .map((link, linkIdx) => ({
-          id:
-            typeof link.id === 'string' && link.id
-              ? link.id
-              : `link_${idx}_${linkIdx}`,
-          label:
-            typeof link.label === 'string' && link.label.trim()
-              ? link.label.trim()
-              : 'Recording',
-          url: (link.url as string).trim(),
-        }))
+        .map((link, linkIdx) => {
+          let trimmedUrl = (link.url as string).trim();
+          if (
+            (trimmedUrl.startsWith('"') && trimmedUrl.endsWith('"')) ||
+            (trimmedUrl.startsWith("'") && trimmedUrl.endsWith("'"))
+          ) {
+            trimmedUrl = trimmedUrl.slice(1, -1).trim();
+          }
+          if (/^file:\/\//i.test(trimmedUrl)) {
+            try {
+              trimmedUrl = fileURLToPath(trimmedUrl);
+            } catch {
+              try {
+                const p = new URL(trimmedUrl);
+                let fsPath = decodeURIComponent(p.pathname);
+                if (/^\/[a-zA-Z]:/.test(fsPath)) fsPath = fsPath.slice(1);
+                trimmedUrl = process.platform === 'win32' ? fsPath.replace(/\//g, '\\') : fsPath;
+              } catch {
+                // ignore
+              }
+            }
+          }
+          const sourceType =
+            link.sourceType === 'local' ||
+            /^(?:[a-zA-Z]:[\\/]|\\\\|\/(?!\/))/.test(trimmedUrl)
+              ? ('local' as const)
+              : ('online' as const);
+          return {
+            id:
+              typeof link.id === 'string' && link.id
+                ? link.id
+                : `link_${idx}_${linkIdx}`,
+            label:
+              typeof link.label === 'string' && link.label.trim()
+                ? link.label.trim()
+                : sourceType === 'local'
+                  ? 'Local Video'
+                  : 'External VOD',
+            url: trimmedUrl,
+            sourceType,
+          };
+        })
     : [];
 
   let presenceHours: Record<string, number> | undefined;
@@ -675,6 +711,31 @@ export function sanitizeAppData(raw: unknown): AppData {
             : DEFAULT_DVR_SETTINGS.recordPublicOnly,
         ffmpegPath:
           typeof dvrRaw.ffmpegPath === 'string' ? dvrRaw.ffmpegPath.trim() : '',
+        backupReminderEnabled:
+          typeof dvrRaw.backupReminderEnabled === 'boolean'
+            ? dvrRaw.backupReminderEnabled
+            : DEFAULT_DVR_SETTINGS.backupReminderEnabled,
+        ...(() => {
+          const warningPct =
+            typeof dvrRaw.backupWarningPct === 'number' &&
+            Number.isFinite(dvrRaw.backupWarningPct)
+              ? Math.min(50, Math.max(1, Math.round(dvrRaw.backupWarningPct)))
+              : DEFAULT_DVR_SETTINGS.backupWarningPct ?? 10;
+          const rawCriticalPct =
+            typeof dvrRaw.backupCriticalPct === 'number' &&
+            Number.isFinite(dvrRaw.backupCriticalPct)
+              ? Math.min(25, Math.max(0, Math.round(dvrRaw.backupCriticalPct)))
+              : DEFAULT_DVR_SETTINGS.backupCriticalPct ?? 3;
+          return {
+            backupWarningPct: warningPct,
+            backupCriticalPct: Math.min(rawCriticalPct, warningPct),
+          };
+        })(),
+        backupSnoozeHours:
+          typeof dvrRaw.backupSnoozeHours === 'number' &&
+          Number.isFinite(dvrRaw.backupSnoozeHours)
+            ? Math.min(168, Math.max(1, Math.round(dvrRaw.backupSnoozeHours)))
+            : DEFAULT_DVR_SETTINGS.backupSnoozeHours,
       };
     })(),
     snapshots: (() => {
@@ -735,11 +796,19 @@ export function sanitizeAppData(raw: unknown): AppData {
   };
 }
 
-async function renameWithRetry(source: string, destination: string, maxRetries = 10): Promise<void> {
+async function renameWithRetry(
+  source: string,
+  destination: string,
+  maxRetries = 10,
+  shouldAbort?: () => boolean
+): Promise<boolean> {
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (shouldAbort?.()) {
+      return false;
+    }
     try {
       await fs.rename(source, destination);
-      return;
+      return true;
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if ((code === 'EBUSY' || code === 'EPERM') && attempt < maxRetries) {
@@ -749,6 +818,7 @@ async function renameWithRetry(source: string, destination: string, maxRetries =
       throw err;
     }
   }
+  return false;
 }
 
 function renameWithRetrySync(source: string, destination: string, maxRetries = 10): void {
@@ -951,11 +1021,26 @@ export class JsonStorageService {
           return;
         }
 
-        // Rotate current file to backup only if current primary is valid JSON
+        // Rotate current file to backup atomically if current primary is valid JSON
         if (await this.isValidJsonFile(this.filePath)) {
+          const backupTempPath = `${this.backupPath}.${Date.now()}.${mySeq}.tmp`;
           try {
-            await fs.copyFile(this.filePath, this.backupPath);
+            await fs.copyFile(this.filePath, backupTempPath);
+            if (mySeq >= this.lastSyncSeq) {
+              const renamedBak = await renameWithRetry(
+                backupTempPath,
+                this.backupPath,
+                5,
+                () => mySeq < this.lastSyncSeq
+              );
+              if (!renamedBak) {
+                await fs.rm(backupTempPath, { force: true }).catch(() => {});
+              }
+            } else {
+              await fs.rm(backupTempPath, { force: true }).catch(() => {});
+            }
           } catch {
+            await fs.rm(backupTempPath, { force: true }).catch(() => {});
             // Backup copy failure shouldn't abort saving primary
           }
         }
@@ -966,7 +1051,15 @@ export class JsonStorageService {
           return;
         }
 
-        await renameWithRetry(tempPath, this.filePath);
+        const renamed = await renameWithRetry(
+          tempPath,
+          this.filePath,
+          10,
+          () => mySeq < this.lastSyncSeq
+        );
+        if (!renamed) {
+          await fs.rm(tempPath, { force: true }).catch(() => {});
+        }
       } catch (err) {
         await fs.rm(tempPath, { force: true }).catch(() => {});
         throw err;
@@ -983,19 +1076,23 @@ export class JsonStorageService {
     const clean = sanitizeAppData(data);
     const syncSeq = ++this.writeSeq;
     this.lastSyncSeq = syncSeq;
-    // Drain pending write queue so async writes in flight know they are superseded
-    this.writeQueue = Promise.resolve();
 
     fsSync.mkdirSync(this.userDataDir, { recursive: true });
     const serialized = JSON.stringify(clean, null, 2);
     const tempPath = `${this.filePath}.${Date.now()}.${syncSeq}.sync.tmp`;
+    const backupTempPath = `${this.backupPath}.${Date.now()}.${syncSeq}.sync.tmp`;
     try {
       fsSync.writeFileSync(tempPath, serialized, 'utf-8');
       if (this.isValidJsonFileSync(this.filePath)) {
         try {
-          fsSync.copyFileSync(this.filePath, this.backupPath);
+          fsSync.copyFileSync(this.filePath, backupTempPath);
+          renameWithRetrySync(backupTempPath, this.backupPath, 5);
         } catch {
-          // Optional backup copy
+          try {
+            fsSync.rmSync(backupTempPath, { force: true });
+          } catch {
+            // Optional backup copy
+          }
         }
       }
       renameWithRetrySync(tempPath, this.filePath);

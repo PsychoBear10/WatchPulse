@@ -29,7 +29,7 @@ export const TierManagerModal: React.FC<TierManagerModalProps> = ({
     return keys.size;
   }, [data.inbox.hotkey, data.tiers]);
 
-  const isHotkeyCapacityReached = assignedHotkeyCount >= 35 || data.tiers.length >= 35;
+  const isHotkeyCapacityReached = assignedHotkeyCount >= 35;
 
   return (
     <ModalShell
@@ -45,7 +45,9 @@ export const TierManagerModal: React.FC<TierManagerModalProps> = ({
           {isHotkeyCapacityReached ? (
             <div className="flex items-center gap-1.5 text-xs text-amber-300 font-medium">
               <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>Single-character hotkey capacity reached (35 hotkeys in use)</span>
+              <span>
+                Single-character hotkey capacity reached ({assignedHotkeyCount} hotkeys in use)
+              </span>
             </div>
           ) : (
             <div />

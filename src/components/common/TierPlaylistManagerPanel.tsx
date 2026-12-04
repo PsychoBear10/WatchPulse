@@ -83,6 +83,10 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
     if (!active || !recordingForId) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
+
       e.preventDefault();
       e.stopPropagation();
 
@@ -113,16 +117,18 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
         return;
       }
 
-      // Check conflict with other tiers / inbox
-      if (
-        recordingForId !== 'inbox' &&
-        data.inbox.hotkey.toUpperCase() === normalized
-      ) {
-        updateInbox({ hotkey: '' });
-      }
-      for (const t of data.tiers) {
-        if (t.id !== recordingForId && t.hotkey.toUpperCase() === normalized) {
-          updateTier(t.id, { hotkey: '' });
+      // Never mutate existing tier/Inbox hotkeys until an unsubmitted new tier draft is actually saved
+      if (recordingForId !== '__new__') {
+        if (
+          recordingForId !== 'inbox' &&
+          data.inbox.hotkey.toUpperCase() === normalized
+        ) {
+          updateInbox({ hotkey: '' });
+        }
+        for (const t of data.tiers) {
+          if (t.id !== recordingForId && t.hotkey.toUpperCase() === normalized) {
+            updateTier(t.id, { hotkey: '' });
+          }
         }
       }
 
@@ -209,7 +215,10 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
   };
 
   const handleConfirmDelete = (tierId: string) => {
-    deleteTier(tierId, reassignTarget);
+    const isValidTarget =
+      reassignTarget === 'inbox' ||
+      (reassignTarget !== tierId && sortedTiers.some((t) => t.id === reassignTarget));
+    deleteTier(tierId, isValidTarget ? reassignTarget : 'inbox');
     setPendingDeleteId(null);
     setReassignTarget('inbox');
     notify('Playlist / tier removed and models reassigned safely.', 'info');
@@ -279,7 +288,7 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
               className={`w-full px-3 py-1.5 rounded-lg text-xs font-mono border text-left flex items-center justify-between transition-colors ${
                 recordingForId === 'inbox'
                   ? 'bg-indigo-500/20 border-indigo-400 text-indigo-200 animate-pulse'
-                  : 'bg-[#0C0F16] border-white/10 text-slate-200 hover:border-white/25'
+                  : 'bg-white/[0.04] border-white/10 text-slate-200 hover:border-white/25'
               }`}
             >
               <span>
@@ -320,7 +329,22 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
                 <div
                   key={tier.id}
                   draggable
-                  onDragStart={() => setDraggedTierId(tier.id)}
+                  onDragStart={(e) => {
+                    const target = e.target as HTMLElement | null;
+                    if (
+                      target &&
+                      ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(target.tagName)
+                    ) {
+                      e.preventDefault();
+                      return;
+                    }
+                    const sel = window.getSelection()?.toString();
+                    if (sel && sel.length > 0) {
+                      e.preventDefault();
+                      return;
+                    }
+                    setDraggedTierId(tier.id);
+                  }}
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={() => handleTierDrop(tier.id)}
                   onDragEnd={() => setDraggedTierId(null)}
@@ -390,7 +414,7 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
                       className={`w-28 px-2.5 py-1.5 rounded-lg text-xs font-mono border flex items-center justify-between shrink-0 transition-colors ${
                         recordingForId === tier.id
                           ? 'bg-indigo-500/25 border-indigo-400 text-indigo-100 animate-pulse'
-                          : 'bg-[#0C0F16] border-white/10 text-slate-200 hover:border-white/25'
+                          : 'bg-white/[0.04] border-white/10 text-slate-200 hover:border-white/25'
                       }`}
                     >
                       <span>
@@ -423,7 +447,7 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
                           });
                         }}
                         placeholder={`${data.settings.defaultReviewCadenceDays}`}
-                        className="w-14 bg-[#0C0F16] border border-white/10 rounded-lg px-2 py-1.5 text-xs text-center text-slate-200 focus:outline-none focus:border-indigo-500"
+                        className="w-14 studio-input !px-2 !py-1.5 text-xs text-center"
                       />
                       <span className="text-[10px] text-slate-500">d</span>
                     </div>
@@ -438,7 +462,7 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
                       className={`px-2 py-1 rounded-lg text-[10px] font-semibold border flex items-center gap-1 shrink-0 transition-colors ${
                         tier.autoDvr
                           ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
-                          : 'bg-[#0C0F16] border-white/10 text-slate-400 hover:text-slate-200'
+                          : 'bg-white/[0.04] border-white/10 text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       <Radio className="w-3 h-3" />
@@ -500,9 +524,15 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
                       </div>
                       <div className="flex items-center gap-2">
                         <select
-                          value={reassignTarget}
+                          value={
+                            reassignTarget === 'inbox' ||
+                            (reassignTarget !== tier.id &&
+                              sortedTiers.some((other) => other.id === reassignTarget))
+                              ? reassignTarget
+                              : 'inbox'
+                          }
                           onChange={(e) => setReassignTarget(e.target.value)}
-                          className="bg-[#0C0F16] border border-white/15 rounded-lg px-2 py-1 text-xs text-slate-100"
+                          className="studio-input !w-auto !px-2 !py-1 text-xs cursor-pointer"
                         >
                           <option value="inbox">{data.inbox.name}</option>
                           {sortedTiers
@@ -569,7 +599,7 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
             className={`w-32 px-2.5 py-1.5 rounded-lg text-xs font-mono border flex items-center justify-between shrink-0 ${
               recordingForId === '__new__'
                 ? 'bg-indigo-500/25 border-indigo-400 text-indigo-100 animate-pulse'
-                : 'bg-[#0C0F16] border-white/10 text-slate-200'
+                : 'bg-white/[0.04] border-white/10 text-slate-200'
             }`}
           >
             <span>

@@ -1,42 +1,65 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Hls from 'hls.js';
 import {
+  AlertTriangle,
   ArrowLeft,
   Bookmark,
   Camera,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
+  CloudUpload,
+  Download,
+  ExternalLink,
   FileText,
   Film,
   FolderOpen,
+  Globe,
   HardDrive,
   Image as ImageIcon,
+  Link2,
   Lock,
   Pause,
+  Pencil,
   Pin,
   PinOff,
   Play,
+  Plus,
   RefreshCw,
+  Repeat,
   Scissors,
   Search,
+  SkipBack,
+  SkipForward,
   Sparkles,
   Star,
   Trash2,
   Unlock,
   Volume2,
+  VolumeX,
   X,
   Zap,
 } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
 import {
+  CustomLink,
+  VaultMarker,
   VaultOverviewData,
   VaultRecordingItem,
   VaultSnapshotItem,
 } from '../../types/models';
 import { getAvatarGradient, getInitials, resolveMediaSrc } from '../../utils/media';
 import { formatRelativeAge } from '../../utils/review';
+import {
+  cleanExternalVodInput,
+  isLocalVodPath,
+  isMegaVodUrl,
+  normalizeExternalUrl,
+} from '../../utils/sanitizer';
+import { evaluateVaultStorageHealth } from '../../utils/vaultStorageHealth';
 import { ModelAvatar } from '../common/ModelAvatar';
 
 interface LocalVaultViewProps {
@@ -47,8 +70,40 @@ interface LocalVaultViewProps {
 }
 
 type DirectorySortBy = 'latest' | 'size' | 'recordings' | 'name';
-type ModelInternalTab = 'recordings' | 'clips' | 'snapshots';
+type ModelInternalTab = 'recordings' | 'clips' | 'snapshots' | 'external';
 type RecordingSubFilter = 'all' | 'starred' | 'recovered';
+
+interface ActiveExternalVodSession {
+  username: string;
+  entry: CustomLink;
+  sourceType: 'online' | 'local';
+  resolving: boolean;
+  streamUrl: string;
+  rawStreamUrl?: string;
+  streamType: 'hls' | 'mp4' | 'local' | 'webview';
+  headers?: Record<string, string>;
+  error?: string;
+}
+
+function parseTimeInput(raw: string, maxDur: number): number | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+  const rawParts = clean.split(':');
+  if (rawParts.length === 1) {
+    if (!/^\d+(?:\.\d+)?$/.test(clean)) return null;
+    const num = Number.parseFloat(clean);
+    return Number.isFinite(num) ? Math.max(0, Math.min(maxDur, num)) : null;
+  }
+  if (rawParts.length !== 2 && rawParts.length !== 3) return null;
+  if (rawParts.some((seg) => !/^\d+(?:\.\d+)?$/.test(seg.trim()))) return null;
+  const parts = rawParts.map((p) => Number.parseFloat(p.trim()));
+  if (parts.some((p) => !Number.isFinite(p) || p < 0)) return null;
+  const total =
+    parts.length === 2
+      ? parts[0] * 60 + parts[1]
+      : parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return Number.isFinite(total) ? Math.max(0, Math.min(maxDur, total)) : null;
+}
 
 function formatDuration(sec: number): string {
   const s = Math.max(0, Math.round(sec));
@@ -79,6 +134,7 @@ interface ModelVaultBucket {
   recordingsCount: number;
   clipsCount: number;
   snapshotsCount: number;
+  externalCount: number;
   totalBytes: number;
   latestCaptureMs: number;
   latestCaptureIso: string | null;
@@ -86,14 +142,273 @@ interface ModelVaultBucket {
   snapshots: VaultSnapshotItem[];
 }
 
+/**
+ * Smooth dual-handle trim bar with 60fps pointer capture, draggable middle window,
+ * and throttled live frame scrubbing preview.
+ */
+const UnifiedTrimTimeline: React.FC<{
+  duration: number;
+  startSec: number;
+  endSec: number;
+  currentSec: number;
+  markers: Array<{
+    id: string;
+    offsetSec: number;
+    endSec?: number;
+    label: string;
+    description?: string;
+  }>;
+  onChangeRange: (nextStart: number, nextEnd: number, scrubToSec?: number) => void;
+  onSeekPlayhead: (sec: number) => void;
+  onScrubbingChange?: (scrubbing: boolean) => void;
+}> = ({
+  duration,
+  startSec,
+  endSec,
+  currentSec,
+  markers,
+  onChangeRange,
+  onSeekPlayhead,
+  onScrubbingChange,
+}) => {
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<{
+    mode: 'start' | 'end' | 'window';
+    originRatio: number;
+    originStart: number;
+    originEnd: number;
+  } | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      onScrubbingChange?.(false);
+    };
+  }, [onScrubbingChange]);
+
+  const safeDur = Math.max(1, duration);
+  const startPct = Math.min(100, Math.max(0, (startSec / safeDur) * 100));
+  const endPct = Math.min(100, Math.max(startPct, (endSec / safeDur) * 100));
+  const playPct = Math.min(100, Math.max(0, (currentSec / safeDur) * 100));
+
+  const getRatioFromEvent = (clientX: number) => {
+    const el = trackRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  };
+
+  const emitRange = (nextStart: number, nextEnd: number, scrubSec?: number) => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      onChangeRange(nextStart, nextEnd, scrubSec);
+    });
+  };
+
+  const handlePointerDown = (
+    e: React.PointerEvent<HTMLElement>,
+    mode: 'start' | 'end' | 'window' | 'track'
+  ) => {
+    e.stopPropagation();
+    const ratio = getRatioFromEvent(e.clientX);
+    if (mode === 'track') {
+      const targetSec = Math.round(ratio * safeDur * 10) / 10;
+      onSeekPlayhead(targetSec);
+      return;
+    }
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    onScrubbingChange?.(true);
+    dragRef.current = {
+      mode,
+      originRatio: ratio,
+      originStart: startSec,
+      originEnd: endSec,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    if (e.buttons === 0) {
+      dragRef.current = null;
+      onScrubbingChange?.(false);
+      return;
+    }
+    const ratio = getRatioFromEvent(e.clientX);
+    const secAtPointer = Math.round(ratio * safeDur * 10) / 10;
+    if (d.mode === 'start') {
+      const nextStart = Math.max(0, Math.min(d.originEnd - 0.5, secAtPointer));
+      emitRange(nextStart, d.originEnd, nextStart);
+    } else if (d.mode === 'end') {
+      const nextEnd = Math.min(safeDur, Math.max(d.originStart + 0.5, secAtPointer));
+      emitRange(d.originStart, nextEnd, nextEnd);
+    } else {
+      const span = d.originEnd - d.originStart;
+      const deltaSec = (ratio - d.originRatio) * safeDur;
+      let nextStart = d.originStart + deltaSec;
+      nextStart = Math.max(0, Math.min(safeDur - span, nextStart));
+      nextStart = Math.round(nextStart * 10) / 10;
+      const nextEnd = Math.min(safeDur, Math.round((nextStart + span) * 10) / 10);
+      emitRange(nextStart, nextEnd, nextStart);
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLElement>) => {
+    if (dragRef.current) {
+      dragRef.current = null;
+      onScrubbingChange?.(false);
+      try {
+        (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  return (
+    <div
+      ref={trackRef}
+      onPointerDown={(e) => handlePointerDown(e, 'track')}
+      className="relative h-9 rounded-xl bg-black/55 border border-white/15 select-none cursor-pointer touch-none overflow-visible"
+    >
+      {/* Subtle 25/50/75 tick guides */}
+      {[25, 50, 75].map((pct) => (
+        <div
+          key={pct}
+          className="absolute top-1.5 bottom-1.5 w-px bg-white/10 pointer-events-none"
+          style={{ left: `${pct}%` }}
+        />
+      ))}
+
+      {/* Chapter Segments / Ticks */}
+      {markers.map((mk) => {
+        const startRatio = Math.min(99.5, Math.max(0.5, (mk.offsetSec / safeDur) * 100));
+        const hasRange = typeof mk.endSec === 'number' && mk.endSec > mk.offsetSec;
+        const endRatio = hasRange
+          ? Math.min(100, Math.max(startRatio + 0.6, (mk.endSec! / safeDur) * 100))
+          : startRatio;
+        const rangeLabel = hasRange
+          ? `${formatDuration(mk.offsetSec)} → ${formatDuration(mk.endSec!)}`
+          : formatDuration(mk.offsetSec);
+        const tip = mk.description
+          ? `${mk.label} (${rangeLabel}) — ${mk.description}`
+          : `${mk.label} (${rangeLabel})`;
+        return hasRange ? (
+          <div
+            key={mk.id}
+            title={tip}
+            className="absolute top-0.5 h-2 rounded-sm bg-indigo-500/45 border-t-2 border-indigo-400 pointer-events-none"
+            style={{
+              left: `${startRatio}%`,
+              width: `${Math.max(0.8, endRatio - startRatio)}%`,
+            }}
+          />
+        ) : (
+          <div
+            key={mk.id}
+            title={tip}
+            className="absolute top-1 w-1 h-2 -ml-0.5 rounded-full bg-indigo-400/85 pointer-events-none"
+            style={{ left: `${startRatio}%` }}
+          />
+        );
+      })}
+
+      {/* Highlighted Active Trim Window (draggable to slide whole clip!) */}
+      <div
+        onPointerDown={(e) => handlePointerDown(e, 'window')}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        title="Drag to shift clip window"
+        className="absolute top-0.5 bottom-0.5 bg-amber-500/25 border-y-2 border-amber-400/80 cursor-grab active:cursor-grabbing"
+        style={{
+          left: `${startPct}%`,
+          width: `${Math.max(0.5, endPct - startPct)}%`,
+        }}
+      />
+
+      {/* Playhead Line */}
+      <div
+        className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_6px_rgba(255,255,255,0.9)] pointer-events-none z-10"
+        style={{ left: `${playPct}%` }}
+      />
+
+      {/* Start Handle ([) */}
+      <button
+        type="button"
+        onPointerDown={(e) => handlePointerDown(e, 'start')}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        aria-label="Clip start handle"
+        title={`Start: ${formatDuration(startSec)}`}
+        className="absolute -top-0.5 -bottom-0.5 w-3.5 -ml-1.5 rounded-md bg-amber-400 hover:bg-amber-300 border border-amber-950 shadow-md flex items-center justify-center cursor-ew-resize z-20"
+        style={{ left: `${startPct}%` }}
+      >
+        <span className="w-0.5 h-3.5 bg-amber-950/80 rounded-full" />
+      </button>
+
+      {/* End Handle (]) */}
+      <button
+        type="button"
+        onPointerDown={(e) => handlePointerDown(e, 'end')}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        aria-label="Clip end handle"
+        title={`End: ${formatDuration(endSec)}`}
+        className="absolute -top-0.5 -bottom-0.5 w-3.5 -ml-2 rounded-md bg-amber-400 hover:bg-amber-300 border border-amber-950 shadow-md flex items-center justify-center cursor-ew-resize z-20"
+        style={{ left: `${endPct}%` }}
+      >
+        <span className="w-0.5 h-3.5 bg-amber-950/80 rounded-full" />
+      </button>
+    </div>
+  );
+};
+
 const VideoRecordingCard: React.FC<{
   item: VaultRecordingItem;
   tierColor?: string;
   onOpenPlayer: (item: VaultRecordingItem) => void;
   onToggleStar: (item: VaultRecordingItem) => void;
+  onRename?: (item: VaultRecordingItem) => void;
   onDelete: (item: VaultRecordingItem) => void;
-}> = ({ item, tierColor, onOpenPlayer, onToggleStar, onDelete }) => {
+}> = ({ item, tierColor, onOpenPlayer, onToggleStar, onRename, onDelete }) => {
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
+  // Dynamically verify whether storyboardUrl is a 6-frame horizontal strip (~10.67:1)
+  // vs a single-frame fallback (~16:9), preventing 600% horizontal stretching.
+  const [stripIsMultiFrame, setStripIsMultiFrame] = useState(false);
+
+  useEffect(() => {
+    setStripIsMultiFrame(false);
+    if (!item.storyboardUrl) return;
+    let cancelled = false;
+    const probeImg = new Image();
+    probeImg.onload = () => {
+      if (cancelled || probeImg.naturalHeight <= 0) return;
+      const ratio = probeImg.naturalWidth / probeImg.naturalHeight;
+      setStripIsMultiFrame(ratio >= 4.5);
+    };
+    probeImg.onerror = () => {
+      if (!cancelled) setStripIsMultiFrame(false);
+    };
+    probeImg.src = item.storyboardUrl;
+    return () => {
+      cancelled = true;
+      probeImg.onload = null;
+      probeImg.onerror = null;
+    };
+  }, [item.storyboardUrl]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -120,14 +435,22 @@ const VideoRecordingCard: React.FC<{
         className="relative aspect-video bg-black/70 cursor-pointer overflow-hidden"
       >
         {item.storyboardUrl ? (
-          <div
-            className="w-full h-full bg-no-repeat transition-[background-position] duration-75"
-            style={{
-              backgroundImage: `url("${item.storyboardUrl}")`,
-              backgroundSize: '600% 100%',
-              backgroundPosition: `${bgPosX} center`,
-            }}
-          />
+          stripIsMultiFrame ? (
+            <div
+              className="w-full h-full bg-no-repeat transition-[background-position] duration-75"
+              style={{
+                backgroundImage: `url("${item.storyboardUrl}")`,
+                backgroundSize: '600% 100%',
+                backgroundPosition: `${bgPosX} center`,
+              }}
+            />
+          ) : (
+            <img
+              src={item.storyboardUrl}
+              alt={item.fileName}
+              className="w-full h-full object-contain bg-black"
+            />
+          )
         ) : (
           <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 gap-1.5 bg-gradient-to-br from-slate-900 to-black">
             <Film className="w-7 h-7 text-indigo-400/60" />
@@ -220,7 +543,10 @@ const VideoRecordingCard: React.FC<{
           <div className="flex items-center gap-2 font-mono">
             <span>{formatBytes(item.sizeBytes)}</span>
             {item.markers.length > 0 && (
-              <span className="text-indigo-300 flex items-center gap-0.5">
+              <span
+                title={`${item.markers.length} chapter${item.markers.length === 1 ? '' : 's'}`}
+                className="text-indigo-300 flex items-center gap-0.5"
+              >
                 <Bookmark className="w-2.5 h-2.5" /> {item.markers.length}
               </span>
             )}
@@ -236,6 +562,16 @@ const VideoRecordingCard: React.FC<{
             >
               Play / Trim
             </button>
+            {onRename && (
+              <button
+                type="button"
+                onClick={() => onRename(item)}
+                title={item.isClip ? 'Rename clip' : 'Rename recording'}
+                className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-indigo-500/15"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onDelete(item)}
@@ -262,9 +598,15 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     dvrStatus,
     liveRoomsByUsername,
     activeRecordingsByUsername,
+    activeVodDownloads,
+    updateModel,
     setModelPrimaryThumbnail,
     unpinModelPrimaryThumbnail,
     captureStreamSnapshot,
+    startBackgroundVodDownload,
+    cancelBackgroundVodDownload,
+    backupSnoozedUntilMs,
+    snoozeBackupReminder,
     notify,
   } = useAppStore();
 
@@ -278,7 +620,14 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
   const [internalTab, setInternalTab] = useState<ModelInternalTab>('recordings');
   const [recSubFilter, setRecSubFilter] = useState<RecordingSubFilter>('all');
 
-  // Directory filters
+  // Directory filters & Purge Queue view
+  const [directoryTab, setDirectoryTab] = useState<'models' | 'purge_queue'>('models');
+  const [purgeFilter, setPurgeFilter] = useState<'all' | 'unbacked' | 'backed_up'>('all');
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [linkingCloudItem, setLinkingCloudItem] = useState<VaultRecordingItem | null>(null);
+  const [cloudUrlDraft, setCloudUrlDraft] = useState('');
+  const [cloudLabelDraft, setCloudLabelDraft] = useState('');
+  const [savingCloudLink, setSavingCloudLink] = useState(false);
   const [selectedTierId, setSelectedTierId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [sortBy, setSortBy] = useState<DirectorySortBy>('latest');
@@ -286,21 +635,66 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
 
   // Player & Clip Trimmer Overlay
   const [activeVideo, setActiveVideo] = useState<VaultRecordingItem | null>(null);
+  const [activeExternalVod, setActiveExternalVod] =
+    useState<ActiveExternalVodSession | null>(null);
   const [lightboxSnap, setLightboxSnap] = useState<VaultSnapshotItem | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const vodWebviewRef = useRef<
+    | (HTMLElement & {
+        setAudioMuted?: (muted: boolean) => void;
+        capturePage?: () => Promise<{ toDataURL: () => string }>;
+      })
+    | null
+  >(null);
+  const hlsRef = useRef<Hls | null>(null);
+  const [vodWebviewMuted, setVodWebviewMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
 
-  // Timeline Marker & Trimmer
+  // Video Chapters & Smooth Trimmer
   const [newMarkerLabel, setNewMarkerLabel] = useState('');
+  const [newChapterDesc, setNewChapterDesc] = useState('');
+  const [newChapterStartDraft, setNewChapterStartDraft] = useState('');
+  const [newChapterEndDraft, setNewChapterEndDraft] = useState('');
+  const [editingChapterId, setEditingChapterId] = useState<string | null>(null);
+  const [editChapterTitle, setEditChapterTitle] = useState('');
+  const [editChapterDesc, setEditChapterDesc] = useState('');
+  const [editChapterTimeDraft, setEditChapterTimeDraft] = useState('');
+  const [editChapterEndDraft, setEditChapterEndDraft] = useState('');
   const [trimMode, setTrimMode] = useState(false);
   const [trimStart, setTrimStart] = useState(0);
   const [trimEnd, setTrimEnd] = useState(30);
+  const [trimStartDraft, setTrimStartDraft] = useState('0:00');
+  const [trimEndDraft, setTrimEndDraft] = useState('0:30');
+  const [loopSelection, setLoopSelection] = useState(false);
+  const [frameAccurateTrim, setFrameAccurateTrim] = useState(false);
   const [clipLabel, setClipLabel] = useState('');
   const [deleteOriginalAfterTrim, setDeleteOriginalAfterTrim] = useState(false);
   const [trimming, setTrimming] = useState(false);
+  const [chapterBusy, setChapterBusy] = useState(false);
+
+  // Rename Clip State
+  const [renamingItem, setRenamingItem] = useState<VaultRecordingItem | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
+
+  // External VOD inline add + pulled preview thumbnails
+  const [newExtLabel, setNewExtLabel] = useState('');
+  const [newExtUrl, setNewExtUrl] = useState('');
+  const [vodThumbs, setVodThumbs] = useState<Record<string, string>>({});
+  const vodThumbsRef = useRef<Record<string, string>>({});
+  vodThumbsRef.current = vodThumbs;
+  const fetchedThumbIdsRef = useRef<Set<string>>(new Set());
+  const vaultLoadSeqRef = useRef(0);
+  const vodPlaySeqRef = useRef(0);
+  const currentTimeRef = useRef(0);
+  currentTimeRef.current = currentTime;
+  const resumeSeekAfterRenameRef = useRef<number | null>(null);
+  const isScrubbingTrimRef = useRef(false);
+  const trimStartEditedRef = useRef(false);
+  const trimEndEditedRef = useRef(false);
 
   useEffect(() => {
     if (initialModelUsername) {
@@ -311,17 +705,27 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     }
   }, [initialModelUsername]);
 
+  useEffect(() => {
+    setLightboxSnap(null);
+    setRenamingItem(null);
+    setLinkingCloudItem(null);
+  }, [openedUsername]);
+
   const loadVault = useCallback(async () => {
+    const seq = ++vaultLoadSeqRef.current;
     setLoading(true);
     try {
       const overview = await desktopBridge.listVaultMedia();
+      if (seq !== vaultLoadSeqRef.current) return;
       setVaultData(overview);
       setActiveVideo((prev) => {
         if (!prev) return null;
         return overview.recordings.find((r) => r.filePath === prev.filePath) || null;
       });
     } finally {
-      setLoading(false);
+      if (seq === vaultLoadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -387,6 +791,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       const recordingsCount = media.recordings.filter((r) => !r.isClip).length;
       const clipsCount = media.recordings.filter((r) => r.isClip).length;
       const snapshotsCount = media.snapshots.length;
+      const externalCount = model?.customLinks.length ?? 0;
       const totalBytes =
         media.recordings.reduce((acc, r) => acc + r.sizeBytes, 0) +
         media.snapshots.reduce((acc, s) => acc + s.sizeBytes, 0);
@@ -422,6 +827,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         recordingsCount,
         clipsCount,
         snapshotsCount,
+        externalCount,
         totalBytes,
         latestCaptureMs: latestMs,
         latestCaptureIso: latestMs > 0 ? new Date(latestMs).toISOString() : null,
@@ -502,8 +908,12 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       if (recSubFilter === 'recovered' && !item.isRecovered) return false;
       if (q) {
         const hitFile = item.fileName.toLowerCase().includes(q);
-        const hitMarker = item.markers.some((mk) => mk.label.toLowerCase().includes(q));
-        if (!hitFile && !hitMarker) return false;
+        const hitChapter = item.markers.some(
+          (mk) =>
+            mk.label.toLowerCase().includes(q) ||
+            (mk.description || '').toLowerCase().includes(q)
+        );
+        if (!hitFile && !hitChapter) return false;
       }
       return true;
     });
@@ -518,8 +928,12 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       if (recSubFilter === 'recovered' && !item.isRecovered) return false;
       if (q) {
         const hitFile = item.fileName.toLowerCase().includes(q);
-        const hitMarker = item.markers.some((mk) => mk.label.toLowerCase().includes(q));
-        if (!hitFile && !hitMarker) return false;
+        const hitChapter = item.markers.some(
+          (mk) =>
+            mk.label.toLowerCase().includes(q) ||
+            (mk.description || '').toLowerCase().includes(q)
+        );
+        if (!hitFile && !hitChapter) return false;
       }
       return true;
     });
@@ -534,6 +948,54 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     });
   }, [openedBucket, searchQuery]);
 
+  const lightboxSnapIndex = useMemo(() => {
+    if (!lightboxSnap) return -1;
+    return openedModelSnapshots.findIndex((s) => s.filePath === lightboxSnap.filePath);
+  }, [lightboxSnap, openedModelSnapshots]);
+
+  useEffect(() => {
+    setLightboxSnap((prev) => {
+      if (!prev) return null;
+      const refreshed = openedModelSnapshots.find((s) => s.filePath === prev.filePath);
+      if (!refreshed) return null;
+      if (refreshed.isPrimary !== prev.isPrimary || refreshed.isStarred !== prev.isStarred) {
+        return refreshed;
+      }
+      return prev;
+    });
+  }, [openedModelSnapshots]);
+
+  const stepLightboxSnap = useCallback(
+    (delta: -1 | 1) => {
+      if (openedModelSnapshots.length <= 1) return;
+      const cur = Math.max(0, lightboxSnapIndex);
+      const nextIdx =
+        (cur + delta + openedModelSnapshots.length) % openedModelSnapshots.length;
+      setLightboxSnap(openedModelSnapshots[nextIdx]);
+    },
+    [lightboxSnapIndex, openedModelSnapshots]
+  );
+
+  useEffect(() => {
+    if (!lightboxSnap) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        stepLightboxSnap(-1);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        stepLightboxSnap(1);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setLightboxSnap(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxSnap, stepLightboxSnap]);
+
   const handleOpenModelVault = (username: string) => {
     setOpenedUsername(username.toLowerCase());
     setRecSubFilter('all');
@@ -545,6 +1007,8 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       setInternalTab('clips');
     } else if (bucket && bucket.snapshotsCount > 0) {
       setInternalTab('snapshots');
+    } else if (bucket && bucket.externalCount > 0) {
+      setInternalTab('external');
     } else {
       setInternalTab('recordings');
     }
@@ -556,16 +1020,475 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     onClearInitialModel?.();
   };
 
+  const syncTrimRange = useCallback((nextStart: number, nextEnd: number) => {
+    setTrimStart(nextStart);
+    setTrimEnd(nextEnd);
+    setTrimStartDraft(formatDuration(nextStart));
+    setTrimEndDraft(formatDuration(nextEnd));
+    trimStartEditedRef.current = false;
+    trimEndEditedRef.current = false;
+  }, []);
+
   const openVideoPlayer = (item: VaultRecordingItem) => {
+    vodPlaySeqRef.current += 1;
+    setActiveExternalVod(null);
     setActiveVideo(item);
+    setIsPlaying(false);
     setCurrentTime(0);
     setVideoDuration(item.durationSec || 0);
     setPlaybackRate(1);
+    setVodWebviewMuted(false);
     setTrimMode(false);
-    setTrimStart(0);
-    setTrimEnd(Math.min(60, item.durationSec || 60));
+    setLoopSelection(false);
+    setEditingChapterId(null);
+    setNewMarkerLabel('');
+    setNewChapterDesc('');
+    setNewChapterStartDraft('');
+    setNewChapterEndDraft('');
+    const dur = item.durationSec || 60;
+    syncTrimRange(0, Math.min(30, dur));
     setClipLabel('');
     setDeleteOriginalAfterTrim(false);
+  };
+
+  const handleToggleTrimMode = () => {
+    setTrimMode((prev) => {
+      const next = !prev;
+      if (next) {
+        const dur = Math.max(1, videoDuration || activeVideo?.durationSec || 60);
+        const startGuess = Math.max(0, Math.min(dur - 2, Math.floor(currentTime)));
+        const endGuess = Math.min(dur, Math.max(startGuess + 5, startGuess + 30));
+        syncTrimRange(startGuess, endGuess);
+      } else {
+        setLoopSelection(false);
+      }
+      return next;
+    });
+  };
+
+  const handleOpenRename = (item: VaultRecordingItem) => {
+    setRenamingItem(item);
+    setRenameDraft(item.fileName.replace(/\.[a-z0-9]{2,5}$/i, ''));
+  };
+
+  const handleCommitRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renamingItem || renamingBusy) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      notify('Enter a video name.', 'warning');
+      return;
+    }
+    setRenamingBusy(true);
+    try {
+      const res = await desktopBridge.renameVaultClip({
+        filePath: renamingItem.filePath,
+        newName: trimmed,
+      });
+      if (!res.ok) {
+        notify(res.error || 'Could not rename video.', 'error');
+        return;
+      }
+      notify(`Renamed to ${res.fileName}`, 'success');
+      if (activeVideo?.filePath === renamingItem.filePath && videoRef.current) {
+        resumeSeekAfterRenameRef.current = videoRef.current.currentTime;
+      }
+      setActiveVideo((prev) =>
+        prev &&
+        prev.filePath === renamingItem.filePath &&
+        res.filePath &&
+        res.fileName &&
+        res.mediaUrl
+          ? {
+              ...prev,
+              fileName: res.fileName,
+              filePath: res.filePath,
+              mediaUrl: res.mediaUrl,
+            }
+          : prev
+      );
+      setRenamingItem(null);
+      await loadVault();
+    } finally {
+      setRenamingBusy(false);
+    }
+  };
+
+  const sortedActiveMarkers = useMemo(() => {
+    if (!activeVideo?.markers?.length) return [];
+    return [...activeVideo.markers].sort(
+      (a, b) =>
+        a.offsetSec - b.offsetSec ||
+        (a.createdAt || '').localeCompare(b.createdAt || '')
+    );
+  }, [activeVideo]);
+
+  const jumpToMarker = useCallback(
+    (direction: 'prev' | 'next') => {
+      if (sortedActiveMarkers.length === 0) return;
+      const v = videoRef.current;
+      const cur = v ? v.currentTime : currentTimeRef.current;
+      let target = sortedActiveMarkers[0];
+      if (direction === 'next') {
+        target =
+          sortedActiveMarkers.find((mk) => mk.offsetSec > cur + 0.6) ||
+          sortedActiveMarkers[0];
+      } else {
+        const earlier = [...sortedActiveMarkers]
+          .reverse()
+          .find((mk) => mk.offsetSec < cur - 1.5);
+        target = earlier || sortedActiveMarkers[sortedActiveMarkers.length - 1];
+      }
+      if (v) {
+        v.currentTime = target.offsetSec;
+      }
+      setCurrentTime(target.offsetSec);
+    },
+    [sortedActiveMarkers]
+  );
+
+  // Attach HLS.js automatically when playing an online External VOD .m3u8 stream inside inbuilt player
+  useEffect(() => {
+    if (hlsRef.current) {
+      hlsRef.current.destroy();
+      hlsRef.current = null;
+    }
+    const videoEl = videoRef.current;
+    if (
+      !videoEl ||
+      !activeExternalVod ||
+      activeExternalVod.resolving ||
+      activeExternalVod.streamType !== 'hls' ||
+      !activeExternalVod.streamUrl
+    ) {
+      return;
+    }
+
+    if (Hls.isSupported()) {
+      const hls = new Hls({ enableWorker: true });
+      hlsRef.current = hls;
+      let networkRecovered = false;
+      let mediaRecovered = false;
+      hls.loadSource(activeExternalVod.streamUrl);
+      hls.attachMedia(videoEl);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        void videoEl.play().catch(() => {});
+      });
+      hls.on(Hls.Events.ERROR, (_event, data) => {
+        if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !networkRecovered) {
+          networkRecovered = true;
+          hls.startLoad();
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecovered) {
+          mediaRecovered = true;
+          hls.recoverMediaError();
+          return;
+        }
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+        setActiveExternalVod((prev) =>
+          prev && prev.entry.id === activeExternalVod.entry.id
+            ? {
+                ...prev,
+                resolving: false,
+                streamUrl: prev.entry.url,
+                streamType: 'webview',
+                error: 'Direct HLS playback failed — switched to embedded page player.',
+              }
+            : prev
+        );
+      });
+      return () => {
+        hls.destroy();
+        if (hlsRef.current === hls) hlsRef.current = null;
+      };
+    } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+      videoEl.src = activeExternalVod.streamUrl;
+      void videoEl.play().catch(() => {});
+      return () => {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      };
+    }
+  }, [activeExternalVod]);
+
+  // Keyboard shortcuts [ and ] inside player for Prev / Next Pin navigation
+  useEffect(() => {
+    if (!activeVideo) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (renamingItem || linkingCloudItem) return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) {
+        return;
+      }
+      if (e.key === '[') {
+        e.preventDefault();
+        jumpToMarker('prev');
+      } else if (e.key === ']') {
+        e.preventDefault();
+        jumpToMarker('next');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeVideo, jumpToMarker, linkingCloudItem, renamingItem]);
+
+  useEffect(() => {
+    if (!linkingCloudItem && !renamingItem && !activeVideo && !activeExternalVod) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      if (linkingCloudItem) {
+        setLinkingCloudItem(null);
+      } else if (renamingItem) {
+        setRenamingItem(null);
+      } else if (editingChapterId) {
+        setEditingChapterId(null);
+      } else if (activeExternalVod) {
+        setActiveExternalVod(null);
+      } else if (activeVideo) {
+        setActiveVideo(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeExternalVod, activeVideo, editingChapterId, linkingCloudItem, renamingItem]);
+
+  const activeVodDownloadByEntryId = useMemo(() => {
+    const map = new Map<string, (typeof activeVodDownloads)[number]>();
+    for (const dl of activeVodDownloads) {
+      map.set(dl.entryId, dl);
+    }
+    return map;
+  }, [activeVodDownloads]);
+
+  // Keep External VOD <webview> unmuted unless user explicitly mutes it
+  // (electron/main.ts creates all <webview> elements muted by default).
+  useEffect(() => {
+    if (activeExternalVod?.streamType !== 'webview' || !desktopBridge.isElectron()) {
+      return;
+    }
+    const el = vodWebviewRef.current;
+    if (!el) return;
+    const syncMute = () => {
+      try {
+        el.setAudioMuted?.(vodWebviewMuted);
+      } catch {
+        // webview may not be attached yet
+      }
+    };
+    syncMute();
+    el.addEventListener('dom-ready', syncMute);
+    el.addEventListener('did-finish-load', syncMute);
+    el.addEventListener('did-stop-loading', syncMute);
+    el.addEventListener('media-started-playing', syncMute);
+    return () => {
+      el.removeEventListener('dom-ready', syncMute);
+      el.removeEventListener('did-finish-load', syncMute);
+      el.removeEventListener('did-stop-loading', syncMute);
+      el.removeEventListener('media-started-playing', syncMute);
+    };
+  }, [activeExternalVod?.entry.id, activeExternalVod?.streamType, activeExternalVod?.streamUrl, vodWebviewMuted]);
+
+  // Pull & cache 16:9 preview thumbnails for External VOD cards automatically
+  useEffect(() => {
+    if (internalTab !== 'external' || !openedUsername || !desktopBridge.isElectron()) {
+      return;
+    }
+    const model = modelMap.get(openedUsername);
+    if (!model) return;
+    let cancelled = false;
+
+    const pullNext = async () => {
+      for (const entry of model.customLinks) {
+        if (cancelled) break;
+        const thumbKey = `${entry.id}:${entry.url}`;
+        const fetchKey = `${openedUsername}:${thumbKey}`;
+        if (fetchedThumbIdsRef.current.has(fetchKey) || vodThumbsRef.current[thumbKey]) continue;
+        try {
+          const res = await desktopBridge.pullExternalVodThumbnail({
+            username: openedUsername,
+            entryId: entry.id,
+            urlOrPath: entry.url,
+          });
+          if (!cancelled) {
+            fetchedThumbIdsRef.current.add(fetchKey);
+            if (res.ok && res.mediaUrl) {
+              setVodThumbs((prev) => ({ ...prev, [thumbKey]: res.mediaUrl! }));
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+    void pullNext();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [internalTab, openedUsername, modelMap]);
+
+  const handlePlayExternalVod = async (username: string, entry: CustomLink) => {
+    const seq = ++vodPlaySeqRef.current;
+    const cleaned = cleanExternalVodInput(entry.url);
+    const isLocal = entry.sourceType === 'local' || isLocalVodPath(cleaned);
+    setActiveVideo(null);
+    setIsPlaying(false);
+    setTrimMode(false);
+    setCurrentTime(0);
+    setVideoDuration(0);
+    setPlaybackRate(1);
+    setVodWebviewMuted(false);
+
+    if (isLocal) {
+      const ok = await desktopBridge.registerExternalVodLocalPath(cleaned);
+      if (seq !== vodPlaySeqRef.current) return;
+      if (!ok) {
+        notify(`Local video file not found at: ${cleaned}`, 'error');
+        return;
+      }
+      setActiveExternalVod({
+        username,
+        entry: { ...entry, url: cleaned, sourceType: 'local' },
+        sourceType: 'local',
+        resolving: false,
+        streamUrl: desktopBridge.getExternalVodMediaUrl(cleaned),
+        streamType: 'local',
+      });
+      return;
+    }
+
+    const targetUrl = normalizeExternalUrl(cleaned);
+    if (!targetUrl) {
+      notify('Invalid External VOD URL.', 'warning');
+      return;
+    }
+
+    // Instant bypass for mega.nz embeds: skip spinner & HTTP resolution completely
+    if (isMegaVodUrl(targetUrl)) {
+      setActiveExternalVod({
+        username,
+        entry: { ...entry, url: targetUrl, sourceType: 'online' },
+        sourceType: 'online',
+        resolving: false,
+        streamUrl: targetUrl,
+        rawStreamUrl: targetUrl,
+        streamType: 'webview',
+      });
+      return;
+    }
+
+    setActiveExternalVod({
+      username,
+      entry,
+      sourceType: 'online',
+      resolving: true,
+      streamUrl: '',
+      streamType: 'mp4',
+    });
+
+    const resolved = await desktopBridge.resolveExternalVodStream(targetUrl);
+    if (seq !== vodPlaySeqRef.current) return;
+    setActiveExternalVod((prev) => {
+      if (!prev || prev.entry.id !== entry.id) return prev;
+      if (resolved.ok && resolved.streamUrl) {
+        const nextType =
+          resolved.streamType === 'hls'
+            ? 'hls'
+            : resolved.streamType === 'webview'
+              ? 'webview'
+              : 'mp4';
+        return {
+          ...prev,
+          resolving: false,
+          streamUrl: resolved.streamUrl,
+          rawStreamUrl: resolved.rawStreamUrl,
+          streamType: nextType,
+          headers: resolved.headers,
+        };
+      }
+      return {
+        ...prev,
+        resolving: false,
+        streamUrl: targetUrl,
+        streamType: 'webview',
+        error: resolved.error || 'Opening in embedded page player.',
+      };
+    });
+  };
+
+  const handleDownloadExternalVod = async (
+    username: string,
+    entry: CustomLink,
+    overrideRawUrl?: string,
+    overrideHeaders?: Record<string, string>
+  ) => {
+    await startBackgroundVodDownload({
+      username,
+      entryId: entry.id,
+      urlOrPath: entry.url,
+      title: entry.label,
+      rawStreamUrl: overrideRawUrl,
+      headers: overrideHeaders,
+    });
+  };
+
+  const handleAddExternalVodEntry = () => {
+    if (!openedBucket) return;
+    const model = modelMap.get(openedBucket.username);
+    if (!model) return;
+    const cleanedInput = cleanExternalVodInput(newExtUrl);
+    if (!cleanedInput) return;
+    const isLocal = isLocalVodPath(cleanedInput);
+    const clean = isLocal ? cleanedInput : normalizeExternalUrl(cleanedInput);
+    if (!clean) {
+      notify('Enter a valid https:// video URL or local video path.', 'warning');
+      return;
+    }
+    if (isLocal && desktopBridge.isElectron()) {
+      void desktopBridge.registerExternalVodLocalPath(clean);
+    }
+    const nextEntry: CustomLink = {
+      id: `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label: newExtLabel.trim() || (isLocal ? 'Local Video' : 'External VOD'),
+      url: clean,
+      sourceType: isLocal ? 'local' : 'online',
+    };
+    updateModel(model.id, {
+      customLinks: [...model.customLinks, nextEntry],
+    });
+    setNewExtLabel('');
+    setNewExtUrl('');
+    notify('Added External VOD entry.', 'success');
+  };
+
+  const handlePickExternalLocalVod = async () => {
+    if (!openedBucket) return;
+    const model = modelMap.get(openedBucket.username);
+    if (!model) return;
+    const picked = await desktopBridge.pickExternalVodFile();
+    if (picked.canceled || !picked.filePath) return;
+    const nextEntry: CustomLink = {
+      id: `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label:
+        newExtLabel.trim() ||
+        picked.fileName?.replace(/\.[a-z0-9]+$/i, '') ||
+        'Local Video',
+      url: picked.filePath,
+      sourceType: 'local',
+    };
+    updateModel(model.id, {
+      customLinks: [...model.customLinks, nextEntry],
+    });
+    setNewExtLabel('');
+    notify(`Attached ${picked.fileName || 'local video'}.`, 'success');
   };
 
   const seekTo = useCallback((sec: number) => {
@@ -615,40 +1538,210 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
 
   const handleAddMarker = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!activeVideo) return;
-    const added = await desktopBridge.addRecordingMarker({
-      filePath: activeVideo.filePath,
-      offsetSec: currentTime,
-      label: newMarkerLabel.trim() || `Moment ${formatDuration(currentTime)}`,
-    });
-    if (added) {
-      setNewMarkerLabel('');
-      notify(`Saved marker at ${formatDuration(added.offsetSec)}`, 'success');
-      await loadVault();
+    if (!activeVideo || chapterBusy) return;
+    const maxDur = Math.max(videoDuration, activeVideo.durationSec || currentTime + 1);
+    const startText = newChapterStartDraft.trim();
+    const parsedStart = startText ? parseTimeInput(startText, maxDur) : null;
+    if (startText && parsedStart === null) {
+      notify('Invalid chapter Start time. Use seconds or MM:SS.', 'warning');
+      return;
+    }
+    const endText = newChapterEndDraft.trim();
+    const parsedEnd = endText ? parseTimeInput(endText, maxDur) : null;
+    if (endText && parsedEnd === null) {
+      notify('Invalid chapter End time. Use seconds or MM:SS.', 'warning');
+      return;
+    }
+    const startSec = parsedStart !== null ? parsedStart : currentTime;
+    if (parsedEnd !== null && parsedEnd <= startSec) {
+      notify('Chapter End time must be after Start time.', 'warning');
+      return;
+    }
+    const chapterNum = (activeVideo.markers?.length ?? 0) + 1;
+    const title = newMarkerLabel.trim() || `Chapter ${chapterNum}`;
+    const desc = newChapterDesc.trim();
+    setChapterBusy(true);
+    try {
+      const added = await desktopBridge.addRecordingMarker({
+        filePath: activeVideo.filePath,
+        offsetSec: startSec,
+        endSec: parsedEnd !== null ? parsedEnd : undefined,
+        label: title,
+        description: desc || undefined,
+      });
+      if (added) {
+        setNewMarkerLabel('');
+        setNewChapterDesc('');
+        setNewChapterStartDraft('');
+        setNewChapterEndDraft('');
+        notify(
+          added.endSec !== undefined
+            ? `Saved chapter (${formatDuration(added.offsetSec)} → ${formatDuration(added.endSec)})`
+            : `Saved chapter at ${formatDuration(added.offsetSec)}`,
+          'success'
+        );
+        await loadVault();
+      }
+    } finally {
+      setChapterBusy(false);
     }
   };
 
+  const handleSaveTrimRangeAsChapter = async () => {
+    if (!activeVideo || chapterBusy) return;
+    if (trimEnd <= trimStart + 0.4) {
+      notify('Trim selection must be at least 0.5s.', 'warning');
+      return;
+    }
+    const chapterNum = (activeVideo.markers?.length ?? 0) + 1;
+    const title = clipLabel.trim() || `Chapter ${chapterNum}`;
+    setChapterBusy(true);
+    try {
+      const added = await desktopBridge.addRecordingMarker({
+        filePath: activeVideo.filePath,
+        offsetSec: trimStart,
+        endSec: trimEnd,
+        label: title,
+        description: newChapterDesc.trim() || undefined,
+      });
+      if (added) {
+        notify(
+          `Saved chapter "${added.label}" (${formatDuration(added.offsetSec)} → ${formatDuration(trimEnd)})`,
+          'success'
+        );
+        await loadVault();
+      }
+    } finally {
+      setChapterBusy(false);
+    }
+  };
+
+  const handleStartEditChapter = (mk: VaultMarker) => {
+    setEditingChapterId(mk.id);
+    setEditChapterTitle(mk.label);
+    setEditChapterDesc(mk.description || '');
+    setEditChapterTimeDraft(formatDuration(mk.offsetSec));
+    setEditChapterEndDraft(
+      typeof mk.endSec === 'number' && mk.endSec > mk.offsetSec
+        ? formatDuration(mk.endSec)
+        : ''
+    );
+  };
+
+  const handleSaveEditChapter = async (e: React.FormEvent, mk: VaultMarker) => {
+    e.preventDefault();
+    if (!activeVideo || chapterBusy) return;
+    const maxDur = Math.max(videoDuration, activeVideo.durationSec || 1);
+    const startText = editChapterTimeDraft.trim();
+    const parsedTime = parseTimeInput(startText, maxDur);
+    if (startText && parsedTime === null) {
+      notify('Invalid chapter Start time. Use seconds or MM:SS.', 'warning');
+      return;
+    }
+    const nextStart = parsedTime ?? mk.offsetSec;
+    const trimmedEndText = editChapterEndDraft.trim();
+    const parsedEnd = trimmedEndText ? parseTimeInput(trimmedEndText, maxDur) : null;
+    if (trimmedEndText && (parsedEnd === null || parsedEnd <= nextStart)) {
+      notify('Chapter End time must be greater than Start time.', 'warning');
+      return;
+    }
+    setChapterBusy(true);
+    try {
+      const updated = await desktopBridge.updateRecordingMarker({
+        filePath: activeVideo.filePath,
+        markerId: mk.id,
+        label: editChapterTitle.trim() || mk.label,
+        description: editChapterDesc.trim(),
+        offsetSec: nextStart,
+        endSec: trimmedEndText ? parsedEnd : null,
+      });
+      if (updated) {
+        setEditingChapterId(null);
+        notify(`Updated chapter "${updated.label}"`, 'success');
+        await loadVault();
+      }
+    } finally {
+      setChapterBusy(false);
+    }
+  };
+
+  const handleClipChapter = (mk: VaultMarker, idx: number) => {
+    const next = sortedActiveMarkers
+      .slice(idx + 1)
+      .find((cand) => cand.offsetSec > mk.offsetSec + 0.1);
+    const maxDur = Math.max(videoDuration, activeVideo?.durationSec || mk.offsetSec + 30);
+    const startSec = Math.max(0, mk.offsetSec);
+    const explicitEnd =
+      typeof mk.endSec === 'number' && mk.endSec > startSec
+        ? Math.min(maxDur, mk.endSec)
+        : null;
+    const endSec =
+      explicitEnd !== null
+        ? Math.max(startSec + 0.5, explicitEnd)
+        : next
+          ? Math.max(startSec + 0.5, Math.min(maxDur, next.offsetSec))
+          : Math.max(startSec + 1, maxDur);
+    setTrimMode(true);
+    syncTrimRange(startSec, endSec);
+    setClipLabel(mk.label);
+    seekTo(startSec);
+  };
+
   const handleDeleteMarker = async (markerId: string) => {
-    if (!activeVideo) return;
-    await desktopBridge.deleteRecordingMarker({
-      filePath: activeVideo.filePath,
-      markerId,
-    });
-    await loadVault();
+    if (!activeVideo || chapterBusy) return;
+    setChapterBusy(true);
+    try {
+      if (editingChapterId === markerId) setEditingChapterId(null);
+      await desktopBridge.deleteRecordingMarker({
+        filePath: activeVideo.filePath,
+        markerId,
+      });
+      await loadVault();
+    } finally {
+      setChapterBusy(false);
+    }
   };
 
   const handleCaptureFrameFromPlayer = async () => {
+    const snapTargetUser = activeVideo?.username || activeExternalVod?.username;
+    if (!snapTargetUser) return;
+
+    if (activeExternalVod?.streamType === 'webview') {
+      const webviewEl = vodWebviewRef.current;
+      if (!webviewEl?.capturePage) {
+        notify('Embedded player capture is unavailable right now.', 'warning');
+        return;
+      }
+      try {
+        const img = await webviewEl.capturePage();
+        const dataUrl = img.toDataURL();
+        if (!dataUrl || dataUrl.length < 1000) {
+          notify('Wait for the embedded video frame to finish loading first.', 'warning');
+          return;
+        }
+        await captureStreamSnapshot(snapTargetUser, dataUrl);
+        await loadVault();
+      } catch {
+        notify('Could not capture frame from embedded player.', 'error');
+      }
+      return;
+    }
+
     const v = videoRef.current;
-    if (!v || !activeVideo) return;
+    if (!v) return;
+    if (v.readyState < 2 || v.videoWidth <= 0 || v.videoHeight <= 0) {
+      notify('Wait for the video frame to finish loading before capturing a snapshot.', 'warning');
+      return;
+    }
     try {
       const canvas = document.createElement('canvas');
-      canvas.width = v.videoWidth || 1280;
-      canvas.height = v.videoHeight || 720;
+      canvas.width = v.videoWidth;
+      canvas.height = v.videoHeight;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
       const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
-      await captureStreamSnapshot(activeVideo.username, dataUrl);
+      await captureStreamSnapshot(snapTargetUser, dataUrl);
       await loadVault();
     } catch {
       notify('Could not capture frame from video.', 'error');
@@ -657,18 +1750,20 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
 
   const handleExportClip = async () => {
     if (!activeVideo) return;
-    if (trimEnd <= trimStart + 0.4) {
+    if (trimEnd < trimStart + 0.5 - 1e-6) {
       notify('Clip Out point must be at least 0.5s after In point.', 'warning');
       return;
     }
+    const sourceFilePath = activeVideo.filePath;
     setTrimming(true);
     try {
       const res = await desktopBridge.trimRecordingClip({
-        filePath: activeVideo.filePath,
+        filePath: sourceFilePath,
         startSec: trimStart,
         endSec: trimEnd,
         label: clipLabel.trim() || undefined,
         deleteOriginal: deleteOriginalAfterTrim,
+        frameAccurate: frameAccurateTrim,
       });
       if (!res.ok) {
         notify(res.error || 'Failed to trim highlight clip.', 'error');
@@ -677,9 +1772,16 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
           `Exported highlight clip (${formatDuration(trimEnd - trimStart)}) to Vault!`,
           'success'
         );
-        setTrimMode(false);
         if (deleteOriginalAfterTrim) {
-          setActiveVideo(null);
+          setActiveVideo((prev) => {
+            if (prev?.filePath === sourceFilePath) {
+              setTrimMode(false);
+              return null;
+            }
+            return prev;
+          });
+        } else {
+          setTrimMode(false);
         }
         await loadVault();
       }
@@ -691,6 +1793,142 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
   const maxVaultGb = data.settings.dvr?.maxVaultSizeGb ?? 150;
   const usedBytes = vaultData?.vaultBytesUsed ?? dvrStatus?.vaultBytesUsed ?? 0;
   const freeBytes = vaultData?.freeDiskBytes ?? dvrStatus?.freeDiskBytes ?? 0;
+  const totalDiskBytes = vaultData?.totalDiskBytes ?? dvrStatus?.totalDiskBytes ?? 0;
+
+  const storageHealth = useMemo(
+    () =>
+      evaluateVaultStorageHealth({
+        vaultBytesUsed: usedBytes,
+        freeDiskBytes: freeBytes,
+        totalDiskBytes,
+        dvrSettings: data.settings.dvr,
+      }),
+    [data.settings.dvr, freeBytes, totalDiskBytes, usedBytes]
+  );
+
+  // Oldest-first list of ONLY unstarred videos (recordings & clips) eligible for auto-purge.
+  // Snapshots and starred videos are strictly excluded.
+  const purgeQueueAll = useMemo(() => {
+    const list = (vaultData?.recordings ?? []).filter((r) => !r.isStarred);
+    return [...list].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  }, [vaultData?.recordings]);
+
+  const purgeQueueFiltered = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return purgeQueueAll.filter((r) => {
+      if (purgeFilter === 'unbacked' && r.backedUpToCloud) return false;
+      if (purgeFilter === 'backed_up' && !r.backedUpToCloud) return false;
+      if (q) {
+        const hitUser = r.username.toLowerCase().includes(q);
+        const hitFile = r.fileName.toLowerCase().includes(q);
+        if (!hitUser && !hitFile) return false;
+      }
+      return true;
+    });
+  }, [purgeFilter, purgeQueueAll, searchQuery]);
+
+  const purgeUnbackedStats = useMemo(() => {
+    let count = 0;
+    let bytes = 0;
+    for (const r of purgeQueueAll) {
+      if (!r.backedUpToCloud) {
+        count += 1;
+        bytes += r.sizeBytes;
+      }
+    }
+    return { count, bytes };
+  }, [purgeQueueAll]);
+
+  const handleToggleCloudBackupFlag = async (
+    item: VaultRecordingItem,
+    backedUp: boolean
+  ) => {
+    const ok = await desktopBridge.markVaultCloudBackup({
+      filePath: item.filePath,
+      backedUp,
+    });
+    if (ok) {
+      notify(
+        backedUp
+          ? `Marked "${item.fileName}" as backed up to cloud.`
+          : `Unmarked cloud backup status for "${item.fileName}".`,
+        'success'
+      );
+      await loadVault();
+    }
+  };
+
+  const handleOpenLinkCloudVod = (item: VaultRecordingItem) => {
+    setLinkingCloudItem(item);
+    setCloudUrlDraft(item.backedUpUrl || '');
+    const baseName = item.fileName.replace(/\.[a-z0-9]{2,5}$/i, '');
+    setCloudLabelDraft(`Cloud VOD · ${baseName}`);
+  };
+
+  const handleCommitLinkCloudVod = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!linkingCloudItem || savingCloudLink) return;
+    const cleanUrl = normalizeExternalUrl(cleanExternalVodInput(cloudUrlDraft));
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+      notify('Enter a valid https:// cloud video URL.', 'warning');
+      return;
+    }
+    setSavingCloudLink(true);
+    try {
+      const markedOk = await desktopBridge.markVaultCloudBackup({
+        filePath: linkingCloudItem.filePath,
+        backedUp: true,
+        cloudUrl: cleanUrl,
+      });
+      if (!markedOk) {
+        notify('Could not save cloud backup metadata to Vault sidecar.', 'error');
+        return;
+      }
+
+      const targetModel = modelMap.get(linkingCloudItem.username.toLowerCase());
+      if (targetModel) {
+        const nextLabel = cloudLabelDraft.trim() || linkingCloudItem.fileName;
+        const prevUrl = linkingCloudItem.backedUpUrl;
+        const existingIdx = targetModel.customLinks.findIndex(
+          (l) => l.url === cleanUrl || (prevUrl && l.url === prevUrl)
+        );
+        const updatedLinks = [...targetModel.customLinks];
+        if (existingIdx >= 0) {
+          updatedLinks[existingIdx] = {
+            ...updatedLinks[existingIdx],
+            label: nextLabel,
+            url: cleanUrl,
+            sourceType: 'online',
+          };
+        } else {
+          updatedLinks.push({
+            id: `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            label: nextLabel,
+            url: cleanUrl,
+            sourceType: 'online',
+          });
+        }
+        updateModel(targetModel.id, { customLinks: updatedLinks }, true);
+      }
+      notify(
+        targetModel
+          ? `Added cloud link to @${targetModel.username} External VOD & marked backed up (local file kept until purge).`
+          : `Marked "${linkingCloudItem.fileName}" as backed up.`,
+        'success'
+      );
+      setLinkingCloudItem(null);
+      setCloudUrlDraft('');
+      setCloudLabelDraft('');
+      await loadVault();
+    } finally {
+      setSavingCloudLink(false);
+    }
+  };
+
+  const showBackupBanner =
+    storageHealth.isWarning &&
+    !bannerDismissed &&
+    Date.now() >= backupSnoozedUntilMs;
 
   return (
     <div className="h-full flex flex-col overflow-hidden px-4 py-3 gap-3">
@@ -763,7 +2001,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
             >
               <FileText className="w-3.5 h-3.5 text-cyan-300" />
-              <span>Case File Stats</span>
+              <span>Case File</span>
             </button>
           )}
 
@@ -775,7 +2013,6 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
           >
             <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
-            <span>Open Folder</span>
           </button>
 
           <button
@@ -784,7 +2021,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             className="px-3 py-1.5 rounded-xl text-xs font-medium bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/30 text-indigo-200 flex items-center gap-1.5"
           >
             <Sparkles className="w-3.5 h-3.5" />
-            <span>DVR Rules</span>
+            <span>Rules</span>
           </button>
 
           <button
@@ -798,75 +2035,348 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         </div>
       </div>
 
-      {/* VIEW A: Model-Directory Grid (NO flat combined All-Media section) */}
+      {/* Dismissible Low-Storage Cloud Backup Reminder Banner */}
+      {showBackupBanner && (
+        <div
+          className={`rounded-2xl px-4 py-2.5 border flex flex-wrap items-center justify-between gap-3 ${
+            storageHealth.isCritical
+              ? 'bg-rose-950/50 border-rose-400/50 text-rose-100'
+              : 'bg-amber-950/45 border-amber-400/45 text-amber-100'
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AlertTriangle
+              className={`w-4 h-4 shrink-0 ${
+                storageHealth.isCritical ? 'text-rose-400' : 'text-amber-400'
+              }`}
+            />
+            <div className="text-xs leading-snug">
+              <span className="font-semibold">
+                {storageHealth.isCritical ? 'Critical Vault Storage' : 'Low Vault Storage'} (
+                {storageHealth.lowestRemainingPct !== null
+                  ? `${storageHealth.lowestRemainingPct}% left`
+                  : '≤10% left'}
+                ):
+              </span>{' '}
+              <span className="text-slate-200">
+                {storageHealth.triggerSource === 'vault_cap' && storageHealth.capBytes > 0
+                  ? `${formatBytes(storageHealth.capRemainingBytes)} headroom left under ${maxVaultGb} GB cap.`
+                  : `${formatBytes(freeBytes)} free on drive.`}
+              </span>{' '}
+              <span className="text-slate-300">
+                {purgeUnbackedStats.count > 0
+                  ? `${purgeUnbackedStats.count} unbacked unstarred video${purgeUnbackedStats.count === 1 ? '' : 's'} (${formatBytes(purgeUnbackedStats.bytes)}) ready to back up to cloud & link as External VOD before auto-purge.`
+                  : 'All old unstarred videos are already marked backed up!'}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setOpenedUsername(null);
+                setSearchQuery('');
+                onClearInitialModel?.();
+                setDirectoryTab('purge_queue');
+              }}
+              className="px-3 py-1 rounded-lg text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-black flex items-center gap-1"
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              <span>Review Purge Queue ({purgeQueueAll.length})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => snoozeBackupReminder()}
+              className="px-2.5 py-1 rounded-lg text-xs bg-white/10 hover:bg-white/15 text-slate-200 flex items-center gap-1"
+            >
+              <Clock className="w-3 h-3" />
+              <span>Snooze {storageHealth.snoozeHours}h</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBannerDismissed(true)}
+              title="Dismiss for this session"
+              className="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-white/10"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* VIEW A: Model-Directory Grid or Purge Queue Review Tab */}
       {!openedUsername && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
+              {/* Compact Directory Mode Switch: Models vs Purge Queue */}
+              <div className="flex items-center gap-1 p-0.5 rounded-xl bg-black/45 border border-white/10">
+                <button
+                  type="button"
+                  onClick={() => setDirectoryTab('models')}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                    directoryTab === 'models'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Models ({filteredDirectoryBuckets.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDirectoryTab('purge_queue')}
+                  title="Review unstarred videos in oldest-first auto-purge order (excludes starred videos & snapshots)"
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 ${
+                    directoryTab === 'purge_queue'
+                      ? 'bg-amber-500 text-black'
+                      : storageHealth.isWarning
+                        ? 'text-amber-300 hover:bg-amber-500/15'
+                        : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  <span>Purge Queue ({purgeQueueAll.length})</span>
+                </button>
+              </div>
+
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Find model folder..."
-                  className="studio-input text-xs pl-8 py-1.5 w-56"
+                  placeholder={
+                    directoryTab === 'purge_queue'
+                      ? 'Filter @model or filename...'
+                      : 'Find model folder...'
+                  }
+                  className="studio-input text-xs pl-8 py-1.5 w-52"
                 />
               </div>
 
-              <select
-                value={selectedTierId}
-                onChange={(e) => setSelectedTierId(e.target.value)}
-                className="bg-[#0C0F16] border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-slate-200"
-              >
-                <option value="all">All Tiers</option>
-                <option value="inbox">{data.inbox.name}</option>
-                {data.tiers.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
+              {directoryTab === 'models' ? (
+                <>
+                  <select
+                    value={selectedTierId}
+                    onChange={(e) => setSelectedTierId(e.target.value)}
+                    className="studio-input !w-auto text-xs !py-1.5 cursor-pointer"
+                  >
+                    <option value="all">All Tiers</option>
+                    <option value="inbox">{data.inbox.name}</option>
+                    {data.tiers.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={onlyWithMedia}
+                      onChange={(e) => setOnlyWithMedia(e.target.checked)}
+                      className="rounded border-white/20 bg-black/40 accent-indigo-500"
+                    />
+                    <span>Only models with saved media</span>
+                  </label>
+                </>
+              ) : (
+                <div className="flex items-center gap-1">
+                  {(
+                    [
+                      { id: 'all', label: `All Unstarred (${purgeQueueAll.length})` },
+                      { id: 'unbacked', label: `Not Backed Up (${purgeUnbackedStats.count})` },
+                      {
+                        id: 'backed_up',
+                        label: `Backed Up (${purgeQueueAll.length - purgeUnbackedStats.count})`,
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setPurgeFilter(opt.id)}
+                      className={`px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
+                        purgeFilter === opt.id
+                          ? 'bg-indigo-500/25 border-indigo-400/45 text-indigo-200'
+                          : 'bg-white/5 border-white/10 text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {directoryTab === 'models' ? (
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-slate-400">Sort by:</span>
+                {(
+                  [
+                    { id: 'latest', label: 'Latest Capture' },
+                    { id: 'size', label: 'Storage Size' },
+                    { id: 'recordings', label: 'Most Videos' },
+                    { id: 'name', label: 'Name A–Z' },
+                  ] as Array<{ id: DirectorySortBy; label: string }>
+                ).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setSortBy(s.id)}
+                    className={`px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
+                      sortBy === s.id
+                        ? 'bg-indigo-500/25 border-indigo-400/45 text-indigo-200'
+                        : 'bg-white/5 border-white/10 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {s.label}
+                  </button>
                 ))}
-              </select>
-
-              <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={onlyWithMedia}
-                  onChange={(e) => setOnlyWithMedia(e.target.checked)}
-                  className="rounded border-white/20 bg-black/40 accent-indigo-500"
-                />
-                <span>Only models with saved media</span>
-              </label>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] text-slate-400">Sort by:</span>
-              {(
-                [
-                  { id: 'latest', label: 'Latest Capture' },
-                  { id: 'size', label: 'Storage Size' },
-                  { id: 'recordings', label: 'Most Videos' },
-                  { id: 'name', label: 'Name A–Z' },
-                ] as Array<{ id: DirectorySortBy; label: string }>
-              ).map((s) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => setSortBy(s.id)}
-                  className={`px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
-                    sortBy === s.id
-                      ? 'bg-indigo-500/25 border-indigo-400/45 text-indigo-200'
-                      : 'bg-white/5 border-white/10 text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  {s.label}
-                </button>
-              ))}
-            </div>
+              </div>
+            ) : (
+              <div className="text-[11px] text-slate-400">
+                Oldest-first auto-purge order · Starred videos &amp; snapshots excluded
+              </div>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto pr-1">
-            {filteredDirectoryBuckets.length === 0 ? (
+            {directoryTab === 'purge_queue' ? (
+              purgeQueueFiltered.length === 0 ? (
+                <div className="h-72 flex flex-col items-center justify-center text-center px-6 liquid-card rounded-2xl border border-white/10">
+                  <CheckCircle2 className="w-10 h-10 text-emerald-400/60 mb-3" />
+                  <h3 className="text-sm font-semibold text-white mb-1">
+                    No unstarred recordings in this filter
+                  </h3>
+                  <p className="text-xs text-slate-400 max-w-md">
+                    Unstarred recordings and clips appear here oldest-first so you can back them up to cloud and link them as External VOD before auto-purge clears disk space.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2 pb-4">
+                  {purgeQueueFiltered.map((item) => {
+                    const rank = purgeQueueAll.findIndex((x) => x.filePath === item.filePath) + 1;
+                    return (
+                      <div
+                        key={item.filePath}
+                        className="liquid-card rounded-2xl px-4 py-3 border border-white/10 hover:border-white/20 flex flex-wrap items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <span
+                            className={`px-2 py-0.5 rounded-lg text-[10px] font-mono font-bold border shrink-0 ${
+                              rank <= 5
+                                ? 'bg-rose-950/85 text-rose-200 border-rose-400/50'
+                                : 'bg-white/5 text-slate-300 border-white/10'
+                            }`}
+                            title="Order in which auto-purge deletes unstarred files when disk cap is reached"
+                          >
+                            #{rank} {rank === 1 ? 'Next' : ''}
+                          </span>
+
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenModelVault(item.username)}
+                                className="text-xs font-bold text-indigo-300 hover:text-indigo-200"
+                              >
+                                @{item.username}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openVideoPlayer(item)}
+                                className="text-xs font-semibold text-white hover:text-indigo-300 truncate max-w-xs text-left"
+                              >
+                                {item.fileName}
+                              </button>
+                              <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-white/5 border border-white/10 text-slate-300">
+                                {item.isClip ? 'Clip' : 'Recording'}
+                              </span>
+                              {item.backedUpToCloud ? (
+                                <span
+                                  title={item.backedUpUrl || 'Marked backed up to cloud'}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-950/85 text-emerald-200 border border-emerald-400/50"
+                                >
+                                  <CheckCircle2 className="w-3 h-3 text-emerald-300" /> Backed Up
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-950/85 text-amber-200 border border-amber-400/50">
+                                  Not Backed Up
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-400 font-mono mt-0.5 flex items-center gap-2 flex-wrap">
+                              <span>{formatBytes(item.sizeBytes)}</span>
+                              {item.durationSec > 0 && <span>· {formatDuration(item.durationSec)}</span>}
+                              <span>· {new Date(item.createdAt).toLocaleString()}</span>
+                              {item.backedUpUrl && (
+                                <span className="text-cyan-300/80 truncate max-w-[260px]">
+                                  · {item.backedUpUrl}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openVideoPlayer(item)}
+                            className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1"
+                          >
+                            <Play className="w-3 h-3 text-indigo-300" /> Play
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void desktopBridge.showVaultItemInFolder(item.filePath)}
+                            title="Reveal video file in Explorer to upload to cloud"
+                            className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1"
+                          >
+                            <FolderOpen className="w-3 h-3 text-amber-300" /> Open Folder
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenLinkCloudVod(item)}
+                            title="Save uploaded cloud link into model's External VOD & mark Backed Up (keeps local file until purge)"
+                            className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/45 text-cyan-200 flex items-center gap-1"
+                          >
+                            <Link2 className="w-3 h-3" /> Link Cloud VOD
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleToggleCloudBackupFlag(item, !item.backedUpToCloud)
+                            }
+                            title={
+                              item.backedUpToCloud
+                                ? 'Unmark backed up status'
+                                : 'Mark as backed up to cloud manually'
+                            }
+                            className={`px-2 py-1 rounded-lg text-xs border transition-colors ${
+                              item.backedUpToCloud
+                                ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200 hover:bg-emerald-500/25'
+                                : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
+                            }`}
+                          >
+                            {item.backedUpToCloud ? '✓ Saved' : 'Mark Backed Up'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleRecordingStar(item)}
+                            title="Star to protect permanently from auto-purge"
+                            className="px-2 py-1 rounded-lg text-xs bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/35 text-amber-200 flex items-center gap-1"
+                          >
+                            <Star className="w-3 h-3" /> Star
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )
+            ) : filteredDirectoryBuckets.length === 0 ? (
               <div className="h-72 flex flex-col items-center justify-center text-center px-6 liquid-card rounded-2xl border border-white/10">
                 <Film className="w-10 h-10 text-indigo-400/50 mb-3" />
                 <h3 className="text-sm font-semibold text-white mb-1">
@@ -984,8 +2494,8 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                             <FolderOpen className="w-3.5 h-3.5 text-indigo-300" />
                             <span>
                               {totalItems > 0
-                                ? `Open Media (${totalItems})`
-                                : 'Open Folder'}
+                                ? `Media (${totalItems})`
+                                : 'Open'}
                             </span>
                           </button>
 
@@ -1008,6 +2518,26 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             )}
           </div>
         </>
+      )}
+
+      {/* VIEW B EMPTY FALLBACK: Missing / deleted model folder */}
+      {openedUsername && !openedBucket && (
+        <div className="h-72 flex flex-col items-center justify-center text-center px-6 liquid-card rounded-2xl border border-white/10">
+          <FolderOpen className="w-10 h-10 text-slate-500 mb-3" />
+          <h3 className="text-sm font-semibold text-white mb-1">
+            No Vault media found for @{openedUsername}
+          </h3>
+          <p className="text-xs text-slate-400 max-w-md mb-4">
+            This model has no local recordings, clips, or snapshots in Vault and is not currently in your watchlist.
+          </p>
+          <button
+            type="button"
+            onClick={handleBackToDirectory}
+            className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
+          >
+            Back to All Vault Models
+          </button>
+        </div>
       )}
 
       {/* VIEW B: Dedicated Per-Model Media Menu (3 small internal tabs: Recordings | Clips | Snapshots) */}
@@ -1059,6 +2589,18 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                 <ImageIcon className="w-3.5 h-3.5" />
                 <span>Snapshots ({openedBucket.snapshotsCount})</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setInternalTab('external')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                  internalTab === 'external'
+                    ? 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/45 shadow'
+                    : 'text-slate-400 hover:text-white border border-transparent'
+                }`}
+              >
+                <Link2 className="w-3.5 h-3.5" />
+                <span>External VOD ({openedBucket.externalCount})</span>
+              </button>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -1106,7 +2648,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filter filename or markers..."
+                  placeholder="Filter filename or chapters..."
                   className="studio-input text-xs pl-8 py-1.5 w-48"
                 />
               </div>
@@ -1136,6 +2678,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                         tierColor={openedBucket.tierColor}
                         onOpenPlayer={openVideoPlayer}
                         onToggleStar={(rec) => void handleToggleRecordingStar(rec)}
+                        onRename={handleOpenRename}
                         onDelete={(rec) => void handleDeleteItem(rec.filePath)}
                       />
                     ))}
@@ -1165,6 +2708,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                         tierColor={openedBucket.tierColor}
                         onOpenPlayer={openVideoPlayer}
                         onToggleStar={(rec) => void handleToggleRecordingStar(rec)}
+                        onRename={handleOpenRename}
                         onDelete={(rec) => void handleDeleteItem(rec.filePath)}
                       />
                     ))}
@@ -1289,62 +2833,465 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                 )}
               </>
             )}
+
+            {internalTab === 'external' && (() => {
+              const openedModel = modelMap.get(openedBucket.username);
+              const extLinks = (openedModel?.customLinks ?? []).filter((lnk) => {
+                if (!searchQuery.trim()) return true;
+                const q = searchQuery.trim().toLowerCase();
+                return (
+                  lnk.label.toLowerCase().includes(q) ||
+                  lnk.url.toLowerCase().includes(q)
+                );
+              });
+              return (
+                <div className="space-y-3 pb-4">
+                  {/* Quick Add External VOD (Online URL or Local Computer File) */}
+                  {openedModel && (
+                    <div className="liquid-card rounded-2xl p-3 border border-white/10 flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={newExtLabel}
+                        onChange={(e) => setNewExtLabel(e.target.value)}
+                        placeholder="Label (optional)"
+                        className="w-40 studio-input text-xs py-1.5"
+                      />
+                      <input
+                        type="text"
+                        value={newExtUrl}
+                        onChange={(e) => setNewExtUrl(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddExternalVodEntry();
+                          }
+                        }}
+                        placeholder="Paste online VOD / mega.nz / <iframe> embed link or local file path"
+                        className="flex-1 min-w-[220px] studio-input text-xs py-1.5"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddExternalVodEntry}
+                        disabled={!newExtUrl.trim()}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        Add
+                      </button>
+                      {desktopBridge.isElectron() && (
+                        <button
+                          type="button"
+                          onClick={() => void handlePickExternalLocalVod()}
+                          title="Attach local video file from computer"
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          Local File
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {extLinks.length === 0 ? (
+                    <div className="h-56 flex flex-col items-center justify-center text-center px-6 liquid-card rounded-2xl border border-white/10">
+                      <Link2 className="w-9 h-9 text-cyan-400/50 mb-2.5" />
+                      <div className="text-sm font-semibold text-white mb-1">
+                        No External VOD links for @{openedBucket.username}
+                      </div>
+                      <p className="text-xs text-slate-400 max-w-md">
+                        Add online VOD webpage links (streams directly in WatchPulse without forced download) or attach local video files from your PC.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {extLinks.map((entry) => {
+                        const isLocal =
+                          entry.sourceType === 'local' || isLocalVodPath(entry.url);
+                        const isMega = !isLocal && isMegaVodUrl(entry.url);
+                        const activeDl = activeVodDownloadByEntryId.get(entry.id);
+                        const thumbUrl = vodThumbs[`${entry.id}:${entry.url}`];
+                        return (
+                          <div
+                            key={entry.id}
+                            className="liquid-card rounded-2xl overflow-hidden border border-white/10 hover:border-cyan-400/40 transition-all flex flex-col justify-between group"
+                          >
+                            {/* 16:9 Pulled External VOD Thumbnail Header */}
+                            <div
+                              onClick={() =>
+                                void handlePlayExternalVod(openedBucket.username, entry)
+                              }
+                              className="relative aspect-video bg-black/70 cursor-pointer overflow-hidden"
+                            >
+                              {thumbUrl ? (
+                                <img
+                                  src={thumbUrl}
+                                  alt={entry.label}
+                                  loading="lazy"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                />
+                              ) : (
+                                <div
+                                  className={`w-full h-full flex flex-col items-center justify-center text-slate-500 gap-1.5 ${
+                                    isMega
+                                      ? 'bg-gradient-to-br from-rose-950/60 via-slate-900 to-black'
+                                      : 'bg-gradient-to-br from-slate-900 to-black'
+                                  }`}
+                                >
+                                  {isLocal ? (
+                                    <HardDrive className="w-7 h-7 text-emerald-400/60" />
+                                  ) : isMega ? (
+                                    <Film className="w-7 h-7 text-rose-400/75" />
+                                  ) : (
+                                    <Globe className="w-7 h-7 text-cyan-400/60" />
+                                  )}
+                                  <span className="text-[10px] font-mono uppercase tracking-wider">
+                                    {isLocal
+                                      ? 'Local Video'
+                                      : isMega
+                                        ? 'Mega.nz Embed'
+                                        : 'External VOD'}
+                                  </span>
+                                </div>
+                              )}
+
+                              <div className="absolute top-2 left-2 right-2 flex items-center justify-between gap-1.5">
+                                <span
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-semibold border backdrop-blur-md inline-flex items-center gap-1 ${
+                                    isLocal
+                                      ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/40'
+                                      : isMega
+                                        ? 'bg-rose-500/25 text-rose-200 border-rose-400/45'
+                                        : 'bg-cyan-500/25 text-cyan-200 border-cyan-400/40'
+                                  }`}
+                                >
+                                  {isLocal ? (
+                                    <HardDrive className="w-2.5 h-2.5" />
+                                  ) : isMega ? (
+                                    <Film className="w-2.5 h-2.5" />
+                                  ) : (
+                                    <Globe className="w-2.5 h-2.5" />
+                                  )}
+                                  {isLocal ? 'Local' : isMega ? 'Mega Embed' : 'Web'}
+                                </span>
+
+                                {openedModel && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      updateModel(openedModel.id, {
+                                        customLinks: openedModel.customLinks.filter(
+                                          (x) => x.id !== entry.id
+                                        ),
+                                      });
+                                    }}
+                                    title="Remove External VOD entry"
+                                    className="p-1 rounded-md bg-black/60 text-slate-300 hover:text-rose-300 hover:bg-rose-500/25 border border-white/10 opacity-0 group-hover:opacity-100 transition-opacity"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+
+                              <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                                <div className="w-10 h-10 rounded-full bg-indigo-600/90 text-white flex items-center justify-center shadow-lg border border-white/25">
+                                  <Play className="w-4 h-4 ml-0.5" />
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="p-3.5 space-y-2.5 flex-1 flex flex-col justify-between">
+                              <div className="min-w-0">
+                                <div className="text-sm font-semibold text-white truncate">
+                                  {entry.label || (isLocal ? 'Local Video' : 'External VOD')}
+                                </div>
+                                <div className="text-[11px] font-mono text-slate-400 truncate mt-0.5">
+                                  {entry.url}
+                                </div>
+                              </div>
+
+                              {/* Live Background Download Progress Bar */}
+                              {activeDl && (
+                                <div className="p-2 rounded-xl bg-cyan-500/10 border border-cyan-400/30 space-y-1">
+                                  <div className="flex items-center justify-between text-[10px] font-mono text-cyan-200">
+                                    <span>
+                                      {activeDl.phase === 'resolving'
+                                        ? 'Resolving...'
+                                        : activeDl.progressPct > 0
+                                          ? `${activeDl.progressPct}%`
+                                          : 'Downloading...'}
+                                      {' · '}
+                                      {(activeDl.downloadedBytes / (1024 * 1024)).toFixed(1)} MB
+                                      {activeDl.speedText ? ` · ${activeDl.speedText}` : ''}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => void cancelBackgroundVodDownload(activeDl.id)}
+                                      className="text-rose-300 hover:underline font-sans font-semibold"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                  <div className="h-1.5 w-full rounded-full bg-black/50 overflow-hidden">
+                                    <div
+                                      className={`h-full rounded-full bg-cyan-400 transition-all duration-300 ${
+                                        activeDl.progressPct <= 0 ? 'w-1/2 animate-pulse' : ''
+                                      }`}
+                                      style={
+                                        activeDl.progressPct > 0
+                                          ? { width: `${Math.min(100, activeDl.progressPct)}%` }
+                                          : undefined
+                                      }
+                                    />
+                                  </div>
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-white/10">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handlePlayExternalVod(openedBucket.username, entry)
+                                  }
+                                  className="flex-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center gap-1.5 shadow-sm"
+                                >
+                                  <Play className="w-3.5 h-3.5" />
+                                  <span>Play</span>
+                                </button>
+
+                                {!isLocal && !isMega && desktopBridge.isElectron() && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(activeDl)}
+                                    onClick={() =>
+                                      void handleDownloadExternalVod(
+                                        openedBucket.username,
+                                        entry
+                                      )
+                                    }
+                                    title="Optional: Save stream in background to model's Recordings Vault"
+                                    className="px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-emerald-500/20 border border-white/10 text-slate-200 hover:text-emerald-200 flex items-center gap-1 disabled:opacity-50"
+                                  >
+                                    <Download
+                                      className={`w-3.5 h-3.5 ${activeDl ? 'animate-bounce text-cyan-300' : ''}`}
+                                    />
+                                    <span>
+                                      {activeDl
+                                        ? activeDl.progressPct > 0
+                                          ? `${activeDl.progressPct}%`
+                                          : '...'
+                                        : 'Save'}
+                                    </span>
+                                  </button>
+                                )}
+
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    isLocal
+                                      ? void desktopBridge.revealExternalFile(cleanExternalVodInput(entry.url))
+                                      : void desktopBridge.openExternal(entry.url)
+                                  }
+                                  title={isLocal ? 'Reveal in Explorer' : 'Open in browser'}
+                                  className="p-1.5 rounded-xl bg-white/5 hover:bg-white/15 border border-white/10 text-slate-300"
+                                >
+                                  {isLocal ? (
+                                    <FolderOpen className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ExternalLink className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </>
       )}
 
-      {/* Built-in Clip Timeline & Video Player Overlay */}
-      {activeVideo && (
+      {/* Built-in Clip Timeline, External VOD & Video Player Overlay */}
+      {(activeVideo || activeExternalVod) && (
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex items-center justify-center p-4">
           <div className="w-full max-w-6xl max-h-[92vh] liquid-panel rounded-3xl border border-white/15 overflow-hidden flex flex-col">
             <div className="px-5 py-3 border-b border-white/10 flex items-center justify-between gap-3">
               <div className="flex items-center gap-3 min-w-0">
                 <ModelAvatar
-                  username={activeVideo.username}
-                  thumbnail={modelMap.get(activeVideo.username.toLowerCase())?.thumbnail}
+                  username={(activeVideo?.username || activeExternalVod?.username)!}
+                  thumbnail={
+                    modelMap.get(
+                      (activeVideo?.username || activeExternalVod?.username || '').toLowerCase()
+                    )?.thumbnail
+                  }
                   size="sm"
                 />
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-sm font-semibold text-white">
-                      @{activeVideo.username}
+                      @{activeVideo?.username || activeExternalVod?.username}
                     </span>
-                    <span className="text-[11px] font-mono text-slate-400 truncate">
-                      {activeVideo.fileName}
+                    <span className="text-[11px] font-mono text-slate-400 truncate max-w-md">
+                      {activeVideo?.fileName || activeExternalVod?.entry.label}
                     </span>
-                    {activeVideo.hasAudio && (
+                    {activeVideo && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenRename(activeVideo)}
+                        title={activeVideo.isClip ? 'Rename clip' : 'Rename recording'}
+                        className="p-1 rounded-lg bg-white/5 hover:bg-indigo-500/20 text-slate-300 hover:text-indigo-200 border border-white/10"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                    )}
+                    {activeVideo?.hasAudio && (
                       <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                         Audio + Video
+                      </span>
+                    )}
+                    {activeExternalVod && (
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                          activeExternalVod.sourceType !== 'local' &&
+                          isMegaVodUrl(activeExternalVod.entry.url)
+                            ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                            : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                        }`}
+                      >
+                        {activeExternalVod.sourceType === 'local'
+                          ? 'Local File'
+                          : isMegaVodUrl(activeExternalVod.entry.url)
+                            ? 'Mega Embed'
+                            : activeExternalVod.streamType === 'webview'
+                              ? 'Embedded Web'
+                              : 'Streaming Online VOD'}
                       </span>
                     )}
                   </div>
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
+                {activeExternalVod &&
+                  activeExternalVod.sourceType === 'online' &&
+                  !isMegaVodUrl(activeExternalVod.entry.url) &&
+                  desktopBridge.isElectron() &&
+                  (() => {
+                    const activeDl = activeVodDownloadByEntryId.get(
+                      activeExternalVod.entry.id
+                    );
+                    if (activeDl) {
+                      return (
+                        <div className="flex items-center gap-2 px-3 py-1 rounded-xl bg-cyan-500/15 border border-cyan-400/40 text-xs text-cyan-200">
+                          <div className="w-24">
+                            <div className="text-[10px] font-mono leading-tight">
+                              {activeDl.progressPct > 0
+                                ? `${activeDl.progressPct}%`
+                                : 'Saving'}{' '}
+                              · {(activeDl.downloadedBytes / (1024 * 1024)).toFixed(1)} MB
+                            </div>
+                            <div className="h-1 w-full rounded-full bg-black/50 overflow-hidden mt-0.5">
+                              <div
+                                className={`h-full rounded-full bg-cyan-400 ${
+                                  activeDl.progressPct <= 0 ? 'w-1/2 animate-pulse' : ''
+                                }`}
+                                style={
+                                  activeDl.progressPct > 0
+                                    ? { width: `${Math.min(100, activeDl.progressPct)}%` }
+                                    : undefined
+                                }
+                              />
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void cancelBackgroundVodDownload(activeDl.id)}
+                            title="Cancel download"
+                            className="p-0.5 rounded hover:bg-rose-500/25 text-slate-300 hover:text-rose-200"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    }
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleDownloadExternalVod(
+                            activeExternalVod.username,
+                            activeExternalVod.entry,
+                            activeExternalVod.rawStreamUrl,
+                            activeExternalVod.headers
+                          )
+                        }
+                        className="px-3 py-1.5 rounded-xl text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-200 flex items-center gap-1.5"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download</span>
+                      </button>
+                    );
+                  })()}
+
+                {activeExternalVod?.streamType === 'webview' && (
+                  <button
+                    type="button"
+                    onClick={() => setVodWebviewMuted((m) => !m)}
+                    title={vodWebviewMuted ? 'Unmute Embedded Audio' : 'Mute Embedded Audio'}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 transition-colors ${
+                      vodWebviewMuted
+                        ? 'bg-amber-500/15 border-amber-400/35 text-amber-200 hover:bg-amber-500/25'
+                        : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200 hover:bg-emerald-500/25'
+                    }`}
+                  >
+                    {vodWebviewMuted ? (
+                      <>
+                        <VolumeX className="w-3.5 h-3.5" />
+                        <span>Muted</span>
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-3.5 h-3.5" />
+                        <span>Audio On</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => void handleCaptureFrameFromPlayer()}
                   className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
                 >
                   <Camera className="w-3.5 h-3.5 text-emerald-300" />
-                  <span>Save Frame</span>
+                  <span>Snap</span>
                 </button>
+
+                {activeVideo && (
+                  <button
+                    type="button"
+                    onClick={handleToggleTrimMode}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 ${
+                      trimMode
+                        ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                        : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+                    }`}
+                  >
+                    <Scissors className="w-3.5 h-3.5" />
+                    <span>{trimMode ? 'Done' : 'Trim'}</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setTrimMode((v) => !v)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 ${
-                    trimMode
-                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
-                      : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
-                  }`}
-                >
-                  <Scissors className="w-3.5 h-3.5" />
-                  <span>{trimMode ? 'Hide Trimmer' : 'Trim Highlight Clip'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveVideo(null)}
+                  onClick={() => {
+                    setActiveVideo(null);
+                    setActiveExternalVod(null);
+                  }}
                   className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-200"
                 >
                   <X className="w-4 h-4" />
@@ -1353,258 +3300,469 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
-              <div className="relative rounded-2xl overflow-hidden bg-black border border-white/10 max-h-[54vh] flex items-center justify-center">
-                <video
-                  ref={videoRef}
-                  src={activeVideo.mediaUrl}
-                  controls
-                  autoPlay
-                  className="w-full max-h-[54vh] object-contain"
-                  onLoadedMetadata={(e) => {
-                    const dur = e.currentTarget.duration;
-                    if (Number.isFinite(dur) && dur > 0) {
-                      setVideoDuration(dur);
-                      setTrimEnd((prev) => Math.min(dur, prev || dur));
-                    }
-                  }}
-                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                  onPlay={() => setIsPlaying(true)}
-                  onPause={() => setIsPlaying(false)}
-                />
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const v = videoRef.current;
-                      if (!v) return;
-                      if (v.paused) void v.play();
-                      else v.pause();
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1"
-                  >
-                    {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                    <span>{isPlaying ? 'Pause' : 'Play'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekTo(currentTime - 5)}
-                    className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 flex items-center gap-1"
-                  >
-                    <ChevronLeft className="w-3.5 h-3.5" /> 5s
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekTo(currentTime + 5)}
-                    className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 flex items-center gap-1"
-                  >
-                    5s <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekTo(currentTime - 1 / 30)}
-                    title="Step back 1 frame"
-                    className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-mono text-slate-300"
-                  >
-                    -1f
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => seekTo(currentTime + 1 / 30)}
-                    title="Step forward 1 frame"
-                    className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-mono text-slate-300"
-                  >
-                    +1f
-                  </button>
-                  <span className="ml-2 text-xs font-mono text-slate-300">
-                    {formatDuration(currentTime)} / {formatDuration(videoDuration)}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1">
-                  {[0.5, 1, 1.25, 1.5, 2, 3].map((rate) => (
-                    <button
-                      key={rate}
-                      type="button"
-                      onClick={() => {
-                        setPlaybackRate(rate);
-                        if (videoRef.current) videoRef.current.playbackRate = rate;
-                      }}
-                      className={`px-2 py-1 rounded-lg text-[11px] font-mono border ${
-                        playbackRate === rate
-                          ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-200'
-                          : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {rate}x
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="p-3 rounded-2xl bg-white/[0.03] border border-white/10 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Clip Timeline &amp; Moment Markers</span>
+              {activeExternalVod?.resolving ? (
+                <div className="h-[46vh] rounded-2xl bg-black/70 border border-white/10 flex flex-col items-center justify-center gap-2.5 text-slate-300">
+                  <RefreshCw className="w-7 h-7 text-cyan-400 animate-spin" />
+                  <div className="text-sm font-medium">Pulling video stream from link...</div>
+                  <div className="text-xs text-slate-400 max-w-md text-center">
+                    Resolving playable video source without downloading first.
                   </div>
-                  <form onSubmit={handleAddMarker} className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      value={newMarkerLabel}
-                      onChange={(e) => setNewMarkerLabel(e.target.value)}
-                      placeholder="Bookmark label..."
-                      className="studio-input text-xs py-1 px-2.5 w-44"
-                    />
-                    <button
-                      type="submit"
-                      className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-xs font-medium text-indigo-200 flex items-center gap-1"
-                    >
-                      <Bookmark className="w-3 h-3" /> Pin @ {formatDuration(currentTime)}
-                    </button>
-                  </form>
                 </div>
-
-                <div className="relative h-6 rounded-lg bg-black/50 border border-white/10 overflow-hidden">
-                  <div
-                    className="absolute top-0 bottom-0 left-0 bg-indigo-500/25 pointer-events-none"
-                    style={{
-                      width: `${videoDuration > 0 ? (currentTime / videoDuration) * 100 : 0}%`,
-                    }}
-                  />
-                  {activeVideo.markers.map((mk) => {
-                    const leftPct =
-                      videoDuration > 0
-                        ? Math.min(98, Math.max(1, (mk.offsetSec / videoDuration) * 100))
-                        : 0;
-                    return (
+              ) : activeExternalVod?.streamType === 'webview' ? (
+                <div className="space-y-2">
+                  {activeExternalVod.error && (
+                    <div className="px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-400/30 text-xs text-amber-200 flex items-center justify-between gap-2">
+                      <span>{activeExternalVod.error}</span>
                       <button
-                        key={mk.id}
                         type="button"
-                        onClick={() => seekTo(mk.offsetSec)}
-                        title={`${mk.label} (${formatDuration(mk.offsetSec)})`}
-                        style={{ left: `${leftPct}%` }}
-                        className={`absolute top-1 bottom-1 w-2 -ml-1 rounded-full transition-transform hover:scale-125 ${
-                          mk.kind === 'viewer_spike'
-                            ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
-                            : 'bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.9)]'
-                        }`}
-                      />
-                    );
-                  })}
-                </div>
-
-                {activeVideo.markers.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {activeVideo.markers.map((mk) => (
-                      <div
-                        key={mk.id}
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] border ${
-                          mk.kind === 'viewer_spike'
-                            ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200'
-                            : 'bg-amber-500/15 border-amber-500/30 text-amber-200'
-                        }`}
+                        onClick={() => void desktopBridge.openExternal(activeExternalVod.entry.url)}
+                        className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white font-semibold shrink-0 flex items-center gap-1"
                       >
-                        <button
-                          type="button"
-                          onClick={() => seekTo(mk.offsetSec)}
-                          className="font-mono hover:underline"
-                        >
-                          {formatDuration(mk.offsetSec)} · {mk.label}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteMarker(mk.id)}
-                          className="text-slate-400 hover:text-rose-300"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </div>
-                    ))}
+                        <ExternalLink className="w-3 h-3" /> Open Browser
+                      </button>
+                    </div>
+                  )}
+                  <div className="rounded-2xl overflow-hidden bg-black border border-white/10 h-[58vh]">
+                    {desktopBridge.isElectron() ? (
+                      <webview
+                        key={`${activeExternalVod.entry.id}:${activeExternalVod.streamUrl}`}
+                        ref={(node) => {
+                          vodWebviewRef.current = node as typeof vodWebviewRef.current;
+                        }}
+                        src={activeExternalVod.streamUrl}
+                        partition="persist:live-preview"
+                        className="w-full h-full"
+                      />
+                    ) : (
+                      <iframe
+                        key={`${activeExternalVod.entry.id}:${activeExternalVod.streamUrl}`}
+                        src={activeExternalVod.streamUrl}
+                        title={activeExternalVod.entry.label || 'Embedded VOD'}
+                        className="w-full h-full border-0 bg-black"
+                        allow="autoplay; fullscreen; encrypted-media"
+                      />
+                    )}
                   </div>
-                )}
-              </div>
+                </div>
+              ) : (
+                <>
+                  <div className="relative rounded-2xl overflow-hidden bg-black border border-white/10 max-h-[52vh] flex items-center justify-center">
+                    <video
+                      key={activeVideo?.filePath || activeExternalVod?.entry.id || 'player'}
+                      ref={videoRef}
+                      src={
+                        activeVideo?.mediaUrl ||
+                        (activeExternalVod && activeExternalVod.streamType !== 'hls'
+                          ? activeExternalVod.streamUrl
+                          : undefined)
+                      }
+                      controls
+                      autoPlay
+                      className="w-full max-h-[52vh] object-contain"
+                      onLoadedMetadata={(e) => {
+                        const vid = e.currentTarget;
+                        const dur = vid.duration;
+                        if (resumeSeekAfterRenameRef.current !== null) {
+                          const targetSeek = resumeSeekAfterRenameRef.current;
+                          resumeSeekAfterRenameRef.current = null;
+                          if (Number.isFinite(targetSeek) && targetSeek > 0) {
+                            vid.currentTime = Math.min(dur || targetSeek, targetSeek);
+                          }
+                        }
+                        if (Number.isFinite(dur) && dur > 0) {
+                          setVideoDuration(dur);
+                          setTrimStart((prevStart) => {
+                            const clampedStart = Math.max(0, Math.min(prevStart, Math.max(0, dur - 0.5)));
+                            setTrimEnd((prevEnd) => {
+                              const nextEnd = Math.max(
+                                Math.min(dur, clampedStart + 0.5),
+                                Math.min(dur, prevEnd || dur)
+                              );
+                              setTrimEndDraft(formatDuration(nextEnd));
+                              return nextEnd;
+                            });
+                            if (clampedStart !== prevStart) {
+                              setTrimStartDraft(formatDuration(clampedStart));
+                            }
+                            return clampedStart;
+                          });
+                        }
+                      }}
+                      onTimeUpdate={(e) => {
+                        const t = e.currentTarget.currentTime;
+                        setCurrentTime(t);
+                        if (
+                          trimMode &&
+                          loopSelection &&
+                          !isScrubbingTrimRef.current &&
+                          !e.currentTarget.paused &&
+                          trimEnd >= trimStart + 0.5 &&
+                          t >= trimEnd
+                        ) {
+                          e.currentTarget.currentTime = trimStart;
+                        }
+                      }}
+                      onPlay={() => setIsPlaying(true)}
+                      onPause={() => setIsPlaying(false)}
+                      onError={() => {
+                        setIsPlaying(false);
+                        if (activeExternalVod?.sourceType === 'local') {
+                          notify(
+                            'Could not decode local video container natively. Use MP4/WebM/MKV or Reveal File.',
+                            'error'
+                          );
+                        } else if (activeExternalVod && activeExternalVod.streamType !== 'webview') {
+                          setActiveExternalVod((prev) =>
+                            prev && prev.entry.id === activeExternalVod.entry.id
+                              ? {
+                                  ...prev,
+                                  streamUrl: prev.entry.url,
+                                  streamType: 'webview',
+                                  error: 'Direct video playback failed — switched to embedded page player.',
+                                }
+                              : prev
+                          );
+                        } else if (activeVideo) {
+                          notify(`Could not play video file: ${activeVideo.fileName}`, 'error');
+                        }
+                      }}
+                    />
+                  </div>
 
-              {trimMode && (
+                  {/* Transport & Next/Prev Pinned Segment Strip */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const v = videoRef.current;
+                          if (!v) return;
+                          if (v.paused) void v.play();
+                          else v.pause();
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1"
+                      >
+                        {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                        <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => seekTo(currentTime - 5)}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 flex items-center gap-1"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" /> 5s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => seekTo(currentTime + 5)}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 flex items-center gap-1"
+                      >
+                        5s <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => seekTo(currentTime - 1 / 30)}
+                        title="Step back 1 frame"
+                        className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-mono text-slate-300"
+                      >
+                        -1f
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => seekTo(currentTime + 1 / 30)}
+                        title="Step forward 1 frame"
+                        className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-mono text-slate-300"
+                      >
+                        +1f
+                      </button>
+
+                      {activeVideo && sortedActiveMarkers.length > 0 && (
+                        <div className="inline-flex items-center gap-1 ml-1 pl-2 border-l border-white/15">
+                          <button
+                            type="button"
+                            onClick={() => jumpToMarker('prev')}
+                            title="Jump to previous chapter ([)"
+                            className="px-2 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-xs font-medium text-indigo-200 flex items-center gap-1"
+                          >
+                            <SkipBack className="w-3 h-3" /> Prev Chapter
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => jumpToMarker('next')}
+                            title="Jump to next chapter (])"
+                            className="px-2 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/35 text-xs font-medium text-indigo-200 flex items-center gap-1"
+                          >
+                            Next Chapter ({sortedActiveMarkers.length}) <SkipForward className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+
+                      <span className="ml-2 text-xs font-mono text-slate-300">
+                        {formatDuration(currentTime)} / {formatDuration(videoDuration)}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      {[0.5, 1, 1.25, 1.5, 2, 3].map((rate) => (
+                        <button
+                          key={rate}
+                          type="button"
+                          onClick={() => {
+                            setPlaybackRate(rate);
+                            if (videoRef.current) videoRef.current.playbackRate = rate;
+                          }}
+                          className={`px-2 py-1 rounded-lg text-[11px] font-mono border ${
+                            playbackRate === rate
+                              ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-200'
+                              : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {rate}x
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Smooth Unified Highlight Clip Trimmer (Pinning NOT required) */}
+              {activeVideo && trimMode && (
                 <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-400/30 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
                       <Scissors className="w-3.5 h-3.5" />
-                      <span>Lossless Highlight Clip Export (MP4)</span>
-                    </div>
-                    <span className="text-[11px] font-mono text-amber-100">
-                      Selection: {formatDuration(trimStart)} → {formatDuration(trimEnd)} (
-                      {formatDuration(Math.max(0, trimEnd - trimStart))})
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setTrimStart(Math.min(currentTime, trimEnd - 0.5))}
-                        className="px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/15 text-xs text-white hover:border-amber-400"
-                      >
-                        Set In [ ({formatDuration(trimStart)})
-                      </button>
-                      <input
-                        type="range"
-                        min={0}
-                        max={Math.max(1, videoDuration)}
-                        step={0.5}
-                        value={trimStart}
-                        onChange={(e) =>
-                          setTrimStart(
-                            Math.min(Number.parseFloat(e.target.value), trimEnd - 0.5)
-                          )
-                        }
-                        className="flex-1 accent-amber-400"
-                      />
+                      <span>Clip Trimmer</span>
+                      <span className="text-[11px] font-mono text-amber-100/90 px-2 py-0.5 rounded-md bg-black/30 border border-white/10">
+                        {formatDuration(trimStart)} → {formatDuration(trimEnd)} ({formatDuration(Math.max(0, trimEnd - trimStart))})
+                      </span>
                     </div>
 
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setTrimEnd(Math.max(currentTime, trimStart + 0.5))}
-                        className="px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/15 text-xs text-white hover:border-amber-400"
+                        onClick={() => void handleSaveTrimRangeAsChapter()}
+                        title="Save this [In → Out] selection directly as a named Video Chapter"
+                        className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-xs font-medium text-indigo-200 flex items-center gap-1"
                       >
-                        Set Out ] ({formatDuration(trimEnd)})
+                        <Bookmark className="w-3 h-3" />
+                        <span>Save Range as Chapter</span>
                       </button>
-                      <input
-                        type="range"
-                        min={0}
-                        max={Math.max(1, videoDuration)}
-                        step={0.5}
-                        value={trimEnd}
-                        onChange={(e) =>
-                          setTrimEnd(
-                            Math.max(Number.parseFloat(e.target.value), trimStart + 0.5)
-                          )
-                        }
-                        className="flex-1 accent-amber-400"
-                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLoopSelection((v) => {
+                            const next = !v;
+                            if (next && videoRef.current) {
+                              videoRef.current.currentTime = trimStart;
+                              void videoRef.current.play().catch(() => {});
+                            }
+                            return next;
+                          });
+                        }}
+                        title="Preview and loop just the trimmed selection"
+                        className={`px-2.5 py-1 rounded-lg text-xs font-medium border flex items-center gap-1 ${
+                          loopSelection
+                            ? 'bg-amber-500 text-black border-amber-300 font-semibold'
+                            : 'bg-black/40 border-white/15 text-slate-200 hover:border-amber-400'
+                        }`}
+                      >
+                        <Repeat className="w-3 h-3" />
+                        <span>{loopSelection ? 'Looping Clip' : 'Preview Clip'}</span>
+                      </button>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                  {/* Draggable Unified Dual-Handle Timeline */}
+                  <UnifiedTrimTimeline
+                    duration={Math.max(1, videoDuration || activeVideo?.durationSec || 60)}
+                    startSec={trimStart}
+                    endSec={trimEnd}
+                    currentSec={currentTime}
+                    markers={sortedActiveMarkers}
+                    onScrubbingChange={(scrubbing) => {
+                      isScrubbingTrimRef.current = scrubbing;
+                    }}
+                    onSeekPlayhead={(sec) => seekTo(sec)}
+                    onChangeRange={(nextStart, nextEnd, scrubSec) => {
+                      syncTrimRange(nextStart, nextEnd);
+                      if (scrubSec !== undefined) seekTo(scrubSec);
+                    }}
+                  />
+
+                  {/* Precision Start / End Input & Quick Nudge Row */}
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const s = Math.max(0, Math.min(currentTime, trimEnd - 0.5));
+                          syncTrimRange(s, trimEnd);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-black/40 border border-white/15 text-xs text-white hover:border-amber-400"
+                      >
+                        Set In
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const s = Math.max(0, trimStart - 1);
+                          syncTrimRange(s, trimEnd);
+                          seekTo(s);
+                        }}
+                        className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-slate-300"
+                      >
+                        -1s
+                      </button>
+                      <input
+                        type="text"
+                        value={trimStartDraft}
+                        onChange={(e) => {
+                          trimStartEditedRef.current = true;
+                          setTrimStartDraft(e.target.value);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            (e.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        onBlur={() => {
+                          if (!trimStartEditedRef.current) return;
+                          trimStartEditedRef.current = false;
+                          const parsed = parseTimeInput(trimStartDraft, trimEnd - 0.5);
+                          if (parsed !== null) {
+                            syncTrimRange(parsed, trimEnd);
+                            seekTo(parsed);
+                          } else {
+                            setTrimStartDraft(formatDuration(trimStart));
+                          }
+                        }}
+                        className="w-20 studio-input text-xs font-mono text-center py-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const s = Math.min(trimEnd - 0.5, trimStart + 1);
+                          syncTrimRange(s, trimEnd);
+                          seekTo(s);
+                        }}
+                        className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-slate-300"
+                      >
+                        +1s
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const eSec = Math.max(trimStart + 0.5, trimEnd - 1);
+                          syncTrimRange(trimStart, eSec);
+                          seekTo(eSec);
+                        }}
+                        className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-slate-300"
+                      >
+                        -1s
+                      </button>
+                      <input
+                        type="text"
+                        value={trimEndDraft}
+                        onChange={(e) => {
+                          trimEndEditedRef.current = true;
+                          setTrimEndDraft(e.target.value);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            (e.currentTarget as HTMLInputElement).blur();
+                          }
+                        }}
+                        onBlur={() => {
+                          if (!trimEndEditedRef.current) return;
+                          trimEndEditedRef.current = false;
+                          const effectiveMaxDur = Math.max(
+                            1,
+                            videoDuration || activeVideo?.durationSec || 60
+                          );
+                          const parsed = parseTimeInput(trimEndDraft, effectiveMaxDur);
+                          if (parsed !== null && parsed >= trimStart + 0.5) {
+                            syncTrimRange(trimStart, parsed);
+                            seekTo(parsed);
+                          } else {
+                            setTrimEndDraft(formatDuration(trimEnd));
+                          }
+                        }}
+                        className="w-20 studio-input text-xs font-mono text-center py-1"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const effectiveMaxDur = Math.max(
+                            1,
+                            videoDuration || activeVideo?.durationSec || 60
+                          );
+                          const eSec = Math.min(effectiveMaxDur, trimEnd + 1);
+                          syncTrimRange(trimStart, eSec);
+                          seekTo(eSec);
+                        }}
+                        className="px-1.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 text-[11px] font-mono text-slate-300"
+                      >
+                        +1s
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const effectiveMaxDur = Math.max(
+                            1,
+                            videoDuration || activeVideo?.durationSec || 60
+                          );
+                          const eSec = Math.min(
+                            effectiveMaxDur,
+                            Math.max(currentTime, trimStart + 0.5)
+                          );
+                          syncTrimRange(trimStart, eSec);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-black/40 border border-white/15 text-xs text-white hover:border-amber-400"
+                      >
+                        Set Out
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/10">
                     <div className="flex flex-wrap items-center gap-3">
                       <input
                         type="text"
                         value={clipLabel}
                         onChange={(e) => setClipLabel(e.target.value)}
-                        placeholder="Optional clip name (e.g. dance)"
-                        className="studio-input text-xs py-1.5 px-3 w-56"
+                        placeholder="Optional clip name (can rename anytime later)"
+                        className="studio-input text-xs py-1.5 px-3 w-64"
                       />
-                      <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                      <label
+                        title="Unchecked by default (uses instant lossless -c copy with minimal CPU). Check only to perform a heavy CPU re-encode at exact non-keyframe cut boundaries."
+                        className="inline-flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={frameAccurateTrim}
+                          onChange={(e) => setFrameAccurateTrim(e.target.checked)}
+                          className="rounded border-white/20 bg-black/40 accent-amber-500"
+                        />
+                        <span>
+                          Re-encode Exact Cut{' '}
+                          <span className="text-[10px] text-amber-300 font-mono">
+                            (High Quality · High CPU Usage)
+                          </span>
+                        </span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
                         <input
                           type="checkbox"
                           checked={deleteOriginalAfterTrim}
                           onChange={(e) => setDeleteOriginalAfterTrim(e.target.checked)}
                           className="rounded border-white/20 bg-black/40 accent-rose-500"
                         />
-                        <span>Delete full recording after saving clip (save disk space)</span>
+                        <span>Delete full recording after saving</span>
                       </label>
                     </div>
 
@@ -1615,9 +3773,228 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                       className="px-4 py-1.5 rounded-xl text-xs font-semibold bg-amber-500 hover:bg-amber-400 text-black transition-colors disabled:opacity-50 flex items-center gap-1.5"
                     >
                       <Scissors className="w-3.5 h-3.5" />
-                      <span>{trimming ? 'Exporting MP4...' : 'Export Highlight Clip'}</span>
+                      <span>
+                        {trimming
+                          ? 'Exporting MP4...'
+                          : frameAccurateTrim
+                            ? 'Export Clip (Re-encode)'
+                            : 'Export Clip (Instant Copy)'}
+                      </span>
                     </button>
                   </div>
+                </div>
+              )}
+
+              {/* Video Chapters & Scene Descriptions (Explicit Start -> End Segment Support) */}
+              {activeVideo && (
+                <div className="p-3 rounded-2xl bg-white/[0.03] border border-white/10 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                      <Bookmark className="w-3.5 h-3.5 text-indigo-400" />
+                      <span>Video Chapters ({sortedActiveMarkers.length})</span>
+                    </div>
+                    <form onSubmit={handleAddMarker} className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex items-center gap-1 bg-black/30 border border-white/10 rounded-lg px-1.5 py-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setNewChapterStartDraft(formatDuration(currentTime))}
+                          title="Set Chapter Start to current playhead"
+                          className="text-[10px] font-semibold text-indigo-300 hover:text-indigo-200 px-1"
+                        >
+                          Start
+                        </button>
+                        <input
+                          type="text"
+                          value={newChapterStartDraft}
+                          onChange={(e) => setNewChapterStartDraft(e.target.value)}
+                          placeholder={formatDuration(currentTime)}
+                          className="w-14 bg-transparent text-[11px] font-mono text-white text-center focus:outline-none"
+                          title="Chapter start (MM:SS). Leave blank to use current playhead."
+                        />
+                        <span className="text-[10px] text-slate-500">→</span>
+                        <input
+                          type="text"
+                          value={newChapterEndDraft}
+                          onChange={(e) => setNewChapterEndDraft(e.target.value)}
+                          placeholder="End"
+                          className="w-14 bg-transparent text-[11px] font-mono text-white text-center focus:outline-none"
+                          title="Chapter end (MM:SS)"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setNewChapterEndDraft(formatDuration(currentTime))}
+                          title="Set Chapter End to current playhead"
+                          className="text-[10px] font-semibold text-cyan-300 hover:text-cyan-200 px-1"
+                        >
+                          End
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        value={newMarkerLabel}
+                        onChange={(e) => setNewMarkerLabel(e.target.value)}
+                        placeholder={`Title (Chapter ${sortedActiveMarkers.length + 1})`}
+                        className="studio-input text-xs py-1 px-2.5 w-36"
+                      />
+                      <input
+                        type="text"
+                        value={newChapterDesc}
+                        onChange={(e) => setNewChapterDesc(e.target.value)}
+                        placeholder="Short scene description..."
+                        className="studio-input text-xs py-1 px-2.5 w-48"
+                      />
+                      <button
+                        type="submit"
+                        disabled={chapterBusy}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-xs font-medium text-indigo-200 flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <Plus className="w-3 h-3" /> Add Chapter
+                      </button>
+                    </form>
+                  </div>
+
+                  {sortedActiveMarkers.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1">
+                      {sortedActiveMarkers.map((mk, idx) => {
+                        const nextChapter = sortedActiveMarkers[idx + 1];
+                        const hasExplicitEnd =
+                          typeof mk.endSec === 'number' && mk.endSec > mk.offsetSec;
+                        const isCurrentChapter = hasExplicitEnd
+                          ? currentTime >= mk.offsetSec && currentTime <= mk.endSec!
+                          : currentTime >= mk.offsetSec &&
+                            (!nextChapter || currentTime < nextChapter.offsetSec);
+                        const chapterSpanEnd = hasExplicitEnd
+                          ? mk.endSec!
+                          : nextChapter
+                            ? nextChapter.offsetSec
+                            : Math.max(videoDuration, activeVideo.durationSec || mk.offsetSec);
+                        const spanDur = Math.max(0, chapterSpanEnd - mk.offsetSec);
+
+                        if (editingChapterId === mk.id) {
+                          return (
+                            <form
+                              key={mk.id}
+                              onSubmit={(e) => void handleSaveEditChapter(e, mk)}
+                              className="p-2 rounded-xl bg-indigo-500/15 border border-indigo-400/45 space-y-1.5"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={editChapterTimeDraft}
+                                  onChange={(e) => setEditChapterTimeDraft(e.target.value)}
+                                  className="studio-input text-[11px] font-mono py-1 px-1.5 w-16 text-center"
+                                  title="Start timestamp (MM:SS)"
+                                />
+                                <span className="text-[10px] text-slate-400">→</span>
+                                <input
+                                  type="text"
+                                  value={editChapterEndDraft}
+                                  onChange={(e) => setEditChapterEndDraft(e.target.value)}
+                                  placeholder="End"
+                                  className="studio-input text-[11px] font-mono py-1 px-1.5 w-16 text-center"
+                                  title="End timestamp (MM:SS, optional)"
+                                />
+                                <input
+                                  type="text"
+                                  value={editChapterTitle}
+                                  onChange={(e) => setEditChapterTitle(e.target.value)}
+                                  placeholder="Chapter title"
+                                  className="studio-input text-xs py-1 px-2 flex-1"
+                                />
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={editChapterDesc}
+                                  onChange={(e) => setEditChapterDesc(e.target.value)}
+                                  placeholder="Short scene description..."
+                                  className="studio-input text-xs py-1 px-2 flex-1"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={chapterBusy}
+                                  className="px-2 py-1 rounded-lg bg-emerald-500/25 border border-emerald-400/45 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/35 disabled:opacity-50"
+                                >
+                                  Save
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingChapterId(null)}
+                                  className="px-2 py-1 rounded-lg bg-white/5 text-[11px] text-slate-300 hover:bg-white/10"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </form>
+                          );
+                        }
+
+                        return (
+                          <div
+                            key={mk.id}
+                            className={`flex items-start justify-between gap-2 p-2 rounded-xl border transition-colors ${
+                              isCurrentChapter
+                                ? 'bg-indigo-500/15 border-indigo-400/50'
+                                : 'bg-black/25 border-white/10 hover:border-white/20'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => seekTo(mk.offsetSec)}
+                              className="flex-1 min-w-0 text-left group"
+                            >
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 font-mono text-[10px] font-semibold">
+                                  {formatDuration(mk.offsetSec)}
+                                  {hasExplicitEnd ? ` → ${formatDuration(mk.endSec!)}` : ''}
+                                </span>
+                                <span className="text-xs font-semibold text-white group-hover:text-indigo-200 truncate">
+                                  {mk.label}
+                                </span>
+                                {spanDur >= 1 && (
+                                  <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                    ({formatDuration(spanDur)})
+                                  </span>
+                                )}
+                              </div>
+                              {mk.description && (
+                                <p className="text-[11px] text-slate-300/90 mt-1 line-clamp-2">
+                                  {mk.description}
+                                </p>
+                              )}
+                            </button>
+
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleClipChapter(mk, idx)}
+                                title="Load chapter into clip trimmer"
+                                className="p-1 rounded-md text-slate-400 hover:text-amber-300 hover:bg-amber-500/15"
+                              >
+                                <Scissors className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditChapter(mk)}
+                                title="Edit chapter title & description"
+                                className="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-indigo-500/15"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteMarker(mk.id)}
+                                title="Delete chapter"
+                                className="p-1 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1625,28 +4002,202 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         </div>
       )}
 
+      {/* Link Cloud URL as External VOD Modal (Purge Queue Backup Helper) */}
+      {linkingCloudItem && (
+        <div
+          onClick={() => setLinkingCloudItem(null)}
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleCommitLinkCloudVod(e)}
+            className="w-full max-w-md liquid-panel rounded-2xl border border-white/15 p-4 space-y-3 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold text-white flex items-center gap-2">
+                <CloudUpload className="w-4 h-4 text-cyan-400" />
+                <span>Link Cloud Backup to External VOD</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLinkingCloudItem(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-300">
+              Adds this cloud URL to <span className="text-indigo-300 font-semibold">@{linkingCloudItem.username}</span>&apos;s External VOD tab and marks <span className="font-mono">{linkingCloudItem.fileName}</span> as <span className="text-emerald-300 font-semibold">Backed Up</span>. Your local file stays until normal auto-purge runs.
+            </p>
+            <div className="space-y-2">
+              <input
+                type="text"
+                autoFocus
+                value={cloudUrlDraft}
+                onChange={(e) => setCloudUrlDraft(e.target.value)}
+                placeholder="Paste cloud video link (https://...)"
+                className="studio-input text-xs py-2 w-full"
+              />
+              <input
+                type="text"
+                value={cloudLabelDraft}
+                onChange={(e) => setCloudLabelDraft(e.target.value)}
+                placeholder="External VOD label..."
+                className="studio-input text-xs py-2 w-full"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setLinkingCloudItem(null)}
+                className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingCloudLink}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500 hover:bg-cyan-400 text-black disabled:opacity-50"
+              >
+                {savingCloudLink ? 'Saving...' : 'Save Link & Mark Backed Up'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Rename Video / Clip Modal */}
+      {renamingItem && (
+        <div
+          onClick={() => setRenamingItem(null)}
+          className="fixed inset-0 z-[60] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <form
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleCommitRename(e)}
+            className="w-full max-w-md liquid-panel rounded-2xl border border-white/15 p-4 space-y-3 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold text-white flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-indigo-400" />
+                <span>
+                  {renamingItem.isClip ? 'Rename Saved Clip' : 'Rename Recorded Video'}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRenamingItem(null)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <input
+              type="text"
+              autoFocus
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              placeholder={
+                renamingItem.isClip ? 'Enter custom clip name...' : 'Enter recording name...'
+              }
+              className="studio-input text-xs py-2 w-full"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRenamingItem(null)}
+                className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={renamingBusy}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
+              >
+                {renamingBusy ? 'Saving...' : 'Save Name'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* Snapshot Lightbox */}
       {lightboxSnap && (
         <div
           onClick={() => setLightboxSnap(null)}
-          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-6"
+          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4 sm:p-8"
         >
+          {openedModelSnapshots.length > 1 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                stepLightboxSnap(-1);
+              }}
+              title="Previous Snapshot (←)"
+              aria-label="Previous snapshot"
+              className="hidden sm:flex items-center justify-center w-11 h-11 rounded-full bg-slate-900/80 hover:bg-indigo-600/80 border border-white/20 text-white shadow-2xl mr-4 transition-all active:scale-95 shrink-0"
+            >
+              <ChevronLeft className="w-6 h-6" />
+            </button>
+          )}
+
           <div
             onClick={(e) => e.stopPropagation()}
-            className="max-w-5xl w-full liquid-panel rounded-2xl border border-white/15 overflow-hidden"
+            className="max-w-5xl w-full liquid-panel rounded-2xl border border-white/15 overflow-hidden relative"
           >
-            <div className="px-4 py-2.5 border-b border-white/10 flex items-center justify-between">
-              <div className="text-xs text-white font-semibold">
-                @{lightboxSnap.username} · {new Date(lightboxSnap.createdAt).toLocaleString()}
+            <div className="px-4 py-2.5 border-b border-white/10 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs text-white font-semibold truncate">
+                  @{lightboxSnap.username} · {new Date(lightboxSnap.createdAt).toLocaleString()}
+                </span>
+                {openedModelSnapshots.length > 1 && lightboxSnapIndex >= 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-white/10 text-slate-300 border border-white/10 shrink-0">
+                    {lightboxSnapIndex + 1} / {openedModelSnapshots.length}
+                  </span>
+                )}
               </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleSetPrimarySnapshot(lightboxSnap)}
-                  className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1"
-                >
-                  <Pin className="w-3.5 h-3.5" /> Set Primary Thumbnail
-                </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {openedModelSnapshots.length > 1 && (
+                  <div className="flex sm:hidden items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => stepLightboxSnap(-1)}
+                      title="Previous Snapshot"
+                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => stepLightboxSnap(1)}
+                      title="Next Snapshot"
+                      className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
+                {lightboxSnap.isPrimary &&
+                modelMap.get(lightboxSnap.username.toLowerCase())?.thumbnailPinned ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleUnpinModel(lightboxSnap.username)}
+                    className="px-3 py-1 rounded-lg bg-emerald-500/20 hover:bg-amber-500/25 border border-emerald-400/40 text-emerald-200 hover:text-amber-100 text-xs font-medium flex items-center gap-1"
+                    title="Locked as primary thumbnail. Click to unpin & resume auto-selection."
+                  >
+                    <Unlock className="w-3.5 h-3.5" /> Unpin Primary
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleSetPrimarySnapshot(lightboxSnap)}
+                    className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1"
+                  >
+                    <Pin className="w-3.5 h-3.5" /> Set Primary Thumbnail
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setLightboxSnap(null)}
@@ -1662,6 +4213,21 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               className="w-full max-h-[80vh] object-contain bg-black"
             />
           </div>
+
+          {openedModelSnapshots.length > 1 && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                stepLightboxSnap(1);
+              }}
+              title="Next Snapshot (→)"
+              aria-label="Next snapshot"
+              className="hidden sm:flex items-center justify-center w-11 h-11 rounded-full bg-slate-900/80 hover:bg-indigo-600/80 border border-white/20 text-white shadow-2xl ml-4 transition-all active:scale-95 shrink-0"
+            >
+              <ChevronRight className="w-6 h-6" />
+            </button>
+          )}
         </div>
       )}
     </div>

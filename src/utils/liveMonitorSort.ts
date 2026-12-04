@@ -11,14 +11,8 @@ export interface MonitorSortOptions {
 }
 
 export function isPublicShowStatus(show?: string): boolean {
-  const s = (show || '').toLowerCase();
-  return (
-    s !== 'private' &&
-    s !== 'away' &&
-    s !== 'hidden' &&
-    s !== 'ticket' &&
-    s !== 'group'
-  );
+  const s = (show || '').trim().toLowerCase();
+  return s === '' || s === 'public' || s === 'free';
 }
 
 export function buildTierOrderMap(tiers: TierDefinition[]): Map<string, number> {

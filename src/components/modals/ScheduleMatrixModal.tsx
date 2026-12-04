@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Calendar,
@@ -92,6 +92,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
     hour: number;
   } | null>(null);
   const [now, setNow] = useState(() => new Date());
+  const backdropMouseDownRef = useRef(false);
 
   // Keep current clock ticking every 30s
   useEffect(() => {
@@ -132,13 +133,16 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      } else if (e.key.toLowerCase() === 'p') {
+      if (e.key.toLowerCase() === 'p') {
         e.preventDefault();
         if (matrixResult.peakWindow) {
           setSelectedCellCoord({
@@ -231,6 +235,11 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
     }
   };
 
+  // Reset active inspector search when switching cells so small cells cannot hide an active query
+  useEffect(() => {
+    setInspectorSearch('');
+  }, [selectedCellCoord?.dayIndex, selectedCellCoord?.hour]);
+
   // Filtered inspector models
   const inspectorModels = (selectedCell?.models || []).filter((item) => {
     if (!inspectorSearch.trim()) return true;
@@ -244,9 +253,19 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 bg-black/80 backdrop-blur-xl animate-fade-in"
-      onClick={onClose}
+      onMouseDown={(e) => {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropMouseDownRef.current = false;
+      }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="relative w-full max-w-[1400px] h-[92vh] max-h-[920px] flex flex-col rounded-3xl liquid-glass border border-white/15 shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
@@ -585,11 +604,20 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                           selectedCellCoord?.hour === cell.hour;
                         const isNowSlot =
                           cell.dayIndex === curDayIndex && cell.hour === curHour;
+                        const peakSecondHour = matrixResult.peakWindow
+                          ? (matrixResult.peakWindow.startHour + 1) % 24
+                          : -1;
+                        const peakSecondDay = matrixResult.peakWindow
+                          ? peakSecondHour === 0
+                            ? (matrixResult.peakWindow.dayIndex + 1) % 7
+                            : matrixResult.peakWindow.dayIndex
+                          : -1;
                         const isPeakSlot =
-                          matrixResult.peakWindow &&
-                          cell.dayIndex === matrixResult.peakWindow.dayIndex &&
-                          (cell.hour === matrixResult.peakWindow.startHour ||
-                            cell.hour === matrixResult.peakWindow.endHour);
+                          Boolean(matrixResult.peakWindow && matrixResult.peakWindow.modelCount > 0) &&
+                          ((cell.dayIndex === matrixResult.peakWindow!.dayIndex &&
+                            cell.hour === matrixResult.peakWindow!.startHour) ||
+                            (cell.dayIndex === peakSecondDay &&
+                              cell.hour === peakSecondHour));
 
                         // Dynamic shading based on metric mode
                         let bgStyle = 'bg-white/[0.02] border-white/[0.04] text-slate-600';
@@ -788,7 +816,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                   </div>
 
                   {/* Inspector Search inside this Slot */}
-                  {selectedCell.models.length > 4 && (
+                  {(selectedCell.models.length > 4 || inspectorSearch.trim().length > 0) && (
                     <div className="relative pt-1">
                       <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-3.5 pointer-events-none" />
                       <input

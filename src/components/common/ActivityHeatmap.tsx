@@ -55,6 +55,7 @@ export const ActivityHeatmap: React.FC<ActivityHeatmapProps> = ({
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      setSyncing(false);
     };
   }, [model.activitySyncedAt, model.id, syncModelActivity]);
 

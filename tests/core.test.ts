@@ -8,10 +8,21 @@ import {
   buildLivePreviewUrl,
   buildModelUrls,
   buildOriginalProfileUrl,
+  cleanExternalVodInput,
+  isLocalVodPath,
+  isMegaVodUrl,
+  normalizeExternalUrl,
+  normalizeMegaEmbedUrl,
   sanitizeUsername,
 } from '../src/utils/sanitizer';
+import { normalizeHotkey } from '../src/utils/hotkeys';
 import { parseImportInput } from '../src/utils/csvImporter';
-import { buildTextSummaryByTier, escapeCsv, exportModelsToCsv } from '../src/utils/exporter';
+import {
+  buildTextSummaryByTier,
+  escapeCsv,
+  exportModelsToCsv,
+  exportModelsToJson,
+} from '../src/utils/exporter';
 import {
   buildFeedPageUrl,
   extractCbexplorerListId,
@@ -41,12 +52,21 @@ import {
 import {
   buildTierOrderMap,
   compareMonitorTierPriority,
+  isPublicShowStatus,
 } from '../src/utils/liveMonitorSort';
 import {
   JsonStorageService,
   createDefaultAppData,
   sanitizeAppData,
 } from '../electron/storage';
+import {
+  isPathInsideRoot,
+} from '../electron/pathSafety';
+import {
+  enforceSnapshotPerModelCap,
+  matchesVaultMediaUrl,
+} from '../electron/snapshotRetention';
+import { evaluateVaultStorageHealth } from '../src/utils/vaultStorageHealth';
 import { ModelRecord } from '../src/types/models';
 import { resequenceTierOrders } from '../src/store/useAppStore';
 
@@ -1164,8 +1184,8 @@ test('v3.0.0 Expected (< 1 hr) smart badge detection and confidence formatting',
   const meta = getUsuallyLiveNowMeta(wedUpcomingModel, localNight);
   assert.equal(meta.isUsuallyLiveNow, true);
   assert.equal(meta.isExpectedSoon, true);
-  assert.equal(meta.badgeText, 'Expected (< 1 hr)');
-  assert.match(meta.label, /Expected \(< 1 hr\)/);
+  assert.equal(meta.badgeText, 'Expected');
+  assert.match(meta.label, /Expected/);
   assert.ok(meta.confidencePct >= 50);
 });
 
@@ -2118,4 +2138,472 @@ test('v4.0 Auto-DVR guardrails, Smart Auto-Thumbnailer timings, and Tray setting
   });
   assert.equal(highDelay.settings.snapshots?.initialDelaySec, 240);
   assert.equal(highDelay.settings.snapshots?.intervalMin, 60);
+});
+
+test('v4.03 snapshot rotation excludes pinned & starred snapshots and External VOD keeps online/local sourceType', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wp-snap-cap-'));
+  try {
+    const mkSnap = async (name: string, ageOffsetMs: number, starred = false) => {
+      const p = path.join(tmpDir, name);
+      await fs.writeFile(p, 'jpgdata');
+      await fs.writeFile(
+        `${p}.meta.json`,
+        JSON.stringify({ id: name, isStarred: starred })
+      );
+      const t = new Date(Date.now() - ageOffsetMs);
+      await fs.utimes(p, t, t);
+      return p;
+    };
+
+    const pinnedPath = await mkSnap('01_pinned.jpg', 50_000, false);
+    await mkSnap('02_starred_old.jpg', 40_000, true);
+    await mkSnap('03_regular_oldest.jpg', 30_000, false);
+    await mkSnap('04_regular_mid.jpg', 20_000, false);
+    await mkSnap('05_regular_newest.jpg', 10_000, false);
+
+    // Cap = 2 regular snapshots: oldest regular (03) must be deleted,
+    // while pinned (01) and starred (02) do NOT count against cap and remain untouched.
+    const pinnedUrl = `local-media://vault?path=${encodeURIComponent(path.resolve(pinnedPath))}`;
+    const deleted = await enforceSnapshotPerModelCap(tmpDir, 2, pinnedUrl);
+    assert.equal(deleted, 1);
+
+    const remaining = (await fs.readdir(tmpDir)).filter((f) => f.endsWith('.jpg')).sort();
+    assert.deepEqual(remaining, [
+      '01_pinned.jpg',
+      '02_starred_old.jpg',
+      '04_regular_mid.jpg',
+      '05_regular_newest.jpg',
+    ]);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // External VOD customLinks preserves online and local file paths across both sanitizers
+  const vodData = {
+    models: [
+      {
+        id: 'm1',
+        username: 'vod_model',
+        tierId: 'inbox',
+        customLinks: [
+          { id: 'v1', label: 'Archive Page', url: 'https://example.com/watch/123' },
+          { id: 'v2', label: 'Local Disk', url: 'E:\\Videos\\vod_model\\show.mp4' },
+        ],
+      },
+    ],
+  };
+  for (const cleaned of [sanitizeAppData(vodData), sanitizeClientAppData(vodData)]) {
+    assert.equal(cleaned.models[0].customLinks.length, 2);
+    assert.equal(cleaned.models[0].customLinks[0].sourceType, 'online');
+    assert.equal(cleaned.models[0].customLinks[1].sourceType, 'local');
+    assert.equal(
+      cleaned.models[0].customLinks[1].url,
+      'E:\\Videos\\vod_model\\show.mp4'
+    );
+  }
+
+  // v4.04: quoted Copy-as-path strings & file:/// URIs resolve cleanly as local paths
+  assert.equal(
+    cleanExternalVodInput('  "D:\\My Clips\\test video.mp4"  '),
+    'D:\\My Clips\\test video.mp4'
+  );
+  assert.equal(
+    cleanExternalVodInput('file:///E:/Cams/clip%20one.mp4'),
+    'E:\\Cams\\clip one.mp4'
+  );
+  assert.equal(isLocalVodPath('"E:\\Cams\\clip.mkv"'), true);
+  assert.equal(isLocalVodPath('file:///D:/test.mp4'), true);
+  assert.equal(isLocalVodPath('https://livecamrips.to/video/16565976'), false);
+});
+
+test('v4.0.5 Home auto-DVR filter helper, chapter metadata shape, and Expected badge', () => {
+  const tiers = [
+    { id: 't1', name: 'VIP', color: '#10b981', hotkey: '1', order: 0, autoDvr: true },
+    { id: 't2', name: 'Regular', color: '#3b82f6', hotkey: '2', order: 1, autoDvr: false },
+  ];
+  const models: ModelRecord[] = [
+    {
+      id: 'm_tier_dvr',
+      username: 'tier_dvr_cam',
+      displayName: 'Tier DVR',
+      originalLink: '',
+      tierId: 't1',
+      order: 0,
+      cbexplorerAdded: false,
+      thumbnail: '',
+      notes: '',
+      tags: [],
+      customLinks: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      autoDvr: false,
+    },
+    {
+      id: 'm_model_dvr',
+      username: 'model_dvr_cam',
+      displayName: 'Model DVR',
+      originalLink: '',
+      tierId: 't2',
+      order: 1,
+      cbexplorerAdded: false,
+      thumbnail: '',
+      notes: '',
+      tags: [],
+      customLinks: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      autoDvr: true,
+    },
+    {
+      id: 'm_no_dvr',
+      username: 'no_dvr_cam',
+      displayName: 'No DVR',
+      originalLink: '',
+      tierId: 't2',
+      order: 2,
+      cbexplorerAdded: false,
+      thumbnail: '',
+      notes: '',
+      tags: [],
+      customLinks: [],
+      createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+      autoDvr: false,
+    },
+  ];
+  const tierDvrMap = new Map(tiers.map((t) => [t.id, Boolean(t.autoDvr)]));
+  const dvrModels = models.filter((m) => Boolean(m.autoDvr || tierDvrMap.get(m.tierId)));
+  assert.deepEqual(
+    dvrModels.map((m) => m.username),
+    ['tier_dvr_cam', 'model_dvr_cam']
+  );
+
+  // Chapters with scene description preserve both title and description
+  const chapter = {
+    id: 'ch_1',
+    offsetSec: 125.4,
+    label: 'Outfit Change',
+    description: 'Switched to red lingerie on bed',
+    kind: 'manual' as const,
+    createdAt: '2026-12-04T02:30:00.000Z',
+  };
+  assert.equal(chapter.label, 'Outfit Change');
+  assert.equal(chapter.description, 'Switched to red lingerie on bed');
+});
+
+test('v4.0.6 evaluateVaultStorageHealth triggers at <=10% warning and <=3% critical headroom', () => {
+  const gb = 1024 ** 3;
+  // 136 GB of 150 GB used -> 14 GB remaining (~9.3% <= 10%)
+  const warnHealth = evaluateVaultStorageHealth({
+    vaultBytesUsed: 136 * gb,
+    freeDiskBytes: 250 * gb,
+    totalDiskBytes: 1000 * gb,
+    dvrSettings: { maxVaultSizeGb: 150, backupWarningPct: 10, backupCriticalPct: 3 },
+  });
+  assert.equal(warnHealth.triggerSource, 'vault_cap');
+  assert.equal(warnHealth.isWarning, true);
+  assert.equal(warnHealth.isCritical, false);
+
+  // Physical disk at 25 GB free of 1000 GB (2.5% <= 3% critical) even when cap is unlimited
+  const critHealth = evaluateVaultStorageHealth({
+    vaultBytesUsed: 200 * gb,
+    freeDiskBytes: 25 * gb,
+    totalDiskBytes: 1000 * gb,
+    dvrSettings: { maxVaultSizeGb: 0, backupWarningPct: 10, backupCriticalPct: 3 },
+  });
+  assert.equal(critHealth.triggerSource, 'disk_free');
+  assert.equal(critHealth.isWarning, true);
+  assert.equal(critHealth.isCritical, true);
+
+  // Sanitized DVR reminder defaults & clamping
+  const sanitized = sanitizeClientAppData({
+    settings: {
+      dvr: {
+        backupReminderEnabled: false,
+        backupWarningPct: 99,
+        backupCriticalPct: -5,
+        backupSnoozeHours: 500,
+      },
+    },
+  });
+  assert.equal(sanitized.settings.dvr?.backupReminderEnabled, false);
+  assert.equal(sanitized.settings.dvr?.backupWarningPct, 50);
+  assert.equal(sanitized.settings.dvr?.backupCriticalPct, 0);
+  assert.equal(sanitized.settings.dvr?.backupSnoozeHours, 168);
+});
+
+test('v4.0.7 critical & high stability regression fixes', async () => {
+  // 1. Inverted warning/critical backup thresholds are clamped and critical always implies warning
+  const gb = 1024 ** 3;
+  const invertedSanitized = sanitizeClientAppData({
+    settings: {
+      dvr: {
+        backupReminderEnabled: true,
+        backupWarningPct: 5,
+        backupCriticalPct: 12,
+      },
+    },
+  });
+  assert.equal(invertedSanitized.settings.dvr?.backupWarningPct, 5);
+  assert.equal(invertedSanitized.settings.dvr?.backupCriticalPct, 5);
+
+  const invertedMainSanitized = sanitizeAppData({
+    settings: {
+      dvr: {
+        backupWarningPct: 4,
+        backupCriticalPct: 15,
+      },
+    },
+  });
+  assert.equal(invertedMainSanitized.settings.dvr?.backupWarningPct, 4);
+  assert.equal(invertedMainSanitized.settings.dvr?.backupCriticalPct, 4);
+
+  const invertedHealth = evaluateVaultStorageHealth({
+    vaultBytesUsed: 144 * gb, // 6 GB left -> 4%
+    freeDiskBytes: 250 * gb,
+    totalDiskBytes: 1000 * gb,
+    dvrSettings: { maxVaultSizeGb: 150, backupWarningPct: 3, backupCriticalPct: 10 },
+  });
+  assert.equal(invertedHealth.criticalPct, 3);
+  assert.equal(invertedHealth.isCritical, false);
+
+  const critWhenBothLow = evaluateVaultStorageHealth({
+    vaultBytesUsed: 147 * gb, // 3 GB left -> 2%
+    freeDiskBytes: 250 * gb,
+    totalDiskBytes: 1000 * gb,
+    dvrSettings: { maxVaultSizeGb: 150, backupWarningPct: 5, backupCriticalPct: 5 },
+  });
+  assert.equal(critWhenBothLow.isCritical, true);
+  assert.equal(critWhenBothLow.isWarning, true);
+
+  // 2. Malformed '%' URIs never throw URIError and Windows path casing matches cleanly
+  assert.equal(matchesVaultMediaUrl('local-media://vault?path=%E0%A4%A', 'C:\\vault\\a.jpg'), false);
+  const samplePath = path.join(os.tmpdir(), 'WatchPulseTest', 'snap_01.jpg');
+  const encodedUrl = `local-media://vault?path=${encodeURIComponent(samplePath)}`;
+  assert.equal(matchesVaultMediaUrl(encodedUrl, samplePath), true);
+
+  // 3. CSV export/import round-trip preserves real Username over Model Name & strips formula quotes
+  const defaults = createDefaultAppData();
+  const baseTime = new Date().toISOString();
+  const roundTripModel: ModelRecord = {
+    id: 'mdl_rt_1',
+    username: 'real_handle_99',
+    displayName: 'Cool Display Name',
+    originalLink: 'https://chaturbate.com/real_handle_99/',
+    tierId: defaults.tiers[0].id,
+    order: 0,
+    cbexplorerAdded: true,
+    thumbnail: '',
+    notes: '- Likes acoustic nights',
+    tags: ['@vip', 'Music'],
+    customLinks: [],
+    createdAt: baseTime,
+    updatedAt: baseTime,
+  };
+  const csvOut = exportModelsToCsv([roundTripModel], defaults.tiers, defaults.inbox);
+  const reimported = parseImportInput(csvOut, []);
+  assert.equal(reimported.candidates.length, 1);
+  assert.equal(reimported.candidates[0].username, 'real_handle_99');
+  assert.equal(reimported.candidates[0].displayName, 'Cool Display Name');
+  assert.equal(reimported.candidates[0].notes, '- Likes acoustic nights');
+  assert.deepEqual(reimported.candidates[0].tags, ['@vip', 'Music']);
+
+  // Leading-whitespace CSV formulas are escaped
+  assert.equal(escapeCsv(' =SUM(1,2)'), "' =SUM(1,2)");
+
+  // Subset JSON export omits trash & redacts authHeader
+  const jsonSubset = JSON.parse(
+    exportModelsToJson(
+      {
+        ...defaults,
+        models: [roundTripModel],
+        trashedModels: [{ ...roundTripModel, id: 'mdl_trash', deletedAt: baseTime }],
+        settings: {
+          ...defaults.settings,
+          liveFeed: { ...defaults.settings.liveFeed, authHeader: 'Bearer secret-token' },
+        },
+      },
+      [roundTripModel]
+    )
+  );
+  assert.equal(jsonSubset.trashedModels.length, 0);
+  assert.equal(jsonSubset.settings.liveFeed.authHeader, '');
+
+  // 4. autoDemoteStaleOfflineModels disables on <=0 and honors recent manual review grace
+  const nowMs = Date.now();
+  const oldIso = new Date(nowMs - 45 * 86400_000).toISOString();
+  const recentReviewIso = new Date(nowMs - 2 * 86400_000).toISOString();
+  const oldOfflineModel: ModelRecord = {
+    ...roundTripModel,
+    id: 'mdl_old',
+    lastSeenLiveAt: oldIso,
+    createdAt: oldIso,
+  };
+  const recentlySortedOfflineModel: ModelRecord = {
+    ...roundTripModel,
+    id: 'mdl_recent_review',
+    username: 'recent_sorted',
+    lastSeenLiveAt: oldIso,
+    createdAt: oldIso,
+    lastReviewedAt: recentReviewIso,
+  };
+  assert.equal(
+    autoDemoteStaleOfflineModels([oldOfflineModel], 0, nowMs).demotedCount,
+    0
+  );
+  const demoted = autoDemoteStaleOfflineModels(
+    [oldOfflineModel, recentlySortedOfflineModel],
+    30,
+    nowMs
+  );
+  assert.equal(demoted.demotedCount, 1);
+  assert.equal(demoted.demotedUsernames[0], 'real_handle_99');
+  assert.equal(
+    demoted.models.find((m) => m.id === 'mdl_recent_review')?.tierId,
+    defaults.tiers[0].id
+  );
+
+  // 5. extractRoomsFromPayload exposes rawCount and normalizeExternalUrl rejects unsafe schemes
+  const feedRes = extractRoomsFromPayload({
+    results: [{ username: 'valid_user' }, { username: '' }],
+  });
+  assert.equal(feedRes.rooms.length, 1);
+  assert.equal(feedRes.rawCount, 2);
+  assert.equal(normalizeExternalUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeExternalUrl('https://mega.nz/file/abc#xyz'), 'https://mega.nz/embed/abc#xyz');
+
+  // 6. getUsuallyLiveNowMeta keeps 00:xx from yesterday's overnight slot when checked at 23:xx
+  const now23 = new Date(2026, 11, 4, 23, 15, 0, 0); // Dec 4 2026 (Fri), 23:15 local
+  const overnightModel: ModelRecord = {
+    ...roundTripModel,
+    presenceHours: {
+      // Earlier Friday 00:xx (belongs to Dec 3 overnight slot — must not be skipped by todayKey)
+      '2026-12-04T00': 60,
+      '2026-12-03T23': 60,
+      // Past 3 Fridays at 23:xx -> 00:xx
+      '2026-11-27T23': 60,
+      '2026-11-28T00': 60,
+      '2026-11-20T23': 60,
+      '2026-11-21T00': 60,
+      '2026-11-13T23': 60,
+      '2026-11-14T00': 60,
+    },
+  };
+  const usualAt23 = getUsuallyLiveNowMeta(overnightModel, now23);
+  assert.equal(usualAt23.isUsuallyLiveNow, true);
+  assert.equal(usualAt23.matchingDaysCount, 4); // Dec 3, Nov 27, Nov 20, Nov 13 all included!
+
+  // Clean up any temp usage verification
+  assert.equal(await enforceSnapshotPerModelCap(path.join(os.tmpdir(), 'nonexistent-wp-dir'), 5), 0);
+});
+
+test('v4.0.7 mega.nz embed normalization & medium/low stability hardening', () => {
+  // 1. Mega.nz URL, legacy #! and <iframe> normalization
+  assert.equal(
+    normalizeMegaEmbedUrl('https://mega.nz/file/abc123#keyXYZ'),
+    'https://mega.nz/embed/abc123#keyXYZ'
+  );
+  assert.equal(
+    normalizeMegaEmbedUrl('<iframe width="640" src="https://mega.nz/embed/abc123#keyXYZ" allowfullscreen></iframe>'),
+    'https://mega.nz/embed/abc123#keyXYZ'
+  );
+  assert.equal(
+    normalizeMegaEmbedUrl('https://mega.nz/#!legId!legKey'),
+    'https://mega.nz/embed/legId#legKey'
+  );
+  assert.equal(
+    cleanExternalVodInput('mega.nz/file/bare1#k2'),
+    'https://mega.nz/embed/bare1#k2'
+  );
+  assert.equal(isMegaVodUrl('https://mega.nz/embed/abc123#keyXYZ'), true);
+  assert.equal(isMegaVodUrl('https://chaturbate.com/alice/'), false);
+
+  // 2. isPublicShowStatus rejects offline/password/unknown buckets
+  assert.equal(isPublicShowStatus('public'), true);
+  assert.equal(isPublicShowStatus('free'), true);
+  assert.equal(isPublicShowStatus(''), true);
+  assert.equal(isPublicShowStatus('offline'), false);
+  assert.equal(isPublicShowStatus('password'), false);
+  assert.equal(isPublicShowStatus('private'), false);
+
+  // 3. normalizeHotkey checks RESERVED_DECK_KEYS before 1-char truncation
+  assert.equal(normalizeHotkey('Escape'), '');
+  assert.equal(normalizeHotkey('Backspace'), '');
+  assert.equal(normalizeHotkey('Space'), '');
+  assert.equal(normalizeHotkey('a'), 'A');
+
+  // 4. resolveMediaSrc & cleanExternalVodInput safe decoding + POSIX paths
+  assert.equal(resolveMediaSrc('file:///%bad'), 'local-media://local?path=%2F%25bad');
+  assert.equal(
+    cleanExternalVodInput('file:///home/user/video.mp4'),
+    '/home/user/video.mp4'
+  );
+  assert.equal(
+    resolveMediaSrc('file://localhost/C:/media/pic.jpg'),
+    'local-media://local?path=C%3A%2Fmedia%2Fpic.jpg'
+  );
+
+  // 5. createModelReviewStatusHelper honors per-tier reviewSpreadDays
+  const defaults = createDefaultAppData();
+  const baseTier = { ...defaults.tiers[0], id: 'tier_spread', reviewCadenceDays: 7, reviewSpreadDays: 5 };
+  const dummyModels: ModelRecord[] = Array.from({ length: 10 }, (_, idx) => ({
+    id: `m_${idx}`,
+    username: `user_${idx}`,
+    displayName: `User ${idx}`,
+    originalLink: `https://chaturbate.com/user_${idx}/`,
+    tierId: 'tier_spread',
+    order: idx,
+    cbexplorerAdded: false,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    lastReviewedAt: '2026-01-01T00:00:00.000Z',
+  }));
+  const reviewHelper = createModelReviewStatusHelper(
+    dummyModels,
+    [baseTier],
+    7,
+    30,
+    Date.now(),
+    1 // global spread = 1, tier override = 5
+  );
+  const spreadValues = new Set(dummyModels.map((m) => reviewHelper.getStatus(m).spreadOffsetDays));
+  assert.equal(spreadValues.size, 5);
+
+  // 6. Empty schedule matrix preserves Fri 21:00 / Sat defaults and rejects NaN mins
+  const emptyMatrix = computeWatchlistScheduleMatrix(
+    [{ ...dummyModels[0], presenceHours: { '2026-12-01T10': Number.NaN } }],
+    new Set(['tier_spread'])
+  );
+  assert.equal(emptyMatrix.peakWindow.dayIndex, 4);
+  assert.equal(emptyMatrix.peakWindow.startHour, 21);
+  assert.equal(emptyMatrix.mostActiveDay.dayIndex, 5);
+
+  // 7. sanitizeClientAppData resets orphaned deckSourceFilter, targetTierIds, and javascript: templates
+  const sanitized = sanitizeClientAppData({
+    ...defaults,
+    settings: {
+      ...defaults.settings,
+      deckSourceFilter: 'deleted_tier_xyz',
+      urlTemplates: {
+        ...defaults.settings.urlTemplates,
+        cbhours: 'javascript:alert(1)',
+      },
+      snapshots: {
+        ...defaults.settings.snapshots,
+        targetTierIds: ['tier_priority_1', 'deleted_tier_xyz'],
+      },
+    },
+  });
+  assert.equal(sanitized.settings.deckSourceFilter, 'inbox');
+  assert.ok(sanitized.settings.urlTemplates.cbhours.startsWith('https://'));
+  assert.deepEqual(sanitized.settings.snapshots?.targetTierIds, ['tier_priority_1']);
+
+  // 8. isPathInsideRoot allows ..foo valid names while blocking traversal
+  const rootDir = path.join(os.tmpdir(), 'wp_root_check');
+  assert.equal(isPathInsideRoot(path.join(rootDir, '..valid_folder', 'clip.mp4'), rootDir), true);
+  assert.equal(isPathInsideRoot(path.join(rootDir, '..', 'escape.mp4'), rootDir), false);
 });

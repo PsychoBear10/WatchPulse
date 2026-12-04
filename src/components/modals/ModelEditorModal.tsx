@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Film,
   FolderOpen,
+  Globe,
   HardDrive,
   Link2,
   Lock,
@@ -27,6 +28,8 @@ import { formatRelativeAge, getModelReviewStatus } from '../../utils/review';
 import {
   buildModelUrls,
   buildOriginalProfileUrl,
+  cleanExternalVodInput,
+  isLocalVodPath,
   normalizeExternalUrl,
   sanitizeUsername,
 } from '../../utils/sanitizer';
@@ -63,6 +66,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     liveRoomsByUsername,
     activeRecordingsByUsername,
     updateModel,
+    toggleModelAutoDvr,
     notify,
   } = useAppStore();
 
@@ -85,8 +89,20 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   const [avgHoursPerDay, setAvgHoursPerDay] = useState('');
   const [usualSchedule, setUsualSchedule] = useState('');
 
+  const initializedModelIdRef = useRef<string | null>(null);
+  const sessionPickedThumbsRef = useRef<string[]>([]);
+
   useEffect(() => {
-    if (!model) return;
+    if (!model) {
+      initializedModelIdRef.current = null;
+      sessionPickedThumbsRef.current = [];
+      return;
+    }
+    if (initializedModelIdRef.current === model.id) {
+      return;
+    }
+    initializedModelIdRef.current = model.id;
+    sessionPickedThumbsRef.current = [];
     setUsername(model.username);
     setDisplayName(model.displayName);
     setOriginalLink(model.originalLink?.trim() || buildOriginalProfileUrl(model.username));
@@ -124,6 +140,10 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     () => [...data.tiers].sort((a, b) => a.order - b.order),
     [data.tiers]
   );
+
+  const activeTierForPreview = useMemo(() => {
+    return data.tiers.find((t) => t.id === tierId);
+  }, [data.tiers, tierId]);
 
   const caseTelemetry = useMemo(() => {
     if (!model) return null;
@@ -193,13 +213,20 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   const handleBrowseImage = async () => {
     const res = await desktopBridge.openImageFile();
     if (!res.canceled && res.mediaUrl) {
+      sessionPickedThumbsRef.current.push(res.mediaUrl);
       setThumbnail(res.mediaUrl);
     }
   };
 
   const handleAddLink = () => {
-    const clean = normalizeExternalUrl(newLinkUrl);
+    const cleanedInput = cleanExternalVodInput(newLinkUrl);
+    if (!cleanedInput) return;
+    const isLocal = isLocalVodPath(cleanedInput);
+    const clean = isLocal ? cleanedInput : normalizeExternalUrl(cleanedInput);
     if (!clean) return;
+    if (isLocal && desktopBridge.isElectron()) {
+      void desktopBridge.registerExternalVodLocalPath(clean);
+    }
     setCustomLinks((prev) => [
       ...prev,
       {
@@ -207,16 +234,73 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
           typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
             ? `lnk_${crypto.randomUUID().slice(0, 8)}`
             : `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        label: newLinkLabel.trim() || 'Recording',
+        label:
+          newLinkLabel.trim() || (isLocal ? 'Local Video' : 'External VOD'),
         url: clean,
+        sourceType: isLocal ? 'local' : 'online',
       },
     ]);
     setNewLinkLabel('');
     setNewLinkUrl('');
   };
 
+  const handlePickLocalVod = async () => {
+    const picked = await desktopBridge.pickExternalVodFile();
+    if (picked.canceled || !picked.filePath) return;
+    setCustomLinks((prev) => [
+      ...prev,
+      {
+        id:
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? `lnk_${crypto.randomUUID().slice(0, 8)}`
+            : `lnk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        label:
+          newLinkLabel.trim() ||
+          picked.fileName?.replace(/\.[a-z0-9]+$/i, '') ||
+          'Local Video',
+        url: picked.filePath!,
+        sourceType: 'local',
+      },
+    ]);
+    setNewLinkLabel('');
+    setNewLinkUrl('');
+  };
+
+  const handleCancel = () => {
+    const savedThumb = model.thumbnail;
+    for (const picked of sessionPickedThumbsRef.current) {
+      if (picked && picked !== savedThumb) {
+        void desktopBridge.deleteThumbnail(picked);
+      }
+    }
+    sessionPickedThumbsRef.current = [];
+    onClose();
+  };
+
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanNextUsername = sanitizeUsername(username);
+    if (!cleanNextUsername) {
+      notify('Username cannot be empty or invalid.', 'error');
+      return;
+    }
+    const cleanedLinks: CustomLink[] = [];
+    for (const lnk of customLinks) {
+      if (!lnk.url.trim()) continue;
+      const cleanedUrl = cleanExternalVodInput(lnk.url);
+      const isLocal = isLocalVodPath(cleanedUrl);
+      const finalUrl = isLocal ? cleanedUrl : normalizeExternalUrl(cleanedUrl);
+      if (!finalUrl) {
+        notify(`Invalid External VOD link: ${lnk.url.trim()}`, 'warning');
+        return;
+      }
+      cleanedLinks.push({
+        ...lnk,
+        url: finalUrl,
+        sourceType: isLocal ? 'local' : 'online',
+      });
+    }
+
     const parsedMonthly = Number.parseFloat(monthlyHours);
     const parsedDaily = Number.parseFloat(avgHoursPerDay);
     const hasManualStats =
@@ -224,20 +308,21 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       Number.isFinite(parsedDaily) ||
       usualSchedule.trim().length > 0;
 
+    const finalThumb = thumbnail.trim();
     const result = updateModel(
       model.id,
       {
-        username: cleanPreviewUsername,
+        username: cleanNextUsername,
         displayName: displayName.trim(),
-        originalLink: originalLink.trim() || buildOriginalProfileUrl(cleanPreviewUsername),
+        originalLink: originalLink.trim() || buildOriginalProfileUrl(cleanNextUsername),
         tierId,
         cbexplorerAdded,
         autoDvr,
         thumbnailPinned,
-        thumbnail: thumbnail.trim(),
+        thumbnail: finalThumb,
         notes,
         tags,
-        customLinks,
+        customLinks: cleanedLinks,
         manualActivityStats: hasManualStats
           ? {
               monthlyHours: Number.isFinite(parsedMonthly)
@@ -258,20 +343,27 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       return;
     }
 
-    notify(`Saved changes to ${cleanPreviewUsername}`, 'success');
+    for (const picked of sessionPickedThumbsRef.current) {
+      if (picked && picked !== finalThumb && picked !== model.thumbnail) {
+        void desktopBridge.deleteThumbnail(picked);
+      }
+    }
+    sessionPickedThumbsRef.current = [];
+
+    notify(`Saved changes to ${cleanNextUsername}`, 'success');
     onClose();
   };
 
   const handleDelete = () => {
     const target = model;
-    onClose();
+    handleCancel();
     onRequestDelete([target]);
   };
 
   return (
     <ModalShell
       open={Boolean(model)}
-      onClose={onClose}
+      onClose={handleCancel}
       title={`Model Case File — ${model.displayName || model.username}`}
       subtitle={`@${cleanPreviewUsername} · ${caseTelemetry?.currentTier?.name ?? data.inbox.name}`}
       maxWidthClass="max-w-4xl"
@@ -365,29 +457,45 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => setAutoDvr((v) => !v)}
-              title="Automatically record this model with Audio + Video -> MP4 whenever Public Live"
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
-                autoDvr || caseTelemetry?.tierAutoDvr
-                  ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
-                  : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
-              }`}
-            >
-              <Radio
-                className={`w-3.5 h-3.5 ${
-                  autoDvr || caseTelemetry?.tierAutoDvr ? 'text-rose-400 animate-pulse' : ''
-                }`}
-              />
-              <span>
-                {autoDvr
-                  ? 'Auto-DVR ON'
-                  : caseTelemetry?.tierAutoDvr
-                    ? 'Tier Auto-DVR'
-                    : 'Auto-DVR Off'}
-              </span>
-            </button>
+            {(() => {
+              const tierDvrActive = Boolean(activeTierForPreview?.autoDvr);
+              const effectiveDvr = Boolean(autoDvr || tierDvrActive);
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextVal = !autoDvr;
+                    setAutoDvr(nextVal);
+                    toggleModelAutoDvr(model.id);
+                  }}
+                  title={
+                    autoDvr
+                      ? 'Model Auto-DVR is ON (synced immediately). Click to turn off.'
+                      : tierDvrActive
+                        ? `Inherited via Tier "${activeTierForPreview?.name}" Auto-DVR (recording automatically when live). Click to also pin model-level Auto-DVR.`
+                        : 'Enable Auto-DVR for this model (records Audio + Video -> MP4 when Public Live)'
+                  }
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
+                    effectiveDvr
+                      ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                      : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Radio
+                    className={`w-3.5 h-3.5 ${
+                      effectiveDvr ? 'text-rose-400 animate-pulse' : ''
+                    }`}
+                  />
+                  <span>
+                    {autoDvr
+                      ? 'Auto-DVR ON'
+                      : tierDvrActive
+                        ? 'Tier Auto-DVR'
+                        : 'Auto-DVR Off'}
+                  </span>
+                </button>
+              );
+            })()}
 
             <CbexplorerToggle
               checked={cbexplorerAdded}
@@ -406,14 +514,17 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                   <Activity className="w-3.5 h-3.5" /> Activity Intelligence
                 </span>
                 {caseTelemetry.usuallyMeta.isUsuallyLiveNow && (
-                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-sky-500/20 text-sky-200 border border-sky-400/40">
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-950/85 text-indigo-200 border border-indigo-400/55">
                     Usually Now ({caseTelemetry.usuallyMeta.confidencePct}%)
                   </span>
                 )}
                 {!caseTelemetry.usuallyMeta.isUsuallyLiveNow &&
                   caseTelemetry.usuallyMeta.isExpectedSoon && (
-                    <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/40">
-                      Expected &lt;1h
+                    <span
+                      title="Expected live within ~1 hr based on 30d schedule"
+                      className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-cyan-950/85 text-cyan-200 border border-cyan-400/55"
+                    >
+                      Expected
                     </span>
                   )}
               </div>
@@ -431,7 +542,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                   </div>
                 </div>
                 <div className="p-2 rounded-lg bg-white/[0.03] border border-white/[0.05]">
-                  <div className="text-[10px] text-slate-400">Avg / Active Day</div>
+                  <div className="text-[10px] text-slate-400">Avg / Day (30d)</div>
                   <div className="font-mono font-semibold text-white">
                     {caseTelemetry.activitySummary.trackedAvgHoursPerDay.toFixed(1)}h
                   </div>
@@ -452,7 +563,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                   <Clock className="w-3.5 h-3.5" /> Lifecycle &amp; Retention
                 </span>
                 {caseTelemetry.reviewStatus.isDueForReview && (
-                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/40">
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-orange-950/85 text-orange-200 border border-orange-400/50">
                     Review Due
                   </span>
                 )}
@@ -579,7 +690,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                   className="w-full py-2 px-3 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-md flex items-center justify-center gap-1.5 transition-colors"
                 >
                   <Film className="w-3.5 h-3.5" />
-                  <span>Open Model Media Vault</span>
+                  <span>Media Vault</span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               )}
@@ -622,7 +733,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
             <select
               value={tierId}
               onChange={(e) => setTierId(e.target.value)}
-              className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-3 py-2 text-xs text-slate-100"
+              className="studio-input text-xs"
             >
               <option value="inbox">{data.inbox.name}</option>
               {sortedTiers.map((t) => (
@@ -787,88 +898,141 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
           />
         </div>
 
-        {/* Custom Recording Links */}
+        {/* External VOD (Online Links & Local Computer Paths) */}
         <div className="space-y-2">
           <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
             <Link2 className="w-3.5 h-3.5" />
-            Custom Recording Links ({customLinks.length})
+            External VOD ({customLinks.length})
           </label>
 
-          {customLinks.map((lnk, idx) => (
-            <div key={lnk.id} className="grid grid-cols-12 gap-2 items-center">
-              <input
-                type="text"
-                value={lnk.label}
-                onChange={(e) =>
-                  setCustomLinks((prev) =>
-                    prev.map((item, i) =>
-                      i === idx ? { ...item, label: e.target.value } : item
+          {customLinks.map((lnk, idx) => {
+            const isLocal =
+              lnk.sourceType === 'local' || isLocalVodPath(lnk.url);
+            return (
+              <div key={lnk.id} className="grid grid-cols-12 gap-2 items-center">
+                <input
+                  type="text"
+                  value={lnk.label}
+                  onChange={(e) =>
+                    setCustomLinks((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, label: e.target.value } : item
+                      )
                     )
-                  )
-                }
-                placeholder="Label"
-                className="col-span-4 studio-input text-xs py-1.5"
-              />
-              <input
-                type="text"
-                value={lnk.url}
-                onChange={(e) =>
-                  setCustomLinks((prev) =>
-                    prev.map((item, i) =>
-                      i === idx ? { ...item, url: e.target.value } : item
-                    )
-                  )
-                }
-                placeholder="https://..."
-                className="col-span-6 studio-input text-xs py-1.5"
-              />
-              <div className="col-span-2 flex items-center justify-end gap-1">
-                <button
-                  type="button"
-                  onClick={() => void desktopBridge.openExternal(normalizeExternalUrl(lnk.url))}
-                  title="Open link"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setCustomLinks((prev) => prev.filter((item) => item.id !== lnk.id))
                   }
-                  title="Delete link"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                  placeholder="Label"
+                  className="col-span-3 studio-input text-xs py-1.5"
+                />
+                <div className="col-span-7 flex items-center gap-1.5">
+                  <span
+                    title={isLocal ? 'Local File' : 'Online Link'}
+                    className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase border shrink-0 inline-flex items-center gap-1 ${
+                      isLocal
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                        : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                    }`}
+                  >
+                    {isLocal ? (
+                      <HardDrive className="w-2.5 h-2.5" />
+                    ) : (
+                      <Globe className="w-2.5 h-2.5" />
+                    )}
+                    {isLocal ? 'Local' : 'Web'}
+                  </span>
+                  <input
+                    type="text"
+                    value={lnk.url}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setCustomLinks((prev) =>
+                        prev.map((item, i) =>
+                          i === idx
+                            ? {
+                                ...item,
+                                url: val,
+                                sourceType: isLocalVodPath(val)
+                                  ? 'local'
+                                  : 'online',
+                              }
+                            : item
+                        )
+                      );
+                    }}
+                    placeholder="https://... or C:\Videos\..."
+                    className="studio-input text-xs py-1.5"
+                  />
+                </div>
+                <div className="col-span-2 flex items-center justify-end gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      isLocal
+                        ? void desktopBridge.revealExternalFile(lnk.url)
+                        : void desktopBridge.openExternal(
+                            normalizeExternalUrl(lnk.url)
+                          )
+                    }
+                    title={isLocal ? 'Reveal in Explorer' : 'Open link'}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10"
+                  >
+                    {isLocal ? (
+                      <FolderOpen className="w-3.5 h-3.5" />
+                    ) : (
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomLinks((prev) =>
+                        prev.filter((item) => item.id !== lnk.id)
+                      )
+                    }
+                    title="Delete link"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <input
               type="text"
               value={newLinkLabel}
               onChange={(e) => setNewLinkLabel(e.target.value)}
-              placeholder="Label (e.g. VOD Mirror)"
-              className="w-40 studio-input text-xs py-1.5"
+              placeholder="Label (optional)"
+              className="w-36 studio-input text-xs py-1.5"
             />
             <input
               type="text"
               value={newLinkUrl}
               onChange={(e) => setNewLinkUrl(e.target.value)}
-              placeholder="https://..."
-              className="flex-1 studio-input text-xs py-1.5"
+              placeholder="Online link (https://...) or local file path"
+              className="flex-1 min-w-[180px] studio-input text-xs py-1.5"
             />
             <button
               type="button"
               onClick={handleAddLink}
               disabled={!newLinkUrl.trim()}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200 disabled:opacity-40"
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200 disabled:opacity-40"
             >
               <Plus className="w-3.5 h-3.5" />
               Add
             </button>
+            {desktopBridge.isElectron() && (
+              <button
+                type="button"
+                onClick={() => void handlePickLocalVod()}
+                title="Attach local video file from computer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-200"
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Local File
+              </button>
+            )}
           </div>
         </div>
       </form>

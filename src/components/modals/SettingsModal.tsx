@@ -1,10 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   Camera,
   CheckCircle2,
   CircleDot,
-  Code2,
   Film,
   FolderOpen,
   HardDrive,
@@ -20,7 +19,6 @@ import {
   SlidersHorizontal,
   Sparkles,
   Sun,
-  Wrench,
 } from 'lucide-react';
 import {
   DEFAULT_DVR_SETTINGS,
@@ -31,18 +29,120 @@ import {
   desktopBridge,
 } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
-import { AppData, DvrDiskCapPolicy, DvrQualityCap, LiveFetchResult, SnapshotScope } from '../../types/models';
+import { AppData, DvrDiskCapPolicy, DvrQualityCap, FfmpegStatus, LiveFetchResult, SnapshotScope } from '../../types/models';
 import { buildFeedPageUrl, extractRoomsFromPayload } from '../../utils/liveFeed';
 import { ModalShell } from '../common/ModalShell';
 import { TierPlaylistManagerPanel } from '../common/TierPlaylistManagerPanel';
 
-export type SettingsTab = 'general' | 'playlists' | 'live' | 'dvr' | 'templates' | 'advanced';
+export type SettingsTab = 'general' | 'playlists' | 'live' | 'dvr' | 'templates';
 
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   initialTab?: SettingsTab;
 }
+
+const DraftNumberInput: React.FC<{
+  value: number;
+  min: number;
+  max: number;
+  fallback: number;
+  onCommit: (next: number) => void;
+  className?: string;
+}> = ({ value, min, max, fallback, onCommit, className }) => {
+  const [draft, setDraft] = React.useState(String(value));
+  const focusedRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(String(value));
+    }
+  }, [value]);
+
+  const commit = () => {
+    const parsed = Number.parseInt(draft.trim(), 10);
+    const next = Number.isFinite(parsed)
+      ? Math.min(max, Math.max(min, parsed))
+      : fallback;
+    setDraft(String(next));
+    if (next !== value) {
+      onCommit(next);
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      value={draft}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          (e.currentTarget as HTMLInputElement).blur();
+        }
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        commit();
+      }}
+      className={className}
+    />
+  );
+};
+
+const DraftTextInput: React.FC<{
+  value: string;
+  type?: string;
+  placeholder?: string;
+  onCommit: (next: string) => void;
+  className?: string;
+}> = ({ value, type = 'text', placeholder, onCommit, className }) => {
+  const [draft, setDraft] = React.useState(value);
+  const focusedRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(value);
+    }
+  }, [value]);
+
+  const commit = () => {
+    const trimmed = draft.trim();
+    if (trimmed !== value) {
+      onCommit(trimmed);
+    } else {
+      setDraft(trimmed);
+    }
+  };
+
+  return (
+    <input
+      type={type}
+      value={draft}
+      placeholder={placeholder}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          (e.currentTarget as HTMLInputElement).blur();
+        }
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        commit();
+      }}
+      className={className}
+    />
+  );
+};
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
@@ -55,9 +155,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     updateSettings,
     restoreBackupData,
     loadDemoModels,
-    resanitizeAllUsernames,
-    resetReviewTimestamps,
-    clearLiveCache,
     refreshLiveFeed,
     dvrStatus,
     notify,
@@ -80,33 +177,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     (LiveFetchResult & { parsedCount?: number; testedUrl?: string }) | null
   >(null);
 
-  const [jsonScope, setJsonScope] = useState<'settings' | 'full'>('settings');
-  const [jsonDraft, setJsonDraft] = useState('');
-  const [jsonError, setJsonError] = useState('');
   const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
-
-  const latestDataRef = useRef(data);
-  latestDataRef.current = data;
+  const [scannedFfmpeg, setScannedFfmpeg] = useState<FfmpegStatus | null>(null);
+  const effectiveFfmpeg = scannedFfmpeg ?? dvrStatus?.ffmpeg;
 
   useEffect(() => {
     if (open) {
       setTab(initialTab);
       setFeedTestResult(null);
+      setScannedFfmpeg(null);
     }
   }, [open, initialTab]);
-
-  useEffect(() => {
-    if (!open) return;
-    const snapshot = latestDataRef.current;
-    setJsonError('');
-    setJsonDraft(
-      JSON.stringify(
-        jsonScope === 'settings' ? snapshot.settings : snapshot,
-        null,
-        2
-      )
-    );
-  }, [jsonScope, open, tab]);
 
   const handleRestoreJson = async () => {
     const res = await desktopBridge.openJsonBackup();
@@ -140,38 +221,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setTestingFeed(false);
   };
 
-  const handleApplyRawJson = () => {
-    setJsonError('');
-    try {
-      const parsed = JSON.parse(jsonDraft) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        setJsonError('JSON root must be an object.');
-        return;
-      }
-      if (jsonScope === 'settings') {
-        updateSettings(parsed as Partial<AppData['settings']>);
-        notify('Updated internal settings from JSON.', 'success');
-      } else {
-        const candidate = parsed as AppData;
-        if (
-          !Array.isArray(candidate.tiers) ||
-          !Array.isArray(candidate.models) ||
-          !candidate.inbox
-        ) {
-          setJsonError(
-            'Full AppData JSON must include inbox, tiers[], and models[].'
-          );
-          return;
-        }
-        restoreBackupData(candidate);
-      }
-    } catch (err) {
-      setJsonError(
-        err instanceof Error ? err.message : 'Invalid JSON syntax.'
-      );
-    }
-  };
-
   const tabButton = (id: SettingsTab, label: string, icon: React.ReactNode) => (
     <button
       key={id}
@@ -193,7 +242,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       open={open}
       onClose={onClose}
       title="Settings & Under-the-Hood Config"
-      subtitle={`WatchPulse v${appInfo?.version ?? '4.0.1'}`}
+      subtitle={`WatchPulse v${appInfo?.version ?? '4.0.7'}`}
       maxWidthClass="max-w-4xl"
       heightClass="h-[84vh] min-h-[580px] max-h-[820px]"
       disableEscapeClose={tab === 'playlists' && isRecordingHotkey}
@@ -215,7 +264,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tabButton('live', 'Live Monitor & Re-Sort', <Radio className="w-3.5 h-3.5" />)}
           {tabButton('dvr', 'Auto-DVR & Vault', <Film className="w-3.5 h-3.5" />)}
           {tabButton('templates', 'URL Templates', <Link2 className="w-3.5 h-3.5" />)}
-          {tabButton('advanced', 'Under the Hood', <Wrench className="w-3.5 h-3.5" />)}
         </div>
 
         {tab === 'playlists' && (
@@ -514,19 +562,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
                     Default Review Cadence (Days, 0 = off)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={0}
                     max={365}
+                    fallback={0}
                     value={data.settings.defaultReviewCadenceDays}
-                    onChange={(e) =>
-                      updateSettings({
-                        defaultReviewCadenceDays: Math.max(
-                          0,
-                          Number.parseInt(e.target.value, 10) || 0
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateSettings({ defaultReviewCadenceDays: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -535,19 +576,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
                     Cadence Random Spread (Days)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={0}
                     max={60}
+                    fallback={0}
                     value={data.settings.reviewSpreadDays ?? 7}
-                    onChange={(e) =>
-                      updateSettings({
-                        reviewSpreadDays: Math.max(
-                          0,
-                          Number.parseInt(e.target.value, 10) || 0
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateSettings({ reviewSpreadDays: val })}
                     className="studio-input text-xs"
                   />
                   <p className="text-[10px] text-slate-500 mt-1">
@@ -559,19 +593,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
                     Stale Offline Threshold (Days)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={0}
                     max={365}
+                    fallback={0}
                     value={data.settings.staleOfflineDays}
-                    onChange={(e) =>
-                      updateSettings({
-                        staleOfflineDays: Math.max(
-                          0,
-                          Number.parseInt(e.target.value, 10) || 0
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateSettings({ staleOfflineDays: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -580,19 +607,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
                     Recycling Bin Retention (Days)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={1}
                     max={365}
+                    fallback={45}
                     value={data.settings.trashRetentionDays}
-                    onChange={(e) =>
-                      updateSettings({
-                        trashRetentionDays: Math.max(
-                          1,
-                          Number.parseInt(e.target.value, 10) || 45
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateSettings({ trashRetentionDays: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -626,7 +646,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[#0C0F16] border border-white/10 text-xs text-slate-200 cursor-pointer">
+                <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white/[0.04] border border-white/10 text-xs text-slate-200 cursor-pointer">
                   <span>Enable Live Monitor Polling</span>
                   <input
                     type="checkbox"
@@ -643,7 +663,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </label>
 
-                <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-[#0C0F16] border border-white/10 text-xs text-slate-200 cursor-pointer">
+                <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white/[0.04] border border-white/10 text-xs text-slate-200 cursor-pointer">
                   <span>Auto-Refresh Snapshots on Timer</span>
                   <input
                     type="checkbox"
@@ -686,19 +706,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
                     Refresh Interval (Seconds, min 10)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={10}
                     max={600}
+                    fallback={30}
                     value={data.settings.liveFeed.refreshIntervalSec}
-                    onChange={(e) =>
+                    onCommit={(val) =>
                       updateSettings({
                         liveFeed: {
                           ...data.settings.liveFeed,
-                          refreshIntervalSec: Math.max(
-                            10,
-                            Number.parseInt(e.target.value, 10) || 30
-                          ),
+                          refreshIntervalSec: val,
                         },
                       })
                     }
@@ -710,19 +727,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] font-medium text-slate-400 mb-1">
                     Max Pages per Poll (500/page, up to 25)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={1}
                     max={25}
+                    fallback={1}
                     value={data.settings.liveFeed.maxPages}
-                    onChange={(e) =>
+                    onCommit={(val) =>
                       updateSettings({
                         liveFeed: {
                           ...data.settings.liveFeed,
-                          maxPages: Math.min(
-                            25,
-                            Math.max(1, Number.parseInt(e.target.value, 10) || 1)
-                          ),
+                          maxPages: val,
                         },
                       })
                     }
@@ -772,33 +786,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       Affiliate API
                     </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        updateSettings({
-                          liveFeed: {
-                            ...data.settings.liveFeed,
-                            endpointTemplate:
-                              'https://cbexplorer.com/cbexplorer_users_online_v3.json',
-                            maxPages: 1,
-                          },
-                        })
-                      }
-                      className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/10 border border-white/10 text-slate-300 transition-colors"
-                      title="CBExplorer public room list"
-                    >
-                      CBExplorer
-                    </button>
                   </div>
                 </div>
-                <input
-                  type="text"
+                <DraftTextInput
                   value={data.settings.liveFeed.endpointTemplate}
-                  onChange={(e) =>
+                  onCommit={(val) =>
                     updateSettings({
                       liveFeed: {
                         ...data.settings.liveFeed,
-                        endpointTemplate: e.target.value,
+                        endpointTemplate: val,
                       },
                     })
                   }
@@ -810,14 +806,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="block text-[11px] font-medium text-slate-400 mb-1">
                   Authorization Header (optional — e.g. Bearer token for Statbate Plus / custom feed)
                 </label>
-                <input
+                <DraftTextInput
                   type="password"
                   value={data.settings.liveFeed.authHeader ?? ''}
-                  onChange={(e) =>
+                  onCommit={(val) =>
                     updateSettings({
                       liveFeed: {
                         ...data.settings.liveFeed,
-                        authHeader: e.target.value,
+                        authHeader: val,
                       },
                     })
                   }
@@ -892,9 +888,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     Vault Storage Folder &amp; MP4 Engine
                   </h3>
                 </div>
-                {dvrStatus?.ffmpeg.available ? (
+                {effectiveFfmpeg?.available ? (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                    <CheckCircle2 className="w-3 h-3" /> FFmpeg Ready ({dvrStatus.ffmpeg.version?.slice(0, 14)})
+                    <CheckCircle2 className="w-3 h-3" /> FFmpeg Ready ({effectiveFfmpeg.version?.slice(0, 14)})
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
@@ -908,10 +904,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   Custom Vault Destination Folder (Recordings .mp4 + Snapshots + Storyboards)
                 </label>
                 <div className="flex gap-2">
-                  <input
-                    type="text"
+                  <DraftTextInput
                     value={dvrCfg.vaultFolder}
-                    onChange={(e) => updateDvr({ vaultFolder: e.target.value })}
+                    onCommit={(val) => updateDvr({ vaultFolder: val })}
                     placeholder={
                       appInfo?.defaultVaultPath || 'Default: Videos\\WatchPulse Vault'
                     }
@@ -950,6 +945,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="button"
                     onClick={async () => {
                       const status = await desktopBridge.detectFfmpeg(dvrCfg.ffmpegPath);
+                      setScannedFfmpeg(status);
                       notify(
                         status.available
                           ? `Detected FFmpeg (${status.version})`
@@ -966,14 +962,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onClick={async () => {
                       const picked = await desktopBridge.pickFfmpegBinary();
                       if (!picked.canceled && picked.filePath) {
-                        updateDvr({ ffmpegPath: picked.filePath });
                         const status = await desktopBridge.detectFfmpeg(picked.filePath);
-                        notify(
-                          status.available
-                            ? `Configured FFmpeg: ${status.version}`
-                            : 'Selected file is not a working ffmpeg binary.',
-                          status.available ? 'success' : 'error'
-                        );
+                        setScannedFfmpeg(status);
+                        if (status.available) {
+                          updateDvr({ ffmpegPath: picked.filePath });
+                          notify(`Configured FFmpeg: ${status.version}`, 'success');
+                        } else {
+                          notify('Selected file is not a working ffmpeg binary.', 'error');
+                        }
                       }
                     }}
                     className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
@@ -1022,7 +1018,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) =>
                       updateDvr({ qualityCap: e.target.value as DvrQualityCap })
                     }
-                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                    className="studio-input text-xs"
                   >
                     <option value="source">Source / Best Available</option>
                     <option value="1080p">1080p Max (Recommended)</option>
@@ -1035,19 +1031,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] text-slate-400 mb-1">
                     Max Simultaneous Recordings
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={1}
                     max={10}
+                    fallback={3}
                     value={dvrCfg.maxConcurrentRecordings}
-                    onChange={(e) =>
-                      updateDvr({
-                        maxConcurrentRecordings: Math.min(
-                          10,
-                          Math.max(1, Number.parseInt(e.target.value || '3', 10) || 3)
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateDvr({ maxConcurrentRecordings: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -1063,7 +1052,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         splitSegmentMinutes: Number.parseInt(e.target.value, 10) || 0,
                       })
                     }
-                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                    className="studio-input text-xs"
                   >
                     <option value={0}>Single File (No Split)</option>
                     <option value={30}>Every 30 Minutes</option>
@@ -1076,19 +1065,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] text-slate-400 mb-1">
                     Max Vault Storage Cap (GB, 0 = Unlimited)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={0}
                     max={10000}
+                    fallback={0}
                     value={dvrCfg.maxVaultSizeGb}
-                    onChange={(e) =>
-                      updateDvr({
-                        maxVaultSizeGb: Math.max(
-                          0,
-                          Number.parseInt(e.target.value || '0', 10) || 0
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateDvr({ maxVaultSizeGb: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -1097,19 +1079,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] text-slate-400 mb-1">
                     Min Free Disk Space Safety Floor (GB)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={2}
                     max={1000}
+                    fallback={15}
                     value={dvrCfg.minFreeDiskSpaceGb}
-                    onChange={(e) =>
-                      updateDvr({
-                        minFreeDiskSpaceGb: Math.max(
-                          2,
-                          Number.parseInt(e.target.value || '15', 10) || 15
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateDvr({ minFreeDiskSpaceGb: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -1123,7 +1098,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) =>
                       updateDvr({ diskCapPolicy: e.target.value as DvrDiskCapPolicy })
                     }
-                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                    className="studio-input text-xs"
                   >
                     <option value="stop">Stop &amp; Alert (Never Auto-Delete)</option>
                     <option value="prune_oldest">
@@ -1136,19 +1111,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] text-slate-400 mb-1">
                     Discard Blips Shorter Than (Seconds)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={0}
                     max={600}
+                    fallback={30}
                     value={dvrCfg.minValidDurationSec}
-                    onChange={(e) =>
-                      updateDvr({
-                        minValidDurationSec: Math.max(
-                          0,
-                          Number.parseInt(e.target.value || '30', 10) || 0
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateDvr({ minValidDurationSec: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -1157,19 +1125,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] text-slate-400 mb-1">
                     Away / Reconnect Grace Window (Seconds)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={15}
                     max={600}
+                    fallback={90}
                     value={dvrCfg.reconnectGraceSec}
-                    onChange={(e) =>
-                      updateDvr({
-                        reconnectGraceSec: Math.max(
-                          15,
-                          Number.parseInt(e.target.value || '90', 10) || 90
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateDvr({ reconnectGraceSec: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -1185,6 +1146,84 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                   <span>Auto-record Public Live shows only</span>
                 </label>
+              </div>
+
+              {/* Low-Storage Cloud Backup Reminder Controls */}
+              <div className="pt-3 border-t border-white/10 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-amber-200">
+                      Low-Storage Cloud Backup Reminder
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Shows a Vault banner + once-per-crossing Windows alert when Vault cap or drive headroom drops low so you can back up oldest unstarred videos to cloud.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={dvrCfg.backupReminderEnabled !== false}
+                      onChange={(e) =>
+                        updateDvr({ backupReminderEnabled: e.target.checked })
+                      }
+                      className="rounded border-white/20 bg-black/40 accent-amber-500"
+                    />
+                    <span>Enabled</span>
+                  </label>
+                </div>
+
+                {dvrCfg.backupReminderEnabled !== false && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Warning Threshold (% Left)
+                      </label>
+                      <DraftNumberInput
+                        min={1}
+                        max={50}
+                        fallback={10}
+                        value={dvrCfg.backupWarningPct ?? 10}
+                        onCommit={(val) =>
+                          updateDvr({
+                            backupWarningPct: val,
+                            backupCriticalPct: Math.min(dvrCfg.backupCriticalPct ?? 3, val),
+                          })
+                        }
+                        className="studio-input text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Critical Re-alert (% Left, 0 = Off)
+                      </label>
+                      <DraftNumberInput
+                        min={0}
+                        max={Math.min(25, dvrCfg.backupWarningPct ?? 10)}
+                        fallback={0}
+                        value={dvrCfg.backupCriticalPct ?? 3}
+                        onCommit={(val) =>
+                          updateDvr({
+                            backupCriticalPct: Math.min(val, dvrCfg.backupWarningPct ?? 10),
+                          })
+                        }
+                        className="studio-input text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Snooze Duration (Hours)
+                      </label>
+                      <DraftNumberInput
+                        min={1}
+                        max={168}
+                        fallback={24}
+                        value={dvrCfg.backupSnoozeHours ?? 24}
+                        onCommit={(val) => updateDvr({ backupSnoozeHours: val })}
+                        className="studio-input text-xs"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1221,7 +1260,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) =>
                       updateSnapshots({ scope: e.target.value as SnapshotScope })
                     }
-                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                    className="studio-input text-xs"
                   >
                     <option value="all">All Tracked Models</option>
                     <option value="tiers">Selected Tiers Only</option>
@@ -1261,7 +1300,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         intervalMin: Number.parseInt(e.target.value, 10) || 30,
                       })
                     }
-                    className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                    className="studio-input text-xs"
                   >
                     <option value={30}>Every 30 Minutes</option>
                     <option value={45}>Every 45 Minutes</option>
@@ -1275,19 +1314,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <label className="block text-[11px] text-slate-400 mb-1">
                     Max Snapshots Kept Per Model (0 = Unlimited)
                   </label>
-                  <input
-                    type="number"
+                  <DraftNumberInput
                     min={0}
                     max={500}
+                    fallback={60}
                     value={snapCfg.maxSnapshotsPerModel}
-                    onChange={(e) =>
-                      updateSnapshots({
-                        maxSnapshotsPerModel: Math.max(
-                          0,
-                          Number.parseInt(e.target.value || '60', 10) || 0
-                        ),
-                      })
-                    }
+                    onCommit={(val) => updateSnapshots({ maxSnapshotsPerModel: val })}
                     className="studio-input text-xs"
                   />
                 </div>
@@ -1380,14 +1412,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="block text-[11px] font-medium text-slate-400 mb-1">
                   CBHours Tracker Template
                 </label>
-                <input
-                  type="text"
+                <DraftTextInput
                   value={data.settings.urlTemplates.cbhours}
-                  onChange={(e) =>
+                  onCommit={(val) =>
                     updateSettings({
                       urlTemplates: {
                         ...data.settings.urlTemplates,
-                        cbhours: e.target.value,
+                        cbhours: val,
                       },
                     })
                   }
@@ -1399,14 +1430,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="block text-[11px] font-medium text-slate-400 mb-1">
                   CBExplorer Watchlist Template
                 </label>
-                <input
-                  type="text"
+                <DraftTextInput
                   value={data.settings.urlTemplates.cbexplorer}
-                  onChange={(e) =>
+                  onCommit={(val) =>
                     updateSettings({
                       urlTemplates: {
                         ...data.settings.urlTemplates,
-                        cbexplorer: e.target.value,
+                        cbexplorer: val,
                       },
                     })
                   }
@@ -1418,14 +1448,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="block text-[11px] font-medium text-slate-400 mb-1">
                   ArchiveBate Recordings Template
                 </label>
-                <input
-                  type="text"
+                <DraftTextInput
                   value={data.settings.urlTemplates.archivebate}
-                  onChange={(e) =>
+                  onCommit={(val) =>
                     updateSettings({
                       urlTemplates: {
                         ...data.settings.urlTemplates,
-                        archivebate: e.target.value,
+                        archivebate: val,
                       },
                     })
                   }
@@ -1437,145 +1466,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <label className="block text-[11px] font-medium text-slate-400 mb-1">
                   Silent Live View Embed Template (Muted Webview)
                 </label>
-                <input
-                  type="text"
+                <DraftTextInput
                   value={data.settings.urlTemplates.livePreview}
-                  onChange={(e) =>
+                  onCommit={(val) =>
                     updateSettings({
                       urlTemplates: {
                         ...data.settings.urlTemplates,
-                        livePreview: e.target.value,
+                        livePreview: val,
                       },
                     })
                   }
                   className="studio-input text-xs font-mono"
                 />
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Tab 4: Under the Hood (Maintenance + Raw JSON Inspector) */}
-        {tab === 'advanced' && (
-          <div className="space-y-5">
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                Batch Maintenance Utilities
-              </h3>
-
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const count = resanitizeAllUsernames();
-                    notify(
-                      count > 0
-                        ? `Re-sanitized ${count} model username(s).`
-                        : 'All model usernames are already clean.',
-                      'success'
-                    );
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  Re-sanitize All Usernames
-                </button>
-
-                <button
-                  type="button"
-                  onClick={resetReviewTimestamps}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
-                >
-                  Mark All Reviewed Today
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    clearLiveCache();
-                    notify('Cleared live room status cache.', 'info');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
-                >
-                  Clear Live Cache
-                </button>
-              </div>
-            </div>
-
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Code2 className="w-4 h-4 text-indigo-300" />
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Internal JSON Tweaker
-                  </h3>
-                </div>
-
-                <div className="flex items-center gap-1 p-0.5 rounded-lg bg-black/40 border border-white/10 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setJsonScope('settings')}
-                    className={`px-2.5 py-1 rounded font-medium ${
-                      jsonScope === 'settings'
-                        ? 'bg-indigo-500/25 text-indigo-200'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    settings JSON
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setJsonScope('full')}
-                    className={`px-2.5 py-1 rounded font-medium ${
-                      jsonScope === 'full'
-                        ? 'bg-indigo-500/25 text-indigo-200'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Full AppData JSON
-                  </button>
-                </div>
-              </div>
-
-              <textarea
-                rows={12}
-                value={jsonDraft}
-                onChange={(e) => setJsonDraft(e.target.value)}
-                spellCheck={false}
-                className="w-full rounded-xl bg-[#080A10] border border-white/10 p-3 text-[11px] font-mono text-slate-200 focus:outline-none focus:border-indigo-500 resize-y"
-              />
-
-              {jsonError && (
-                <div className="p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200">
-                  {jsonError}
-                </div>
-              )}
-
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setJsonError('');
-                    setJsonDraft(
-                      JSON.stringify(
-                        jsonScope === 'settings' ? data.settings : data,
-                        null,
-                        2
-                      )
-                    );
-                  }}
-                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-slate-300"
-                >
-                  Reload Current State
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleApplyRawJson}
-                  className="px-4 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
-                >
-                  Validate &amp; Apply JSON
-                </button>
               </div>
             </div>
           </div>

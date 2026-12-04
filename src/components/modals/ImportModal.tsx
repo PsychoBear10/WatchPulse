@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ClipboardPaste,
@@ -78,13 +78,34 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
     [data.tiers]
   );
 
+  // Reset tier selectors if a previously chosen tier is deleted while modal is mounted
+  useEffect(() => {
+    const valid = new Set(data.tiers.map((t) => t.id));
+    if (targetTierId !== 'inbox' && !valid.has(targetTierId)) {
+      setTargetTierId('inbox');
+    }
+    if (singleTierId !== 'inbox' && !valid.has(singleTierId)) {
+      setSingleTierId('inbox');
+    }
+  }, [data.tiers, singleTierId, targetTierId]);
+
   const parsed = useMemo(
     () => parseImportInput(rawText, data.models),
     [data.models, rawText]
   );
 
+  const trashedUsernameSet = useMemo(
+    () => new Set((data.trashedModels ?? []).map((m) => m.username.toLowerCase())),
+    [data.trashedModels]
+  );
+  const trashedMatchCount = parsed.candidates.filter(
+    (c) => !c.isDuplicate && trashedUsernameSet.has(c.username.toLowerCase())
+  ).length;
   const duplicateCount = parsed.candidates.filter((c) => c.isDuplicate).length;
-  const freshCount = parsed.candidates.length - duplicateCount;
+  const freshCount = Math.max(
+    0,
+    parsed.candidates.length - duplicateCount - trashedMatchCount
+  );
 
   const singleSanitized = sanitizeUsername(singleInput);
   const singleUrls = singleSanitized
@@ -394,15 +415,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
               <textarea
                 rows={6}
                 value={rawText}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const trimmed = val.trim();
-                  if (!trimmed.includes('\n') && extractCbexplorerListId(trimmed)) {
-                    setCbexListUrl(trimmed);
-                    void handleFetchCbexplorerList(trimmed);
-                    return;
+                onChange={(e) => setRawText(e.target.value)}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData?.getData('text')?.trim() || '';
+                  if (pasted && !pasted.includes('\n') && extractCbexplorerListId(pasted)) {
+                    e.preventDefault();
+                    setCbexListUrl(pasted);
+                    void handleFetchCbexplorerList(pasted);
                   }
-                  setRawText(val);
                 }}
                 placeholder={
                   'Drop a .csv/.txt file here, or paste CSV rows / usernames / URLs...\n\nExamples:\nModel Name,Original Link\nseduza_hyun,https://chaturbate.com/seduza_hyun/\nhttps://www.cbhours.com/user/example_user.html\n@another_model'
@@ -420,7 +440,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                 <select
                   value={targetTierId}
                   onChange={(e) => setTargetTierId(e.target.value)}
-                  className="w-full bg-[#151924] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  className="studio-input text-xs !px-2.5 !py-1.5 cursor-pointer"
                 >
                   <option value="inbox">{data.inbox.name} (Default)</option>
                   {sortedTiers.map((t) => (
@@ -440,7 +460,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                   onChange={(e) =>
                     setDuplicatePolicy(e.target.value as DuplicatePolicy)
                   }
-                  className="w-full bg-[#151924] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+                  className="studio-input text-xs !px-2.5 !py-1.5 cursor-pointer"
                 >
                   <option value="skip">Skip existing models</option>
                   <option value="update">Merge links, notes & tags into existing</option>
@@ -470,12 +490,12 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                   <span className="font-semibold text-slate-200">
                     Sanitizer & URL Preview ({parsed.candidates.length} parsed ·{' '}
                     <span className="text-emerald-400">{freshCount} new</span>
-                    {duplicateCount > 0 && (
+                    {(duplicateCount + trashedMatchCount) > 0 && (
                       <>
                         {' '}
                         ·{' '}
                         <span className="text-amber-300">
-                          {duplicateCount} existing
+                          {duplicateCount + trashedMatchCount} existing
                         </span>
                       </>
                     )}
@@ -520,6 +540,10 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30">
                                   Exists
                                 </span>
+                              ) : trashedUsernameSet.has(cand.username.toLowerCase()) ? (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                                  In Bin
+                                </span>
                               ) : (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                                   New
@@ -548,6 +572,12 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                       setSingleError('');
                       setTrashedMatchId(null);
                       setSingleInput('');
+                      setSingleDisplayName('');
+                      setSingleOriginalLink('');
+                      setSingleOriginalLinkTouched(false);
+                      setSingleNotes('');
+                      setSingleTags([]);
+                      setSingleCbexplorer(false);
                     }}
                     className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-500/40 font-semibold"
                   >
@@ -605,7 +635,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                 <select
                   value={singleTierId}
                   onChange={(e) => setSingleTierId(e.target.value)}
-                  className="w-full bg-[#0C0F16] border border-white/10 rounded-lg px-3 py-2 text-xs text-slate-100"
+                  className="studio-input text-xs cursor-pointer"
                 >
                   <option value="inbox">{data.inbox.name}</option>
                   {sortedTiers.map((t) => (

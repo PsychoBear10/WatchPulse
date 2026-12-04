@@ -11,12 +11,25 @@ export function resolveMediaSrc(thumbnail: string): string {
   }
 
   if (/^file:\/\//i.test(trimmed)) {
-    const withoutScheme = trimmed.replace(/^file:\/\//i, '');
-    const decoded = decodeURIComponent(withoutScheme);
-    const filePath = /^\/[a-zA-Z]:[\\/]/.test(decoded)
-      ? decoded.slice(1)
-      : decoded;
-    return `local-media://local?path=${encodeURIComponent(filePath)}`;
+    try {
+      const parsed = new URL(trimmed);
+      let filePath = decodeURIComponent(parsed.pathname);
+      const isWinDrive = /^\/[a-zA-Z]:[\\/]/.test(filePath);
+      if (isWinDrive) {
+        filePath = filePath.slice(1);
+      }
+      const isUnc = Boolean(parsed.host && parsed.host.toLowerCase() !== 'localhost');
+      if (isUnc) {
+        filePath = `\\\\${parsed.host}${filePath}`.replace(/\//g, '\\');
+      }
+      return `local-media://local?path=${encodeURIComponent(filePath)}`;
+    } catch {
+      const withoutScheme = trimmed.replace(/^file:\/\//i, '');
+      const filePath = /^\/[a-zA-Z]:[\\/]/.test(withoutScheme)
+        ? withoutScheme.slice(1)
+        : withoutScheme;
+      return `local-media://local?path=${encodeURIComponent(filePath)}`;
+    }
   }
 
   // Local Windows or POSIX path (e.g. C:\Users\...\pic.jpg or /home/...)

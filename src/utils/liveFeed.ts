@@ -91,7 +91,7 @@ export function extractCbexplorerListId(rawUrl: string): string | null {
 export function extractRoomsFromPayload(
   payload: unknown,
   checkedAt = new Date().toISOString()
-): { rooms: LiveRoomInfo[]; totalReported?: number } {
+): { rooms: LiveRoomInfo[]; totalReported?: number; rawCount?: number } {
   const rooms: LiveRoomInfo[] = [];
   let totalReported: number | undefined;
 
@@ -151,7 +151,7 @@ export function extractRoomsFromPayload(
           lastCheckedAt: checkedAt,
         });
       }
-      return { rooms, totalReported: rooms.length };
+      return { rooms, totalReported: rooms.length, rawCount: dataRec.d.length };
     }
   }
 
@@ -185,7 +185,7 @@ export function extractRoomsFromPayload(
           });
         }
       }
-      return { rooms, totalReported: rooms.length };
+      return { rooms, totalReported: rooms.length, rawCount: rooms.length };
     }
   }
 
@@ -260,7 +260,7 @@ export function extractRoomsFromPayload(
     });
   }
 
-  return { rooms, totalReported };
+  return { rooms, totalReported, rawCount: rawList.length };
 }
 
 /**

@@ -6,6 +6,7 @@ import {
   ipcMain,
   Menu,
   net,
+  Notification,
   protocol,
   screen,
   shell,
@@ -37,16 +38,25 @@ import {
 } from './types';
 import {
   addManualMarkerToRecording,
+  backfillMissingVaultStoryboards,
   deleteVaultMediaFile,
+  downloadExternalVodToVault,
   getDefaultVaultFolder,
   getModelVaultDirs,
   isPathInsideRoot,
   listVaultOverview,
+  markRecordingCloudBackup,
+  pullExternalVodThumbnail,
   removeMarkerFromRecording,
+  renameVaultClipFile,
   resolveVaultRoot,
+  sanitizeVaultSegment,
   toggleVaultItemStar,
   trimVaultRecordingToClip,
+  updateMarkerInRecording,
 } from './vaultService';
+import { VodDownloadManager } from './vodDownloadManager';
+import { externalVodProxy, resolveExternalVodStream } from './vodResolver';
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -74,7 +84,89 @@ const VIDEO_MIME_TYPES: Record<string, string> = {
   '.mp4': 'video/mp4',
   '.mkv': 'video/x-matroska',
   '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/mp4',
+  '.avi': 'video/x-msvideo',
+  '.wmv': 'video/x-ms-wmv',
+  '.flv': 'video/x-flv',
+  '.ts': 'video/mp2t',
+  '.ogv': 'video/ogg',
 };
+
+const authorizedAppDataVodPaths = new Set<string>();
+const authorizedSessionVodPaths = new Set<string>();
+
+function normalizeVodAuthKey(resolvedPath: string): string {
+  return process.platform === 'win32' ? resolvedPath.toLowerCase() : resolvedPath;
+}
+
+function isAuthorizedExternalPath(resolvedPath: string): boolean {
+  const key = normalizeVodAuthKey(resolvedPath);
+  if (authorizedAppDataVodPaths.has(key) || authorizedSessionVodPaths.has(key)) {
+    return true;
+  }
+  try {
+    const realKey = normalizeVodAuthKey(fsSync.realpathSync(resolvedPath));
+    return authorizedAppDataVodPaths.has(realKey) || authorizedSessionVodPaths.has(realKey);
+  } catch {
+    return false;
+  }
+}
+
+function cleanExternalFsPath(rawInput: string): string {
+  let trimmed = String(rawInput || '').trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      try {
+        const parsed = new URL(trimmed);
+        let fsPath = decodeURIComponent(parsed.pathname);
+        if (/^\/[a-zA-Z]:/.test(fsPath)) fsPath = fsPath.slice(1);
+        return process.platform === 'win32' ? fsPath.replace(/\//g, '\\') : fsPath;
+      } catch {
+        return trimmed;
+      }
+    }
+  }
+  return trimmed;
+}
+
+function registerExternalPath(
+  rawPath: string,
+  targetSet: Set<string> = authorizedSessionVodPaths
+): void {
+  const cleaned = cleanExternalFsPath(rawPath);
+  if (!cleaned || /^https?:\/\//i.test(cleaned)) return;
+  try {
+    targetSet.add(normalizeVodAuthKey(path.resolve(cleaned)));
+  } catch {
+    // ignore invalid path
+  }
+}
+
+function registerExternalPathsFromAppData(appData: AppData | null | undefined): void {
+  authorizedAppDataVodPaths.clear();
+  if (!appData?.models) return;
+  for (const m of appData.models) {
+    for (const lnk of m.customLinks || []) {
+      registerExternalPath(lnk.url, authorizedAppDataVodPaths);
+    }
+  }
+}
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.modelsort.studio');
+}
+
+// Allow unmuted Stage HLS/embed playback triggered asynchronously after IPC stream resolution.
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 const STARTED_IN_TRAY = process.argv.includes('--tray-boot');
 
@@ -94,11 +186,15 @@ function getThumbnailsDir(): string {
 function getBuildIconPath(): string | undefined {
   const isWin = process.platform === 'win32';
   const iconNames = isWin ? ['icon.ico', 'icon.png'] : ['icon.png', 'icon.ico'];
+  const resPath = process.resourcesPath || '';
+  // Check real filesystem (unpacked asar / resources) FIRST because Windows Win32
+  // LoadImageW cannot read .ico reliably from inside app.asar archives.
   const baseDirs = [
+    path.join(resPath, 'app.asar.unpacked', 'build'),
+    path.join(resPath, 'build'),
     path.join(__dirname, '..', 'build'),
-    path.join(process.resourcesPath || '', 'build'),
     path.join(__dirname, '..', 'dist'),
-    path.join(process.resourcesPath || '', 'dist'),
+    path.join(resPath, 'dist'),
   ];
   for (const dir of baseDirs) {
     for (const name of iconNames) {
@@ -112,10 +208,7 @@ function getBuildIconPath(): string | undefined {
 }
 
 function isInsideDir(childPath: string, parentDir: string): boolean {
-  const resolvedParent = path.resolve(parentDir);
-  const resolvedChild = path.resolve(childPath);
-  const relative = path.relative(resolvedParent, resolvedChild);
-  return Boolean(relative && !relative.startsWith('..') && !path.isAbsolute(relative));
+  return isPathInsideRoot(childPath, parentDir);
 }
 
 function getDistIndexPath(): string {
@@ -158,6 +251,7 @@ let pendingPipNavigate: {
 let storageService: JsonStorageService | null = null;
 let dvrManager: DvrManager | null = null;
 let snapshotManager: SnapshotManager | null = null;
+let vodDownloadManager: VodDownloadManager | null = null;
 let trayManager: TrayManager | null = null;
 let currentVaultRoot = '';
 let latestSyncPayload: DvrSyncPayload | null = null;
@@ -226,7 +320,7 @@ function openPipWindow(params: PipParams): PipState {
   const x = Math.round(workArea.x + workArea.width - width - 24);
   const y = Math.round(workArea.y + workArea.height - height - 24);
 
-  pipWindow = new BrowserWindow({
+  const createdPipWin = new BrowserWindow({
     width,
     height,
     minWidth: 320,
@@ -238,6 +332,7 @@ function openPipWindow(params: PipParams): PipState {
     frame: false,
     alwaysOnTop: true,
     resizable: true,
+    maximizable: false,
     skipTaskbar: false,
     show: false,
     icon: getBuildIconPath(),
@@ -250,6 +345,7 @@ function openPipWindow(params: PipParams): PipState {
       backgroundThrottling: false,
     },
   });
+  pipWindow = createdPipWin;
 
   currentPipUsername = cleanUsername;
   pendingPipNavigate = navParams;
@@ -264,15 +360,31 @@ function openPipWindow(params: PipParams): PipState {
     delete webPreferences.preload;
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
+    webPreferences.backgroundThrottling = false;
     if (!p.src || !isSafeExternalUrl(p.src)) {
       event.preventDefault();
     }
   });
 
   pipWindow.webContents.on('will-navigate', (event, navigationUrl) => {
-    event.preventDefault();
-    if (isSafeExternalUrl(navigationUrl)) {
-      void shell.openExternal(navigationUrl);
+    if (!isAllowedAppNavigation(navigationUrl)) {
+      event.preventDefault();
+      if (isSafeExternalUrl(navigationUrl)) {
+        void shell.openExternal(navigationUrl);
+      }
+    }
+  });
+
+  pipWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error('[WatchPulse] PiP renderer process gone:', details.reason);
+    if (details.reason !== 'clean-exit' && pipWindow === createdPipWin && !createdPipWin.isDestroyed()) {
+      if (isDev) {
+        void createdPipWin.loadURL(`http://localhost:5173?${queryString}`);
+      } else {
+        void createdPipWin.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {
+          search: `?${queryString}`,
+        });
+      }
     }
   });
 
@@ -284,29 +396,31 @@ function openPipWindow(params: PipParams): PipState {
   });
 
   pipWindow.webContents.on('did-finish-load', () => {
-    if (pendingPipNavigate && pipWindow && !pipWindow.isDestroyed()) {
-      pipWindow.webContents.send('pip:navigate', pendingPipNavigate);
+    if (pendingPipNavigate && pipWindow === createdPipWin && !createdPipWin.isDestroyed()) {
+      createdPipWin.webContents.send('pip:navigate', pendingPipNavigate);
       pendingPipNavigate = null;
     }
   });
 
   pipWindow.once('ready-to-show', () => {
-    if (pipWindow && !pipWindow.isDestroyed()) {
-      pipWindow.show();
+    if (pipWindow === createdPipWin && !createdPipWin.isDestroyed()) {
+      createdPipWin.show();
     }
   });
 
   pipWindow.on('closed', () => {
-    pipWindow = null;
-    currentPipUsername = null;
-    pendingPipNavigate = null;
-    broadcastPipState();
+    if (pipWindow === createdPipWin) {
+      pipWindow = null;
+      currentPipUsername = null;
+      pendingPipNavigate = null;
+      broadcastPipState();
+    }
   });
 
   if (isDev) {
-    void pipWindow.loadURL(`http://localhost:5173?${queryString}`);
+    void createdPipWin.loadURL(`http://localhost:5173?${queryString}`);
   } else {
-    void pipWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {
+    void createdPipWin.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {
       search: `?${queryString}`,
     });
   }
@@ -316,10 +430,12 @@ function openPipWindow(params: PipParams): PipState {
 }
 
 function closePipWindow(): boolean {
-  if (pipWindow && !pipWindow.isDestroyed()) {
-    pipWindow.close();
+  const win = pipWindow;
+  if (win && !win.isDestroyed()) {
     pipWindow = null;
     currentPipUsername = null;
+    pendingPipNavigate = null;
+    win.close();
     broadcastPipState();
     return true;
   }
@@ -414,7 +530,8 @@ function saveWindowState(immediate = false): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
 
   const isMaximized = mainWindow.isMaximized();
-  if (!isMaximized && !mainWindow.isMinimized()) {
+  const isFullScreen = mainWindow.isFullScreen();
+  if (!isMaximized && !mainWindow.isMinimized() && !isFullScreen) {
     const bounds = mainWindow.getBounds();
     lastKnownBounds = {
       x: bounds.x,
@@ -503,7 +620,11 @@ function createWindow(): void {
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     console.error('[WatchPulse] Renderer process gone:', details.reason);
     if (details.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) {
-      void mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+      if (isDev) {
+        void mainWindow.loadURL('http://localhost:5173');
+      } else {
+        void mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+      }
     }
   });
 
@@ -512,13 +633,20 @@ function createWindow(): void {
   }
 
   mainWindow.once('ready-to-show', () => {
-    if (windowState.isMaximized) {
-      mainWindow?.maximize();
-    }
     if (STARTED_IN_TRAY && trayManager) {
       trayManager.hideToTray();
-    } else {
+      return;
+    }
+    if (windowState.isMaximized) {
+      mainWindow?.maximize();
       mainWindow?.show();
+    } else {
+      // Default startup opens cleanly in Complete Fullscreen view
+      mainWindow?.setFullScreen(true);
+      mainWindow?.show();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('window:fullscreen-change', true);
+      }
     }
   });
 
@@ -556,6 +684,14 @@ function createWindow(): void {
   mainWindow.on('unmaximize', () => {
     mainWindow?.webContents.send('window:maximize-change', false);
     saveWindowState(false);
+  });
+
+  mainWindow.on('enter-full-screen', () => {
+    mainWindow?.webContents.send('window:fullscreen-change', true);
+  });
+
+  mainWindow.on('leave-full-screen', () => {
+    mainWindow?.webContents.send('window:fullscreen-change', false);
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -620,6 +756,21 @@ function registerMediaProtocol(): void {
         if (!isPathInsideRoot(targetPath, vaultRoot)) {
           return new Response('Forbidden', { status: 403 });
         }
+      } else if (url.hostname === 'ext') {
+        const rawPath = url.searchParams.get('path') || '';
+        if (!rawPath) {
+          return new Response('Bad Request', { status: 400 });
+        }
+        targetPath = path.resolve(cleanExternalFsPath(rawPath));
+        let isRegistered = isAuthorizedExternalPath(targetPath);
+        if (!isRegistered && storageService) {
+          const appData = await storageService.load();
+          registerExternalPathsFromAppData(appData);
+          isRegistered = isAuthorizedExternalPath(targetPath);
+        }
+        if (!isRegistered) {
+          return new Response('Forbidden', { status: 403 });
+        }
       } else {
         return new Response('Forbidden', { status: 403 });
       }
@@ -639,13 +790,32 @@ function registerMediaProtocol(): void {
       const totalSize = st.size;
       const rangeHeader = request.headers.get('range');
       if (rangeHeader) {
+        if (totalSize === 0) {
+          return new Response('Requested Range Not Satisfiable', {
+            status: 416,
+            headers: { 'Content-Range': 'bytes */0' },
+          });
+        }
         const match = /bytes=(\d*)-(\d*)/.exec(rangeHeader);
-        if (match) {
-          const start = match[1] ? Number.parseInt(match[1], 10) : 0;
-          const end = match[2]
-            ? Math.min(totalSize - 1, Number.parseInt(match[2], 10))
-            : totalSize - 1;
-          if (start >= totalSize || start > end) {
+        if (match && (match[1] || match[2])) {
+          let start = 0;
+          let end = totalSize - 1;
+          if (!match[1] && match[2]) {
+            const suffixLen = Number.parseInt(match[2], 10);
+            if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+              return new Response('Requested Range Not Satisfiable', {
+                status: 416,
+                headers: { 'Content-Range': `bytes */${totalSize}` },
+              });
+            }
+            start = Math.max(0, totalSize - suffixLen);
+          } else {
+            start = Number.parseInt(match[1], 10);
+            if (match[2]) {
+              end = Math.min(totalSize - 1, Number.parseInt(match[2], 10));
+            }
+          }
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start >= totalSize || start > end) {
             return new Response('Requested Range Not Satisfiable', {
               status: 416,
               headers: { 'Content-Range': `bytes */${totalSize}` },
@@ -814,7 +984,20 @@ function sendToMainWindow(channel: string, payload: unknown): void {
 
 async function initBackgroundManagers(initialData: AppData): Promise<void> {
   currentVaultRoot = resolveVaultRoot(initialData.settings.dvr?.vaultFolder);
+  registerExternalPathsFromAppData(initialData);
   const ffmpeg = await detectFfmpeg(initialData.settings.dvr?.ffmpegPath);
+
+  vodDownloadManager = new VodDownloadManager({
+    getVaultRoot: () => currentVaultRoot || getDefaultVaultFolder(),
+    getFfmpeg: () =>
+      dvrManager?.getFfmpegStatus() ?? { available: false, source: 'none' },
+    onDownloadsChanged: (list) => {
+      sendToMainWindow('vod:downloadsChanged', list);
+    },
+    onFinished: (res) => {
+      sendToMainWindow('dvr:recordingFinished', res);
+    },
+  });
 
   dvrManager = new DvrManager({
     resolveStream: resolveLiveStreamDirect,
@@ -870,10 +1053,20 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
   }
   trayManager.init();
 
-  void dvrManager.recoverInterruptedRecordings(
-    initialData.settings.dvr?.vaultFolder,
-    initialData.settings.snapshots
-  );
+  void dvrManager
+    .recoverInterruptedRecordings(
+      initialData.settings.dvr?.vaultFolder,
+      initialData.settings.snapshots
+    )
+    .finally(() => {
+      void backfillMissingVaultStoryboards({
+        vaultRoot: currentVaultRoot,
+        ffmpeg,
+        onUpdated: () => {
+          sendToMainWindow('dvr:recordingFinished', { username: '', recovered: true });
+        },
+      });
+    });
 }
 
 function registerIpcHandlers(): void {
@@ -901,6 +1094,7 @@ function registerIpcHandlers(): void {
     }
     const saved = await storageService.save(data);
     currentVaultRoot = resolveVaultRoot(saved.settings.dvr?.vaultFolder);
+    registerExternalPathsFromAppData(saved);
     if (saved.settings.tray && trayManager) {
       trayManager.updateTraySettings(saved.settings.tray);
     }
@@ -915,7 +1109,12 @@ function registerIpcHandlers(): void {
           getLegacyUserDataDirs()
         );
       }
-      storageService.saveSync(data);
+      const saved = storageService.saveSync(data);
+      currentVaultRoot = resolveVaultRoot(saved.settings.dvr?.vaultFolder);
+      registerExternalPathsFromAppData(saved);
+      if (saved.settings.tray && trayManager) {
+        trayManager.updateTraySettings(saved.settings.tray);
+      }
       event.returnValue = true;
     } catch {
       event.returnValue = false;
@@ -1192,30 +1391,11 @@ function registerIpcHandlers(): void {
           headers.Authorization = authHeader;
         }
 
-        let res = await net.fetch(rawUrl, {
+        const res = await net.fetch(rawUrl, {
           method: 'GET',
           headers,
           signal: controller.signal,
         });
-
-        // Graceful fallback to status bucket format if columnar file fails
-        if (
-          !res.ok &&
-          rawUrl === 'https://cbexplorer.com/cbexplorer_users_online_v3.json'
-        ) {
-          try {
-            res = await net.fetch(
-              'https://cbexplorer.com/api/cb_users_online_v3.json',
-              {
-                method: 'GET',
-                headers,
-                signal: controller.signal,
-              }
-            );
-          } catch {
-            // keep original response
-          }
-        }
 
         const latencyMs = Date.now() - started;
         const contentType = res.headers.get('content-type') || '';
@@ -1398,6 +1578,18 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('window:maximize', async (): Promise<boolean> => {
     if (!mainWindow || mainWindow.isDestroyed()) return false;
+    if (mainWindow.isFullScreen()) {
+      await new Promise<void>((resolve) => {
+        const done = () => resolve();
+        mainWindow?.once('leave-full-screen', done);
+        setTimeout(done, 450);
+        mainWindow?.setFullScreen(false);
+      });
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMaximized()) {
+        mainWindow.maximize();
+      }
+      return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized());
+    }
     if (mainWindow.isMaximized()) {
       mainWindow.unmaximize();
       return false;
@@ -1417,6 +1609,33 @@ function registerIpcHandlers(): void {
     return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized());
   });
 
+  ipcMain.handle('window:setFullScreen', async (): Promise<boolean> => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    mainWindow.setFullScreen(true);
+    return true;
+  });
+
+  ipcMain.handle('window:setStandardMaximized', async (): Promise<boolean> => {
+    if (!mainWindow || mainWindow.isDestroyed()) return false;
+    if (mainWindow.isFullScreen()) {
+      await new Promise<void>((resolve) => {
+        const done = () => resolve();
+        mainWindow?.once('leave-full-screen', done);
+        setTimeout(done, 450);
+        mainWindow?.setFullScreen(false);
+      });
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.maximize();
+      return mainWindow.isMaximized();
+    }
+    return false;
+  });
+
+  ipcMain.handle('window:isFullScreen', async (): Promise<boolean> => {
+    return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen());
+  });
+
   // v4.0 DVR, Vault, Snapshot & Tray IPC
   ipcMain.handle('dialog:pickVaultFolder', async () => {
     const win = mainWindow ?? BrowserWindow.getFocusedWindow();
@@ -1432,8 +1651,6 @@ function registerIpcHandlers(): void {
       return { canceled: true };
     }
     const folderPath = path.resolve(result.filePaths[0]);
-    currentVaultRoot = folderPath;
-    await fs.mkdir(folderPath, { recursive: true }).catch(() => {});
     return { canceled: false, folderPath };
   });
 
@@ -1525,13 +1742,33 @@ function registerIpcHandlers(): void {
     ) => {
       if (!snapshotManager || !storageService) return null;
       const appData = await storageService.load();
-      const uname = params.username.trim().toLowerCase();
-      const model = appData.models.find((m) => m.username.toLowerCase() === uname);
-      const vaultRoot = resolveVaultRoot(appData.settings.dvr?.vaultFolder);
+      const uname = sanitizeVaultSegment(params.username);
+      const liveModel = latestSyncPayload?.models.find(
+        (m) => sanitizeVaultSegment(m.username) === uname
+      );
+      const diskModel = appData.models.find(
+        (m) => sanitizeVaultSegment(m.username) === uname
+      );
+      const model = liveModel || diskModel;
+      const snapCfg =
+        latestSyncPayload?.settings.snapshots ||
+        appData.settings.snapshots || {
+          enabled: false,
+          scope: 'off' as const,
+          targetTierIds: [],
+          initialDelaySec: 120,
+          intervalMin: 15,
+          maxSnapshotsPerModel: 60,
+          autoSelectPrimaryThumbnail: false,
+          generateDvrStoryboards: true,
+        };
+      const vaultRoot = resolveVaultRoot(
+        latestSyncPayload?.settings.dvr?.vaultFolder || appData.settings.dvr?.vaultFolder
+      );
       return snapshotManager.captureManualOrStreamSnapshot({
         username: uname,
         vaultRoot,
-        snapCfg: appData.settings.snapshots!,
+        snapCfg,
         dataUrl: params.dataUrl,
         source: params.source || 'manual',
         isPinned: Boolean(model?.thumbnailPinned),
@@ -1548,11 +1785,22 @@ function registerIpcHandlers(): void {
     if (appData) {
       for (const m of appData.models) {
         if (m.thumbnail) {
-          primaryMap.set(m.username.toLowerCase(), m.thumbnail);
+          primaryMap.set(sanitizeVaultSegment(m.username), m.thumbnail);
         }
       }
     }
-    return listVaultOverview(vaultRoot, primaryMap, filterUsername);
+    const overview = await listVaultOverview(vaultRoot, primaryMap, filterUsername);
+    const ffmpeg = dvrManager?.getFfmpegStatus();
+    if (ffmpeg?.available && overview.recordings.some((r) => !r.storyboardUrl)) {
+      void backfillMissingVaultStoryboards({
+        vaultRoot,
+        ffmpeg,
+        onUpdated: () => {
+          sendToMainWindow('dvr:recordingFinished', { username: '', recovered: true });
+        },
+      });
+    }
+    return overview;
   });
 
   ipcMain.handle('vault:toggleRecordingStar', async (_event, filePath: string) => {
@@ -1567,14 +1815,90 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'vault:addRecordingMarker',
-    async (_event, params: { filePath: string; offsetSec: number; label: string }) => {
+    async (
+      _event,
+      params: {
+        filePath: string;
+        offsetSec: number;
+        endSec?: number;
+        label: string;
+        description?: string;
+      }
+    ) => {
       const root = currentVaultRoot || getDefaultVaultFolder();
       return addManualMarkerToRecording(
         params.filePath,
         root,
         params.offsetSec,
-        params.label
+        params.label,
+        params.description,
+        params.endSec
       );
+    }
+  );
+
+  ipcMain.handle(
+    'vault:updateRecordingMarker',
+    async (
+      _event,
+      params: {
+        filePath: string;
+        markerId: string;
+        label: string;
+        description?: string;
+        offsetSec?: number;
+        endSec?: number | null;
+      }
+    ) => {
+      const root = currentVaultRoot || getDefaultVaultFolder();
+      return updateMarkerInRecording(
+        params.filePath,
+        root,
+        params.markerId,
+        params.label,
+        params.description,
+        params.offsetSec,
+        params.endSec
+      );
+    }
+  );
+
+  ipcMain.handle(
+    'vault:markCloudBackup',
+    async (
+      _event,
+      params: { filePath: string; backedUp: boolean; cloudUrl?: string }
+    ) => {
+      const root = currentVaultRoot || getDefaultVaultFolder();
+      return markRecordingCloudBackup({
+        filePath: params.filePath,
+        vaultRoot: root,
+        backedUp: params.backedUp,
+        cloudUrl: params.cloudUrl,
+      });
+    }
+  );
+
+  ipcMain.handle('vault:showItemInFolder', async (_event, filePath: string) => {
+    const root = currentVaultRoot || getDefaultVaultFolder();
+    if (isPathInsideRoot(filePath, root) && fsSync.existsSync(filePath)) {
+      shell.showItemInFolder(path.resolve(filePath));
+    }
+  });
+
+  ipcMain.handle(
+    'app:notify',
+    async (_event, params: { title: string; body: string }) => {
+      try {
+        if (Notification.isSupported()) {
+          new Notification({
+            title: params.title,
+            body: params.body,
+          }).show();
+        }
+      } catch {
+        // ignore unsupported OS notification environments
+      }
     }
   );
 
@@ -1596,6 +1920,7 @@ function registerIpcHandlers(): void {
         endSec: number;
         label?: string;
         deleteOriginal?: boolean;
+        frameAccurate?: boolean;
       }
     ) => {
       const root = currentVaultRoot || getDefaultVaultFolder();
@@ -1608,15 +1933,150 @@ function registerIpcHandlers(): void {
         endSec: params.endSec,
         label: params.label,
         deleteOriginal: params.deleteOriginal,
+        frameAccurate: params.frameAccurate,
         generateStoryboard:
           latestSyncPayload?.settings.snapshots.generateDvrStoryboards ?? true,
       });
     }
   );
 
+  ipcMain.handle(
+    'vault:renameClip',
+    async (_event, params: { filePath: string; newName: string }) => {
+      const root = currentVaultRoot || getDefaultVaultFolder();
+      return renameVaultClipFile(params.filePath, root, params.newName);
+    }
+  );
+
   ipcMain.handle('vault:deleteItem', async (_event, filePath: string) => {
     const root = currentVaultRoot || getDefaultVaultFolder();
     return deleteVaultMediaFile(filePath, root);
+  });
+
+  ipcMain.handle('dialog:pickExternalVodFile', async () => {
+    const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: 'Select Local Video File for External VOD',
+      properties: ['openFile'],
+      filters: [
+        {
+          name: 'Video Files',
+          extensions: ['mp4', 'mkv', 'webm', 'mov', 'm4v', 'avi', 'wmv', 'flv', 'ts', 'ogv'],
+        },
+        { name: 'All Files', extensions: ['*'] },
+      ],
+    };
+    const res = win
+      ? await dialog.showOpenDialog(win, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts);
+    if (res.canceled || res.filePaths.length === 0) {
+      return { canceled: true };
+    }
+    const filePath = res.filePaths[0];
+    registerExternalPath(filePath);
+    return {
+      canceled: false,
+      filePath,
+      fileName: path.basename(filePath),
+    };
+  });
+
+  ipcMain.handle('vod:registerLocalPath', async (_event, rawPath: string) => {
+    const cleaned = cleanExternalFsPath(rawPath);
+    if (!cleaned || /^https?:\/\//i.test(cleaned)) return false;
+    registerExternalPath(cleaned);
+    try {
+      return fsSync.existsSync(path.resolve(cleaned));
+    } catch {
+      return false;
+    }
+  });
+
+  ipcMain.handle('vod:resolveStream', async (_event, url: string) => {
+    return resolveExternalVodStream(url);
+  });
+
+  ipcMain.handle(
+    'vod:pullThumbnail',
+    async (
+      _event,
+      params: { username: string; entryId: string; urlOrPath: string }
+    ) => {
+      const root = currentVaultRoot || getDefaultVaultFolder();
+      const ffmpeg = dvrManager?.getFfmpegStatus() ?? (await detectFfmpeg());
+      return pullExternalVodThumbnail({
+        vaultRoot: root,
+        ffmpeg,
+        username: params.username,
+        entryId: params.entryId,
+        urlOrPath: params.urlOrPath,
+      });
+    }
+  );
+
+  ipcMain.handle(
+    'vod:startDownload',
+    async (
+      _event,
+      params: {
+        username: string;
+        entryId: string;
+        urlOrPath: string;
+        title?: string;
+        rawStreamUrl?: string;
+        headers?: Record<string, string>;
+      }
+    ) => {
+      if (!vodDownloadManager) {
+        return { started: false, error: 'Background download manager not ready.' };
+      }
+      return vodDownloadManager.startDownload({
+        ...params,
+        generateStoryboard:
+          latestSyncPayload?.settings.snapshots.generateDvrStoryboards ?? true,
+      });
+    }
+  );
+
+  ipcMain.handle('vod:cancelDownload', async (_event, idOrEntryId: string) => {
+    return vodDownloadManager?.cancelDownload(idOrEntryId) ?? false;
+  });
+
+  ipcMain.handle('vod:getDownloads', async () => {
+    return vodDownloadManager?.getActiveDownloads() ?? [];
+  });
+
+  ipcMain.handle(
+    'vod:downloadToVault',
+    async (
+      _event,
+      params: {
+        username: string;
+        urlOrPath: string;
+        title?: string;
+        headers?: Record<string, string>;
+      }
+    ) => {
+      const root = currentVaultRoot || getDefaultVaultFolder();
+      const ffmpeg = dvrManager?.getFfmpegStatus() ?? (await detectFfmpeg());
+      return downloadExternalVodToVault({
+        vaultRoot: root,
+        ffmpeg,
+        username: params.username,
+        urlOrPath: params.urlOrPath,
+        title: params.title,
+        headers: params.headers,
+        generateStoryboard:
+          latestSyncPayload?.settings.snapshots.generateDvrStoryboards ?? true,
+      });
+    }
+  );
+
+  ipcMain.handle('shell:revealExternalFile', async (_event, filePath: string) => {
+    const resolved = path.resolve(String(filePath || ''));
+    if (!fsSync.existsSync(resolved)) return false;
+    shell.showItemInFolder(resolved);
+    return true;
   });
 }
 
@@ -1670,6 +2130,10 @@ if (!gotSingleInstanceLock) {
 
 app.on('before-quit', (event) => {
   saveWindowState(true);
+  dvrManager?.stopTimers();
+  snapshotManager?.stop();
+  externalVodProxy.close();
+  vodDownloadManager?.stopAll();
   if (dvrManager && dvrManager.getActiveCount() > 0 && !isFinalizingQuit) {
     event.preventDefault();
     isFinalizingQuit = true;

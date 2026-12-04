@@ -4,6 +4,7 @@ import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { captureHlsSingleFrame } from './ffmpegUtils';
+import { enforceSnapshotPerModelCap } from './snapshotRetention';
 import {
   DvrSyncPayload,
   FfmpegStatus,
@@ -14,7 +15,6 @@ import {
 import {
   buildVaultMediaUrl,
   getModelVaultDirs,
-  readSidecarMeta,
   resolveVaultRoot,
   sanitizeVaultSegment,
   SnapshotSidecarMeta,
@@ -26,7 +26,20 @@ interface ModelSessionTracker {
   lastPublicSeenMs: number;
   initialCaptured: boolean;
   lastCaptureAtMs: number;
+  retryAfterMs?: number;
   lastHash?: string;
+}
+
+function buildSnapshotTimestampSlug(): string {
+  const now = new Date();
+  const base = now
+    .toISOString()
+    .replace(/[:.]/g, '-')
+    .replace('T', '_')
+    .slice(0, 19);
+  const ms = String(now.getMilliseconds()).padStart(3, '0');
+  const rnd = Math.random().toString(36).slice(2, 5);
+  return `${base}_${ms}_${rnd}`;
 }
 
 const SESSION_RESET_GAP_MS = 10 * 60 * 1000; // 10 min offline gap starts a new stream session
@@ -40,6 +53,8 @@ function isPublicShow(show?: string): boolean {
 export class SnapshotManager {
   private sessions = new Map<string, ModelSessionTracker>();
   private inFlight = new Set<string>();
+  private evaluating = false;
+  private reEvaluatePending = false;
   private tickTimer: NodeJS.Timeout | null = null;
   private latestPayload: DvrSyncPayload | null = null;
   private getFfmpeg: () => FfmpegStatus;
@@ -73,9 +88,14 @@ export class SnapshotManager {
   updateState(payload: DvrSyncPayload): void {
     this.latestPayload = payload;
     const now = Date.now();
+    const activeUsernames = new Set<string>();
     for (const m of payload.models) {
       const uname = sanitizeVaultSegment(m.username);
-      const live = payload.liveRooms[uname] || payload.liveRooms[m.username.toLowerCase()];
+      activeUsernames.add(uname);
+      const live =
+        payload.liveRooms[uname] ||
+        payload.liveRooms[m.username] ||
+        payload.liveRooms[m.username.toLowerCase()];
       const livePublic = Boolean(live && isPublicShow(live.currentShow));
       const existing = this.sessions.get(uname);
 
@@ -86,6 +106,7 @@ export class SnapshotManager {
             lastPublicSeenMs: now,
             initialCaptured: false,
             lastCaptureAtMs: existing?.lastCaptureAtMs ?? 0,
+            retryAfterMs: undefined,
             lastHash: existing?.lastHash,
           });
         } else {
@@ -93,34 +114,58 @@ export class SnapshotManager {
         }
       }
     }
+    for (const key of this.sessions.keys()) {
+      if (!activeUsernames.has(key)) {
+        this.sessions.delete(key);
+      }
+    }
     void this.evaluateAutoSnapshots();
   }
 
   private async evaluateAutoSnapshots(): Promise<void> {
+    if (this.evaluating) {
+      this.reEvaluatePending = true;
+      return;
+    }
+    this.evaluating = true;
+    try {
+      do {
+        this.reEvaluatePending = false;
+        await this.runEvaluateAutoSnapshotsPass();
+      } while (this.reEvaluatePending);
+    } finally {
+      this.evaluating = false;
+    }
+  }
+
+  private async runEvaluateAutoSnapshotsPass(): Promise<void> {
     const payload = this.latestPayload;
     if (!payload) return;
-    const snapCfg: SnapshotSettings = payload.settings.snapshots;
-    if (!snapCfg.enabled || snapCfg.scope === 'off') return;
+    const snapCfg: SnapshotSettings | undefined = payload.settings?.snapshots;
+    if (!snapCfg || !snapCfg.enabled || snapCfg.scope === 'off') return;
 
     const now = Date.now();
     const initialDelayMs = Math.max(90, Math.min(240, snapCfg.initialDelaySec)) * 1000;
     const intervalMs = Math.max(5, snapCfg.intervalMin) * 60 * 1000;
     const targetTierSet = new Set(snapCfg.targetTierIds || []);
-    const vaultRoot = resolveVaultRoot(payload.settings.dvr.vaultFolder);
+    const vaultRoot = resolveVaultRoot(payload.settings?.dvr?.vaultFolder);
 
-    let launched = 0;
     for (const model of payload.models) {
-      if (launched >= 2) break; // keep background light
+      if (this.inFlight.size >= 2) break; // keep background light across overlapping ticks
       if (snapCfg.scope === 'tiers' && !targetTierSet.has(model.tierId)) continue;
 
       const uname = sanitizeVaultSegment(model.username);
       if (this.inFlight.has(uname)) continue;
 
-      const live = payload.liveRooms[uname] || payload.liveRooms[model.username.toLowerCase()];
+      const live =
+        payload.liveRooms[uname] ||
+        payload.liveRooms[model.username] ||
+        payload.liveRooms[model.username.toLowerCase()];
       if (!live || !isPublicShow(live.currentShow)) continue;
 
       const tracker = this.sessions.get(uname);
       if (!tracker) continue;
+      if (tracker.retryAfterMs && now < tracker.retryAfterMs) continue;
 
       const dueInitial =
         !tracker.initialCaptured && now - tracker.sessionStartedAtMs >= initialDelayMs;
@@ -129,7 +174,6 @@ export class SnapshotManager {
 
       if (!dueInitial && !duePeriodic) continue;
 
-      launched += 1;
       this.inFlight.add(uname);
       void this.captureBackgroundSnapshot(
         uname,
@@ -155,80 +199,93 @@ export class SnapshotManager {
     tracker: ModelSessionTracker
   ): Promise<void> {
     const dirs = getModelVaultDirs(vaultRoot, username);
-    await fs.mkdir(dirs.snapshotsDir, { recursive: true });
+    const destPath = path.join(dirs.snapshotsDir, `${buildSnapshotTimestampSlug()}_auto.jpg`);
+    try {
+      await fs.mkdir(dirs.snapshotsDir, { recursive: true });
+      const ffmpeg = this.getFfmpeg();
 
-    const tsSlug = new Date()
-      .toISOString()
-      .replace(/[:.]/g, '-')
-      .replace('T', '_')
-      .slice(0, 19);
-    const destPath = path.join(dirs.snapshotsDir, `${tsSlug}_auto.jpg`);
-    const ffmpeg = this.getFfmpeg();
-
-    let captured = false;
-    if (ffmpeg.available) {
-      const resolved = await this.resolveStream(username);
-      if (resolved.ok && resolved.hlsUrl) {
-        captured = await captureHlsSingleFrame(ffmpeg, resolved.hlsUrl, destPath);
-      }
-    }
-
-    if (!captured && fallbackImageUrl && /^https?:\/\//i.test(fallbackImageUrl)) {
-      try {
-        const res = await net.fetch(fallbackImageUrl);
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          if (buf.length >= MIN_VALID_IMAGE_BYTES) {
-            await fs.writeFile(destPath, buf);
-            captured = true;
-          }
+      let captured = false;
+      if (ffmpeg.available) {
+        const resolved = await this.resolveStream(username);
+        if (resolved.ok && resolved.hlsUrl) {
+          captured = await captureHlsSingleFrame(ffmpeg, resolved.hlsUrl, destPath);
         }
-      } catch {
-        // ignore fallback image error
       }
-    }
 
-    tracker.initialCaptured = true;
-    tracker.lastCaptureAtMs = Date.now();
+      if (!captured && fallbackImageUrl && /^https?:\/\//i.test(fallbackImageUrl)) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10_000);
+        try {
+          const res = await net.fetch(fallbackImageUrl, { signal: controller.signal });
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.ok && (!contentType || contentType.startsWith('image/'))) {
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (buf.length >= MIN_VALID_IMAGE_BYTES) {
+              await fs.writeFile(destPath, buf);
+              captured = true;
+            }
+          }
+        } catch {
+          // ignore fallback image error
+        } finally {
+          clearTimeout(timer);
+        }
+      }
 
-    if (!captured || !fsSync.existsSync(destPath)) {
-      return;
-    }
+      if (!captured || !fsSync.existsSync(destPath)) {
+        tracker.retryAfterMs = Date.now() + 90_000;
+        return;
+      }
 
-    const bytes = await fs.readFile(destPath);
-    if (bytes.length < MIN_VALID_IMAGE_BYTES) {
-      await fs.unlink(destPath).catch(() => {});
-      return;
-    }
+      const bytes = await fs.readFile(destPath);
+      if (bytes.length < MIN_VALID_IMAGE_BYTES) {
+        await fs.unlink(destPath).catch(() => {});
+        tracker.retryAfterMs = Date.now() + 90_000;
+        return;
+      }
 
-    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
-    if (tracker.lastHash && tracker.lastHash === hash) {
-      // Static / duplicate frame — discard silently
-      await fs.unlink(destPath).catch(() => {});
-      return;
-    }
-    tracker.lastHash = hash;
+      tracker.initialCaptured = true;
+      tracker.retryAfterMs = undefined;
+      tracker.lastCaptureAtMs = Date.now();
 
-    const item = await this.finalizeSnapshotFile({
-      username,
-      destPath,
-      sizeBytes: bytes.length,
-      source: 'auto',
-      hash,
-      isPinned,
-      currentPrimaryThumb,
-      snapCfg,
-    });
+      const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+      if (tracker.lastHash && tracker.lastHash === hash) {
+        // Static / duplicate frame — discard silently
+        await fs.unlink(destPath).catch(() => {});
+        return;
+      }
+      tracker.lastHash = hash;
 
-    const autoSetPrimary = Boolean(snapCfg.autoSelectPrimaryThumbnail && !isPinned);
-    this.onCaptured({ username, item, autoSetPrimary });
-
-    if (snapCfg.maxSnapshotsPerModel > 0) {
-      await this.enforcePerModelCap(
-        dirs.snapshotsDir,
-        snapCfg.maxSnapshotsPerModel,
-        autoSetPrimary ? item.mediaUrl : currentPrimaryThumb
+      const liveModel = this.latestPayload?.models.find(
+        (m) => sanitizeVaultSegment(m.username) === username
       );
+      const livePinned = liveModel ? Boolean(liveModel.thumbnailPinned) : isPinned;
+      const livePrimaryThumb = liveModel?.thumbnail ?? currentPrimaryThumb;
+
+      const item = await this.finalizeSnapshotFile({
+        username,
+        destPath,
+        sizeBytes: bytes.length,
+        source: 'auto',
+        hash,
+        isPinned: livePinned,
+        currentPrimaryThumb: livePrimaryThumb,
+        snapCfg,
+      });
+
+      const autoSetPrimary = Boolean(snapCfg.autoSelectPrimaryThumbnail && !livePinned);
+      this.onCaptured({ username, item, autoSetPrimary });
+
+      if (snapCfg.maxSnapshotsPerModel > 0) {
+        await enforceSnapshotPerModelCap(
+          dirs.snapshotsDir,
+          snapCfg.maxSnapshotsPerModel,
+          livePrimaryThumb
+        );
+      }
+    } catch {
+      await fs.unlink(destPath).catch(() => {});
+      tracker.retryAfterMs = Date.now() + 90_000;
     }
   }
 
@@ -245,20 +302,15 @@ export class SnapshotManager {
     const dirs = getModelVaultDirs(params.vaultRoot, uname);
     await fs.mkdir(dirs.snapshotsDir, { recursive: true });
 
-    const tsSlug = new Date()
-      .toISOString()
-      .replace(/[:.]/g, '-')
-      .replace('T', '_')
-      .slice(0, 19);
     const suffix = params.source === 'manual' ? 'snap' : params.source;
-    const destPath = path.join(dirs.snapshotsDir, `${tsSlug}_${suffix}.jpg`);
+    const destPath = path.join(dirs.snapshotsDir, `${buildSnapshotTimestampSlug()}_${suffix}.jpg`);
 
     let captured = false;
     if (params.dataUrl && params.dataUrl.startsWith('data:image/')) {
       const base64Part = params.dataUrl.split(',')[1];
       if (base64Part) {
         const buf = Buffer.from(base64Part, 'base64');
-        if (buf.length > 512) {
+        if (buf.length >= MIN_VALID_IMAGE_BYTES) {
           await fs.writeFile(destPath, buf);
           captured = true;
         }
@@ -276,11 +328,22 @@ export class SnapshotManager {
     }
 
     if (!captured || !fsSync.existsSync(destPath)) {
+      await fs.unlink(destPath).catch(() => {});
       return null;
     }
 
     const bytes = await fs.readFile(destPath);
+    if (bytes.length < MIN_VALID_IMAGE_BYTES) {
+      await fs.unlink(destPath).catch(() => {});
+      return null;
+    }
     const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+
+    const liveModel = this.latestPayload?.models.find(
+      (m) => sanitizeVaultSegment(m.username) === uname
+    );
+    const livePinned = liveModel ? Boolean(liveModel.thumbnailPinned) : params.isPinned;
+    const livePrimaryThumb = liveModel?.thumbnail ?? params.currentPrimaryThumb;
 
     const item = await this.finalizeSnapshotFile({
       username: uname,
@@ -288,13 +351,13 @@ export class SnapshotManager {
       sizeBytes: bytes.length,
       source: params.source,
       hash,
-      isPinned: params.isPinned,
-      currentPrimaryThumb: params.currentPrimaryThumb,
+      isPinned: livePinned,
+      currentPrimaryThumb: livePrimaryThumb,
       snapCfg: params.snapCfg,
     });
 
     const autoSetPrimary = Boolean(
-      params.snapCfg.autoSelectPrimaryThumbnail && !params.isPinned
+      params.snapCfg.autoSelectPrimaryThumbnail && !livePinned
     );
     const evt: SnapshotCapturedEvent = {
       username: uname,
@@ -304,10 +367,10 @@ export class SnapshotManager {
     this.onCaptured(evt);
 
     if (params.snapCfg.maxSnapshotsPerModel > 0) {
-      await this.enforcePerModelCap(
+      await enforceSnapshotPerModelCap(
         dirs.snapshotsDir,
         params.snapCfg.maxSnapshotsPerModel,
-        autoSetPrimary ? item.mediaUrl : params.currentPrimaryThumb
+        livePrimaryThumb
       );
     }
 
@@ -354,48 +417,5 @@ export class SnapshotManager {
     };
   }
 
-  private async enforcePerModelCap(
-    snapshotsDir: string,
-    cap: number,
-    primaryThumbUrl: string
-  ): Promise<void> {
-    let entries: fsSync.Dirent[] = [];
-    try {
-      entries = await fs.readdir(snapshotsDir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-
-    const items: Array<{ fullPath: string; mtimeMs: number; protected: boolean }> = [];
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      const ext = path.extname(entry.name).toLowerCase();
-      if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) continue;
-      const fullPath = path.join(snapshotsDir, entry.name);
-      const mediaUrl = buildVaultMediaUrl(fullPath);
-      const st = await fs.stat(fullPath).catch(() => null);
-      if (!st) continue;
-      const meta = await readSidecarMeta<SnapshotSidecarMeta>(fullPath);
-      const isProtected =
-        Boolean(meta?.isStarred) ||
-        Boolean(
-          primaryThumbUrl &&
-            (primaryThumbUrl === mediaUrl ||
-              decodeURIComponent(primaryThumbUrl).includes(path.resolve(fullPath)))
-        );
-      items.push({ fullPath, mtimeMs: st.mtimeMs, protected: isProtected });
-    }
-
-    if (items.length <= cap) return;
-    const removable = items
-      .filter((i) => !i.protected)
-      .sort((a, b) => a.mtimeMs - b.mtimeMs);
-    let excess = items.length - cap;
-    for (const target of removable) {
-      if (excess <= 0) break;
-      await fs.unlink(target.fullPath).catch(() => {});
-      await fs.unlink(`${target.fullPath}.meta.json`).catch(() => {});
-      excess -= 1;
-    }
-  }
+  // Retention logic delegated to standalone exported helper enforceSnapshotPerModelCap in snapshotRetention.ts.
 }

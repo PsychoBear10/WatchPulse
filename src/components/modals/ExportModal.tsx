@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
@@ -36,6 +36,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
     () => [...data.tiers].sort((a, b) => a.order - b.order),
     [data.tiers]
   );
+
+  useEffect(() => {
+    if (
+      tierScope !== 'all' &&
+      tierScope !== 'inbox' &&
+      !data.tiers.some((t) => t.id === tierScope)
+    ) {
+      setTierScope('all');
+    }
+  }, [data.tiers, tierScope]);
 
   const scopedModels = useMemo(() => {
     if (tierScope === 'all') return data.models;
@@ -181,7 +191,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
             <select
               value={tierScope}
               onChange={(e) => setTierScope(e.target.value)}
-              className="bg-[#0C0F16] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
+              className="studio-input !w-auto text-xs !px-2.5 !py-1.5 cursor-pointer"
             >
               <option value="all">All Models ({data.models.length})</option>
               <option value="inbox">

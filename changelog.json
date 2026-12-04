@@ -7,6 +7,216 @@
   },
   "releases": [
     {
+      "displayVersion": "v4.07",
+      "semver": "4.0.7",
+      "date": "2026-12-04",
+      "releaseType": "Native mega.nz Embedded VOD & Comprehensive Stability Release",
+      "summary": "Adds instant native mega.nz embedded video playback (supporting share links, legacy #! links, /embed/ links, and <iframe> HTML snippets) in External VOD and Purge Queue, and resolves 7 Critical, 40 High, 32 Medium, and 12 Low stability, DVR/FFmpeg, storage, Vault UI, Watch Wall, and TypeScript IPC contract issues across the entire application.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.06 — preserves all models, tiers, recordings, snapshots, chapters, External VOD entries, and settings automatically.",
+      "changes": [
+        {
+          "category": "Native mega.nz Embedded Video Support in External VOD",
+          "items": [
+            "Accepted standard https://mega.nz/file/<ID>#<KEY>, direct /embed/<ID>#<KEY>, legacy #!<ID>!<KEY>, and pasted <iframe> embed snippets in both External VOD and Purge Queue -> Link Cloud VOD, automatically normalizing to https://mega.nz/embed/<ID>#<KEY> with decryption keys preserved.",
+            "Routed mega.nz embeds directly into WatchPulse's built-in <webview> player immediately without waiting on the 13s HTTP stream sniffer or running broken FFmpeg probes, alongside dedicated Mega Embed card badges.",
+            "Unmuted embedded mega.nz and webview VOD playback by default with an Audio On / Muted toggle button and Snap frame capture support in the External VOD player.",
+            "Added serialized hidden-window Mega.nz preview thumbnail extraction into Vault's storyboard cache so Mega Embed VOD cards display real 16:9 thumbnails automatically."
+          ]
+        },
+        {
+          "category": "Stage Mode & Header Version Badge",
+          "items": [
+            "Restored v4.0.6 Stage mode playback pipeline and container behavior across LiveMonitorView, LiveStreamPlayer, SeamlessWebView, and App.",
+            "Replaced hardcoded v4.06 header/settings version strings with dynamic version resolution synced from package.json (displaying v4.07 cleanly)."
+          ]
+        },
+        {
+          "category": "Critical & High DVR, FFmpeg, Storage & IPC Stability",
+          "items": [
+            "Hardened ExternalVodProxy streaming with pipeline teardown and SSRF/cookie isolation, added single-flight Auto-DVR evaluation locks, fixed B-frame PTS & keyframe A/V sync in remuxTsToMp4, and guarded interrupted .ts recovery and stopRecording process exits.",
+            "Eliminated JsonStorageService save() vs saveSync() races with monotonic sequence guards and atomic .bak.json writes, synchronized Vault/Tray/External-VOD paths across IPC, added symlink/..name path boundary safety, and typed all preload IPC contracts.",
+            "Fixed Cloud Backup Reminder snooze timer resets, Windows case-insensitive pinned-thumbnail retention, background stage focus isolation (inert), HLS recovery, PiP close/drag guards, undo/redo metadata preservation, and DST/overnight schedule tracking."
+          ]
+        },
+        {
+          "category": "Vault Player, Watch Wall & Modal Polish",
+          "items": [
+            "Eliminated 600% storyboard card flash before image load, added Lightbox retention reconciliation and Unpin parity, added chapter operation locks and readyState frame-capture guards, and added Escape closing to Vault modals.",
+            "Staggered 24-tile Watch Wall mounting to prevent decoder/IPC stampedes, excluded non-public rooms when Wall filter is Public Only, aligned Fill Wall counts and offline Grid thumbnail resolution, and resolved modal/input edge bugs across Settings, Model Case File, Import, Export, Schedule Matrix, Recycling Bin, Kanban, Data Grid, and Home."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.06",
+      "semver": "4.0.6",
+      "date": "2026-12-04",
+      "releaseType": "Zero-Lag DVR Audio Sync, Ranged Video Chapters, Auto-DVR Button Sync, PiP Refresh, Lightbox Nav & Purge Queue",
+      "summary": "Eliminates remaining recorded audio lag via -copyts clock-preserved capture + lossless-video sample-locked audio finalization, syncs Case File Auto-DVR immediately with Stage/Home DVR buttons and active auto-recordings, upgrades Video Chapters to explicit Start -> End segments, clarifies Clip Trimmer Instant Copy vs Re-encode labels, replaces the leftover PiP Video-Only toggle with instant Snap, adds Prev/Next buttons + arrow navigation to the Vault Snapshot Lightbox, and adds a configurable low-storage Cloud Backup Reminder with a Vault Purge Queue review tab and Backed Up tracking.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.05 — preserves all recordings, snapshots, chapters, and settings automatically.",
+      "changes": [
+        {
+          "category": "Zero-Lag DVR Audio Sync & Clip Trimmer Polish",
+          "items": [
+            "Preserved origin HLS CDN timestamps across split video/audio playlists using -copyts -muxdelay 0 -muxpreload 0 during live DVR capture.",
+            "Upgraded MP4 finalization (remuxTsToMp4) to align streams cleanly on the first shared keyframe and keep video lossless (-c:v copy) while sample-locking AAC audio via aresample=async=1.",
+            "Clarified the optional trimmer toggle as Re-encode Exact Cut (High Quality · High CPU Usage) and moved Instant Copy clarity onto Export Clip (Instant Copy)."
+          ]
+        },
+        {
+          "category": "Ranged Video Chapters, Snapshot Lightbox Nav & PiP Refresh",
+          "items": [
+            "Added explicit Start -> End timestamp ranges per Video Chapter, visual timeline segment bars, inline Start/End editing, and a Save Range as Chapter button directly inside the Clip Trimmer.",
+            "Added Previous / Next side navigation buttons, Left/Right keyboard arrows, and an index counter to the Vault Snapshot Lightbox.",
+            "Removed the retired Video-Only (Tv) button from PiP View Mode and replaced it with instant Snapshot capture (Camera) + updated v4 frosted HUD."
+          ]
+        },
+        {
+          "category": "Case File Auto-DVR Sync & Low-Storage Cloud Backup Reminder",
+          "items": [
+            "Made the Case File Auto-DVR button commit immediately, unified Stage/Home DVR buttons to show both model-level and Tier Auto-DVR consistently, and stopped active non-manual auto-DVR recordings automatically when turned off.",
+            "Added configurable Low-Storage Cloud Backup Reminders (dismissible Vault top banner + once-per-crossing Windows alert at 10% / 3% headroom) and a Vault Purge Queue tab with Smart Backed Up tracking and non-destructive External VOD cloud link saving."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.05",
+      "semver": "4.0.5",
+      "date": "2026-12-04",
+      "releaseType": "Background Stage Mode, Video Chapters, Local-Time Recording Names, Instant Copy Trim & High-Contrast Tags",
+      "summary": "Fixes stretched video storyboards above 480p and repairs legacy strips, switches clip trimming to instant lossless stream-copy by default, adds a DVR filter on Home, replaces Moment Pins with full Video Chapters + scene descriptions, names new recordings DD-MM-YY (HH-MM) in local time with full rename support, shortens Expected (< 1 hr) to Expected with high-contrast frosted badges, and lets Stage Mode stay live with audio in the background across tabs with a quick-return pill beside DVR.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.04 — automatically repairs stretched legacy .strip.jpg thumbnails in Vault and preserves existing pins as chapters.",
+      "changes": [
+        {
+          "category": "Vault Video Chapters, Naming & Instant Stream-Copy Trimming",
+          "items": [
+            "Replaced Moment Pins with Video Chapters (title + short scene description) featuring timeline markers, Prev/Next Chapter navigation, inline chapter editing, scene search, and a quick Clip Chapter shortcut into the trimmer.",
+            "Saved new DVR recordings using your local start time as DD-MM-YY (HH-MM).mp4 and unlocked renaming for both Recordings and Clips (moving .meta.json and .strip.jpg sidecars cleanly).",
+            "Defaulted clip trimming to instant lossless stream-copy (-c copy) with near-zero CPU usage while keeping Re-encode Exact Cut as an optional unchecked toggle."
+          ]
+        },
+        {
+          "category": "Stretched Thumbnail Fix & Auto-Repair",
+          "items": [
+            "Updated FFmpeg storyboard generation to normalize SAR=1 and aspect-preserve inside exact 320x180 (16:9) padded tiles, prevented single-frame fallbacks from stretching 600% in Vault cards, and auto-regenerated legacy stretched strips."
+          ]
+        },
+        {
+          "category": "Background Stage Mode, Home DVR Filter & High-Contrast Tags",
+          "items": [
+            "Added Keep in Bg toggle in Stage Mode so streams and audio keep playing smoothly across tabs, paired with a quick-return Stage pill + Stop button right beside the TopNav DVR pill.",
+            "Added DVR (N) filter on Home counting both model-level and tier-inherited Auto-DVR models.",
+            "Renamed Expected (< 1 hr) to Expected and upgraded card status/prediction pills to high-contrast dark frosted backing with distinct Indigo (Usual), Cyan (Expected), Orange (Due), and Emerald (PUBLIC) colors."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.04",
+      "semver": "4.0.4",
+      "date": "2026-12-02",
+      "releaseType": "Background External VOD Downloads, VOD Thumbnails, Local VOD & Window Mode Switch",
+      "summary": "Adds non-blocking background External VOD downloading with live progress bars both on Vault cards and inside the TopNav DVR popover, fixes FFmpeg allowed_segment_extensions errors, pulls preview thumbnails for External VODs and backfills missing thumbnails on existing Vault videos, fixes local External VOD playback & quoted path handling, and makes the Green/Yellow traffic-light buttons act as a clean Fullscreen / Standard Maximized switch (starting in Fullscreen by default).",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.03 — automatically backfills missing storyboard thumbnails for existing downloaded Vault videos.",
+      "changes": [
+        {
+          "category": "Background External VOD Downloads & FFmpeg Compatibility",
+          "items": [
+            "Built VodDownloadManager in Electron main process so online External VOD downloads continue smoothly in the background even when switching views.",
+            "Added live download progress bars (percentage, MB downloaded, speed, and Cancel action) both on External VOD cards / Vault Player header and inside the TopNav DVR dropdown alongside live DVR recordings.",
+            "Passed -allowed_extensions ALL, -allowed_segment_extensions ALL, and -extension_picky 0 (with legacy fallback & loopback proxy fallback) to fix FFmpeg 8.x segment extension rejections on disguised HLS CDNs."
+          ]
+        },
+        {
+          "category": "External VOD Thumbnails, Local Playback & Vault Backfill",
+          "items": [
+            "Pulled and cached 16:9 preview thumbnails for External VOD cards (extracting og:image/poster or stream frame for online URLs, and FFmpeg video frames for local PC video files).",
+            "Added silent background backfill so existing downloaded Vault videos missing storyboards automatically receive thumbnails.",
+            "Fixed local External VOD 403 race conditions via eager path registration, stripped Windows Copy-as-path quotes and file:/// URIs cleanly, and added extra container MIME types."
+          ]
+        },
+        {
+          "category": "Window Startup & Traffic-Light Switch",
+          "items": [
+            "Default startup launches cleanly in Complete Fullscreen view, while Green switches to Complete Fullscreen and Yellow switches cleanly to Standard Maximized view."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.03",
+      "semver": "4.0.3",
+      "date": "2026-12-02",
+      "releaseType": "External VOD Streaming, Smooth Clip Trimmer, A/V Sync & Default Icon Fix",
+      "summary": "Upgrades Local Vault with a smooth unified dual-handle Clip Trimmer (no mandatory pinning), Clip Renaming, Prev/Next Pin navigation, dedicated External VOD tab with internal streaming + optional download, fixes DVR/Clip A/V audio lag, excludes Pinned/Starred snapshots from rolling retention limits, prioritizes pinned/auto thumbnails on Home cards, unifies the Stage bar with a Snapshot capture button, and embeds the WatchPulse icon natively across Windows installers & shortcuts.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.02 — converts existing Custom Recording links cleanly into External VOD entries without data loss.",
+      "changes": [
+        {
+          "category": "Home Screen & Live Monitor Stage",
+          "items": [
+            "Home cards now display pinned Vault snapshots or auto-captured thumbnails first before falling back to live thumbnails or initials.",
+            "Removed the circular Refresh Previews button in Live Monitor and added a direct Snapshot capture button inside a uniform 2-row Stage header layout that stays identical regardless of username length."
+          ]
+        },
+        {
+          "category": "Vault Player, Smooth Trimmer, Clip Rename & Pins",
+          "items": [
+            "Replaced the rough split trim sliders with a smooth interactive dual-handle timeline (live frame scrub preview, editable MM:SS inputs, -1s/+1s steppers, Loop Selection preview, and zero compulsory spot-pinning).",
+            "Added Clip Rename (Pencil button on Clip cards & Player header) to customize clip filenames anytime.",
+            "Added Prev Pin / Next Pin navigation buttons (plus [ / ] hotkeys) inside the Vault player to hop directly between pinned moment markers."
+          ]
+        },
+        {
+          "category": "External VOD Section (Online Links & Local Files)",
+          "items": [
+            "Renamed Custom Recording Links in Model Case File to External VOD with support for both online URLs and local PC video files.",
+            "Added a dedicated External VOD tab inside each model's Media Vault with background stream resolution (via Electron network sniffer + local loopback proxy + hls.js) to stream links directly inside WatchPulse's inbuilt player, plus an optional Download to Vault action."
+          ]
+        },
+        {
+          "category": "Audio Sync, Snapshot Rotation & Windows Default Icon",
+          "items": [
+            "Fixed A/V lag across live DVR HLS capture, .ts-to-.mp4 remuxing, and frame-accurate clip trimming (with aresample=async=1:first_pts=0 and -avoid_negative_ts make_zero).",
+            "Updated Max Snapshots Kept Per Model rotation so Pinned and Starred snapshots do not count toward the limit and are never auto-deleted when older unstarred snapshots rotate out.",
+            "Enabled native Windows executable resource embedding (signAndEditExecutable), unpacked build icon assets out of app.asar, configured AppUserModelID, and set NSIS installer/uninstaller/shortcut icons so WatchPulse uses its own icon automatically on fresh installs and updates."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.02",
+      "semver": "4.0.2",
+      "date": "2026-12-02",
+      "releaseType": "Home Case File Hub, Minimalistic UI & Contrast Polish",
+      "summary": "Introduces the new Model Case File Home screen as default startup view with the top-left WatchPulse logo acting as a Home button, removes the Video Only toggle from Stage and Under the Hood from Settings, fixes Dark/Grey/Light glass contrast, and streamlines buttons with icon-first minimalism.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.01 — preserves all models, tiers, Case File stats, Vault files, and settings.",
+      "changes": [
+        {
+          "category": "Home Screen & Logo Home Navigation",
+          "items": [
+            "Added the new Home screen as the default startup view displaying all models in a Vault-style 16:9 liquid-card directory where clicking any card opens her Full Model Case File.",
+            "Turned the top-left WatchPulse logo into an active Home navigation button (also accessible via Ctrl+H / Ctrl+0) with quick live/usual/due filters and one-click Stage, Vault, and Auto-DVR icons."
+          ]
+        },
+        {
+          "category": "Stage, Settings & UI Decluttering",
+          "items": [
+            "Removed the redundant Video Only toggle button from Stage controls while keeping native pure video streaming active.",
+            "Removed the Under the Hood (raw JSON / code editor) tab from Settings.",
+            "Decluttered toolbars and cards across TopNav, Live Monitor, Vault, Case File, and Triage views by removing repetitive labels and switching common actions to crisp icons and compact pills."
+          ]
+        },
+        {
+          "category": "Theme Contrast & Liquid Glass Fixes",
+          "items": [
+            "Implemented .liquid-card and .liquid-panel frosted glass surfaces and boosted Dark/Grey/Light secondary text contrast so card stats, timestamps, and subtitles remain legible across all modes.",
+            "Replaced remaining hardcoded dark dropdown and input backgrounds with theme-adaptive studio inputs."
+          ]
+        }
+      ]
+    },
+    {
       "displayVersion": "v4.01",
       "semver": "4.0.1",
       "date": "2026-12-01",

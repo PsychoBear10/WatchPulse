@@ -3,7 +3,7 @@ export const RESERVED_DECK_KEYS = new Set([' ', 'SPACE', 'Z', 'BACKSPACE', 'ESCA
 export function normalizeHotkey(key: string): string {
   const cleaned = key.trim().toUpperCase();
   if (!cleaned) return '';
-  if (cleaned === ' ') return '';
+  if (RESERVED_DECK_KEYS.has(cleaned)) return '';
   return cleaned.slice(0, 1);
 }
 

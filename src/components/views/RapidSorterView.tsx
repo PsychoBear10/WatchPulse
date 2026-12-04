@@ -206,9 +206,25 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
       : { name: data.inbox.name, color: data.inbox.color };
   }, [activeModel, data.inbox, sortedTiers]);
 
+  const flashTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    };
+  }, []);
+
   const triggerFlash = useCallback((color: string) => {
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+    }
     setFlashColor(color);
-    window.setTimeout(() => setFlashColor(null), 260);
+    flashTimerRef.current = window.setTimeout(() => {
+      flashTimerRef.current = null;
+      setFlashColor(null);
+    }, 260);
   }, []);
 
   const handleAssignTier = useCallback(
@@ -334,11 +350,17 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     notify('Reviewing skipped cards', 'info');
   }, [notify]);
 
+  const skipUsernameBlurCommitRef = useRef(false);
+
   useEffect(() => {
     setUsernameDraft(activeModel?.username ?? '');
   }, [activeModel?.id, activeModel?.username]);
 
   const commitUsernameDraft = useCallback(() => {
+    if (skipUsernameBlurCommitRef.current) {
+      skipUsernameBlurCommitRef.current = false;
+      return;
+    }
     if (!activeModel) return;
     const clean = sanitizeUsername(usernameDraft);
     if (!clean) {
@@ -364,6 +386,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     if (hasOpenModal) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       // Pressing Escape inside an inspector field returns focus to keyboard sorting
@@ -468,10 +491,10 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {/* Sub-header Deck Controls */}
-      <div className="px-5 py-3 border-b border-white/[0.07] bg-[#0C0F16] flex flex-wrap items-center justify-between gap-3">
+      <div className="px-5 py-3 border-b border-white/[0.07] liquid-bar flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-slate-400">Deck Queue:</span>
+            <span className="text-xs font-medium text-slate-400">Deck:</span>
             <select
               value={sourceFilter}
               onChange={(e) => {
@@ -481,8 +504,9 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                 setDeckHistory([]);
                 setSessionSorted(0);
                 updateSettings({ deckSourceFilter: e.target.value });
+                e.currentTarget.blur();
               }}
-              className="bg-[#151924] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-100 focus:outline-none focus:border-indigo-500"
+              className="studio-input !w-auto text-xs font-medium !py-1.5 cursor-pointer"
             >
               <option value="inbox">
                 {data.inbox.name} ({countForFilter('inbox')})
@@ -538,7 +562,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-all active:scale-95"
           >
             <Plus className="w-3.5 h-3.5" />
-            + Add Model
+            Add
           </button>
 
           <button
@@ -1051,7 +1075,11 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                             commitUsernameDraft();
                             (e.target as HTMLInputElement).blur();
                           } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            skipUsernameBlurCommitRef.current = true;
                             setUsernameDraft(activeModel.username);
+                            (e.target as HTMLInputElement).blur();
                           }
                         }}
                         className="studio-input text-xs font-mono py-1.5"

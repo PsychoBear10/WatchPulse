@@ -1,9 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   CircleDot,
+  Download,
   Film,
   FolderOpen,
+  MonitorPlay,
   Moon,
   Pause,
   Play,
@@ -12,16 +14,25 @@ import {
   Square,
   Sun,
   Trash2,
+  Volume2,
+  X,
   Zap,
 } from 'lucide-react';
 import { desktopBridge } from '../services/bridge';
 import { useAppStore } from '../store/useAppStore';
 import { ActiveView, ThemeMode } from '../types/models';
+import {
+  FALLBACK_APP_VERSION,
+  formatWatchPulseVersionBadge,
+} from '../utils/appVersion';
 import { WatchPulseLogo } from './common/WatchPulseLogo';
 
 interface TopNavProps {
   activeView: ActiveView;
   onChangeView: (view: ActiveView) => void;
+  backgroundStageModel?: { id: string; username: string; displayName: string } | null;
+  onReturnToBackgroundStage?: () => void;
+  onStopBackgroundStage?: () => void;
   onOpenImport?: () => void;
   onOpenExport?: () => void;
   onOpenTrash: () => void;
@@ -31,6 +42,9 @@ interface TopNavProps {
 export const TopNav: React.FC<TopNavProps> = ({
   activeView,
   onChangeView,
+  backgroundStageModel,
+  onReturnToBackgroundStage,
+  onStopBackgroundStage,
   onOpenTrash,
   onOpenSettings,
 }) => {
@@ -40,10 +54,65 @@ export const TopNav: React.FC<TopNavProps> = ({
     liveRoomsByUsername,
     setThemeMode,
     dvrStatus,
+    activeVodDownloads,
     stopRecording,
     toggleDvrPaused,
+    cancelBackgroundVodDownload,
   } = useAppStore();
   const [dvrPopoverOpen, setDvrPopoverOpen] = useState(false);
+  const [appVersion, setAppVersion] = useState(FALLBACK_APP_VERSION);
+  const dvrPopoverContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!desktopBridge.isElectron()) return;
+    let active = true;
+    void desktopBridge
+      .getAppInfo()
+      .then((info) => {
+        if (active && info?.version) {
+          setAppVersion(info.version);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+  const dvrPillVisible =
+    desktopBridge.isElectron() &&
+    ((dvrStatus?.active.length ?? 0) > 0 ||
+      activeVodDownloads.length > 0 ||
+      Boolean(dvrStatus?.pausedByGuardrail) ||
+      Boolean(data.settings.dvr?.enabled));
+
+  useEffect(() => {
+    if (!dvrPillVisible && dvrPopoverOpen) {
+      setDvrPopoverOpen(false);
+    }
+  }, [dvrPillVisible, dvrPopoverOpen]);
+
+  useEffect(() => {
+    if (!dvrPopoverOpen) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (
+        dvrPopoverContainerRef.current &&
+        !dvrPopoverContainerRef.current.contains(e.target as Node)
+      ) {
+        setDvrPopoverOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDvrPopoverOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [dvrPopoverOpen]);
 
   const totalCount = data.models.length;
   const inboxCount = data.models.filter((m) => m.tierId === 'inbox').length;
@@ -52,14 +121,14 @@ export const TopNav: React.FC<TopNavProps> = ({
   const liveCount = Object.keys(liveRoomsByUsername).length;
   const activeTheme = data.settings.themeMode || 'dark';
 
-  const [isMaximized, setIsMaximized] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(true);
   const isElectron = desktopBridge.isElectron();
 
   useEffect(() => {
     if (!isElectron) return;
-    desktopBridge.isWindowMaximized().then(setIsMaximized).catch(() => {});
-    return desktopBridge.onWindowMaximizeChange((maximized) => {
-      setIsMaximized(maximized);
+    desktopBridge.isWindowFullscreen().then(setIsFullScreen).catch(() => {});
+    return desktopBridge.onWindowFullscreenChange((fsState) => {
+      setIsFullScreen(fsState);
     });
   }, [isElectron]);
 
@@ -90,20 +159,20 @@ export const TopNav: React.FC<TopNavProps> = ({
   }> = [
     {
       id: 'live',
-      label: 'Live Monitor',
+      label: 'Live',
       icon: <Radio className="w-3.5 h-3.5" />,
       shortcut: 'Ctrl+1',
       badge: liveCount > 0 ? liveCount : undefined,
     },
     {
       id: 'sorter',
-      label: 'Triage Model Library',
+      label: 'Triage',
       icon: <Zap className="w-3.5 h-3.5" />,
       shortcut: 'Ctrl+2',
     },
     {
       id: 'vault',
-      label: 'Local Vault',
+      label: 'Vault',
       icon: <Film className="w-3.5 h-3.5" />,
       shortcut: 'Ctrl+5',
     },
@@ -118,21 +187,33 @@ export const TopNav: React.FC<TopNavProps> = ({
       }}
       className="h-14 shrink-0 px-4 liquid-glass-header flex items-center justify-between gap-3 select-none z-10 transition-colors app-region-drag"
     >
-      {/* Left: Brand + View Switcher */}
-      <div className="flex items-center gap-4 app-region-no-drag">
-        <div className="flex items-center gap-2.5">
+      {/* Left: Brand (Home Button) + View Switcher */}
+      <div
+        onDoubleClick={(e) => e.stopPropagation()}
+        className="flex items-center gap-4 app-region-no-drag"
+      >
+        <button
+          type="button"
+          onClick={() => onChangeView('home')}
+          title="Home — Model Case Files (Ctrl+H)"
+          className={`flex items-center gap-2.5 text-left rounded-xl px-2 py-1 -mx-2 -my-1 transition-all cursor-pointer ${
+            activeView === 'home'
+              ? 'bg-indigo-500/15 ring-1 ring-indigo-400/35 shadow-sm'
+              : 'hover:bg-white/[0.06]'
+          }`}
+        >
           <WatchPulseLogo size="md" />
           <div className="leading-tight min-w-0">
             <div className="text-sm font-semibold tracking-tight text-white flex items-center gap-1.5">
               <span>WatchPulse</span>
               <span className="text-[10px] font-mono font-medium px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
-                v4.01
+                {formatWatchPulseVersionBadge(appVersion)}
               </span>
             </div>
             <div className="text-[10px] text-slate-400 flex items-center gap-1.5 whitespace-nowrap truncate">
-              <span>{totalCount} models</span>
+              <span>{totalCount}</span>
               <span className="text-slate-400">•</span>
-              <span>{inboxCount} unsorted</span>
+              <span>{inboxCount} new</span>
               {totalCount > 0 && (
                 <>
                   <span className="text-slate-400">•</span>
@@ -144,7 +225,7 @@ export const TopNav: React.FC<TopNavProps> = ({
               )}
             </div>
           </div>
-        </div>
+        </button>
 
         <nav className="flex items-center p-1 rounded-2xl liquid-segmented">
           {navItems.map((item) => {
@@ -176,38 +257,90 @@ export const TopNav: React.FC<TopNavProps> = ({
         </nav>
       </div>
 
-      {/* Right: DVR Indicator + Theme Switcher + Save Status + Actions + iMac Window Controls */}
-      <div className="flex items-center gap-2 app-region-no-drag relative">
-        {/* Active Auto-DVR Status Pill & Popover */}
-        {isElectron && ((dvrStatus?.active.length ?? 0) > 0 || dvrStatus?.pausedByGuardrail || data.settings.dvr?.enabled) && (
-          <div className="relative">
+      {/* Right: Background Stage + DVR Indicator + Theme Switcher + Save Status + Actions + iMac Window Controls */}
+      <div
+        onDoubleClick={(e) => e.stopPropagation()}
+        className="flex items-center gap-2 app-region-no-drag relative"
+      >
+        {/* Background Stage Return Pill Beside DVR Button */}
+        {backgroundStageModel && (
+          <div
+            className={`inline-flex items-center rounded-full border text-[11px] font-semibold transition-all overflow-hidden ${
+              activeView !== 'live'
+                ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-100 shadow-[0_0_14px_rgba(6,182,212,0.35)]'
+                : 'bg-indigo-500/20 border-indigo-400/45 text-indigo-200'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => onReturnToBackgroundStage?.()}
+              title={`Stream & audio active in background for @${backgroundStageModel.username}. Click to jump right back to Stage Mode.`}
+              className="inline-flex items-center gap-1.5 pl-2.5 pr-2 py-1.5 hover:bg-white/10 transition-colors cursor-pointer"
+            >
+              <Volume2 className="w-3.5 h-3.5 text-cyan-300 animate-pulse shrink-0" />
+              <MonitorPlay className="w-3 h-3 text-cyan-200 shrink-0 hidden sm:inline" />
+              <span className="max-w-[110px] truncate">
+                Stage · @{backgroundStageModel.username}
+              </span>
+            </button>
+            {onStopBackgroundStage && (
+              <button
+                type="button"
+                onClick={onStopBackgroundStage}
+                title="Stop background Stage stream"
+                className="pr-2 pl-1 py-1.5 text-slate-300 hover:text-rose-200 hover:bg-rose-500/25 transition-colors border-l border-white/15 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Active Auto-DVR + Background External VOD Downloads Pill & Popover */}
+        {dvrPillVisible && (
+          <div ref={dvrPopoverContainerRef} className="relative">
             <button
               type="button"
               onClick={() => setDvrPopoverOpen((o) => !o)}
-              title="Active Background Recordings (DVR)"
+              title="Background Recordings & External VOD Downloads"
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-semibold border transition-all ${
                 (dvrStatus?.active.length ?? 0) > 0
                   ? 'bg-rose-500/20 border-rose-400/50 text-rose-200 shadow-[0_0_12px_rgba(244,63,94,0.3)]'
-                  : dvrStatus?.pausedByGuardrail
-                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
-                    : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                  : activeVodDownloads.length > 0
+                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.28)]'
+                    : dvrStatus?.pausedByGuardrail
+                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                      : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
               }`}
             >
               <span
                 className={`w-2 h-2 rounded-full ${
                   (dvrStatus?.active.length ?? 0) > 0
                     ? 'bg-rose-400 animate-pulse'
-                    : dvrStatus?.pausedByGuardrail
-                      ? 'bg-amber-400'
-                      : 'bg-emerald-400'
+                    : activeVodDownloads.length > 0
+                      ? 'bg-cyan-400 animate-pulse'
+                      : dvrStatus?.pausedByGuardrail
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
                 }`}
               />
-              {(dvrStatus?.active.length ?? 0) > 0 ? (
-                <span>REC ({dvrStatus?.active.length})</span>
+              {(dvrStatus?.active.length ?? 0) > 0 || activeVodDownloads.length > 0 ? (
+                <span>
+                  {[
+                    (dvrStatus?.active.length ?? 0) > 0
+                      ? `REC (${dvrStatus?.active.length})`
+                      : '',
+                    activeVodDownloads.length > 0
+                      ? `VOD (${activeVodDownloads.length})`
+                      : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
               ) : dvrStatus?.pausedByGuardrail ? (
                 <span>DVR Guardrail</span>
               ) : (
-                <span>Auto-DVR Ready</span>
+                <span>DVR</span>
               )}
             </button>
 
@@ -215,7 +348,7 @@ export const TopNav: React.FC<TopNavProps> = ({
               <div className="absolute right-0 mt-2 w-80 liquid-panel rounded-2xl border border-white/15 p-3 shadow-2xl z-50 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-white">
-                    Background DVR Monitor ({dvrStatus?.active.length ?? 0} active)
+                    Background Monitor ({(dvrStatus?.active.length ?? 0) + activeVodDownloads.length} active)
                   </span>
                   <div className="flex items-center gap-1">
                     <button
@@ -253,12 +386,12 @@ export const TopNav: React.FC<TopNavProps> = ({
                   </div>
                 )}
 
-                {(dvrStatus?.active.length ?? 0) === 0 ? (
+                {(dvrStatus?.active.length ?? 0) === 0 && activeVodDownloads.length === 0 ? (
                   <div className="text-[11px] text-slate-400 py-2">
-                    Listening for flagged models to go Public Live. Recordings capture full Audio + Video directly to MP4 in the background.
+                    Listening for flagged models to go Public Live. Live DVR captures and External VOD downloads appear here with live progress.
                   </div>
                 ) : (
-                  <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                  <div className="space-y-1.5 max-h-72 overflow-y-auto">
                     {dvrStatus?.active.map((rec) => (
                       <div
                         key={rec.username}
@@ -284,6 +417,57 @@ export const TopNav: React.FC<TopNavProps> = ({
                         </button>
                       </div>
                     ))}
+
+                    {activeVodDownloads.map((dl) => {
+                      const mb = (dl.downloadedBytes / (1024 * 1024)).toFixed(1);
+                      const pctLabel =
+                        dl.progressPct > 0
+                          ? `${dl.progressPct}%`
+                          : dl.phase === 'resolving'
+                            ? 'Resolving'
+                            : 'Active';
+                      return (
+                        <div
+                          key={dl.id}
+                          className="p-2 rounded-xl bg-cyan-500/[0.08] border border-cyan-400/25 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-white truncate flex items-center gap-1">
+                                <Download className="w-3 h-3 text-cyan-300 shrink-0" />
+                                <span className="truncate">
+                                  @{dl.username} · {dl.title}
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-mono text-cyan-200/80">
+                                {pctLabel} · {mb} MB
+                                {dl.speedText ? ` · ${dl.speedText}` : ''}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void cancelBackgroundVodDownload(dl.id)}
+                              title="Cancel VOD download"
+                              className="p-1 rounded-lg bg-white/10 hover:bg-rose-500/25 text-slate-300 hover:text-rose-200 shrink-0"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-black/40 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full bg-cyan-400 transition-all duration-300 ${
+                                dl.progressPct <= 0 ? 'w-1/2 animate-pulse' : ''
+                              }`}
+                              style={
+                                dl.progressPct > 0
+                                  ? { width: `${Math.min(100, dl.progressPct)}%` }
+                                  : undefined
+                              }
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -375,31 +559,31 @@ export const TopNav: React.FC<TopNavProps> = ({
                 </span>
               </button>
 
-              {/* Minimize - Yellow */}
+              {/* Standard Maximized Switch - Yellow */}
               <button
                 type="button"
-                onClick={() => void desktopBridge.minimizeWindow()}
-                title={
-                  data.settings.tray?.minimizeToTray !== false
-                    ? 'Minimize to Windows System Tray'
-                    : 'Minimize to Taskbar'
-                }
-                className="w-3.5 h-3.5 rounded-full bg-[#FFBD2E] border border-[#DEA123]/90 shadow-[inset_0_1px_1px_rgba(255,255,255,0.45)] flex items-center justify-center transition-all hover:scale-110 active:scale-95 focus:outline-none cursor-pointer"
+                onClick={() => void desktopBridge.setStandardMaximizedWindow()}
+                title="Switch to Standard Maximized View"
+                className={`w-3.5 h-3.5 rounded-full bg-[#FFBD2E] border border-[#DEA123]/90 shadow-[inset_0_1px_1px_rgba(255,255,255,0.45)] flex items-center justify-center transition-all hover:scale-110 active:scale-95 focus:outline-none cursor-pointer ${
+                  !isFullScreen ? 'ring-2 ring-amber-300/75' : 'opacity-85 hover:opacity-100'
+                }`}
               >
-                <span className="opacity-0 group-hover/traffic:opacity-100 text-[#5C3C00] text-[8px] font-black leading-none transition-opacity select-none -translate-y-[0.5px]">
-                  —
+                <span className="opacity-0 group-hover/traffic:opacity-100 text-[#5C3C00] text-[8px] font-black leading-none transition-opacity select-none">
+                  ▢
                 </span>
               </button>
 
-              {/* Maximize / Restore - Green */}
+              {/* Complete Fullscreen Switch - Green */}
               <button
                 type="button"
-                onClick={() => void desktopBridge.maximizeWindow()}
-                title={isMaximized ? 'Restore Window' : 'Maximize Window'}
-                className="w-3.5 h-3.5 rounded-full bg-[#27C93F] border border-[#1AAB29]/90 shadow-[inset_0_1px_1px_rgba(255,255,255,0.45)] flex items-center justify-center transition-all hover:scale-110 active:scale-95 focus:outline-none cursor-pointer"
+                onClick={() => void desktopBridge.setFullscreenWindow()}
+                title="Switch to Complete Fullscreen View"
+                className={`w-3.5 h-3.5 rounded-full bg-[#27C93F] border border-[#1AAB29]/90 shadow-[inset_0_1px_1px_rgba(255,255,255,0.45)] flex items-center justify-center transition-all hover:scale-110 active:scale-95 focus:outline-none cursor-pointer ${
+                  isFullScreen ? 'ring-2 ring-emerald-300/75' : 'opacity-85 hover:opacity-100'
+                }`}
               >
                 <span className="opacity-0 group-hover/traffic:opacity-100 text-[#004D11] text-[7px] font-black leading-none transition-opacity select-none">
-                  {isMaximized ? '⤡' : '⤢'}
+                  ⤢
                 </span>
               </button>
             </div>

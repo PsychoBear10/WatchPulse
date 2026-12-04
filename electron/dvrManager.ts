@@ -24,12 +24,15 @@ import {
 } from './types';
 import {
   buildVaultMediaUrl,
+  formatLocalRecordingBaseName,
   getModelVaultDirs,
   getVaultDiskStats,
   pruneOldestUnstarredRecordings,
   RecordingSidecarMeta,
+  resolveUniqueMp4Path,
   resolveVaultRoot,
   sanitizeVaultSegment,
+  STORYBOARD_FORMAT_VERSION,
   writeSidecarMeta,
 } from './vaultService';
 
@@ -55,6 +58,8 @@ interface ActiveSession {
   lastBaselineViewers: number;
   lastSpikeAtSec: number;
   stderrTail: string;
+  hasAudio: boolean;
+  audioProbed?: boolean;
   stopRequested?: boolean;
   stopPromise?: Promise<void>;
   finalizingPromise?: Promise<void>;
@@ -76,10 +81,20 @@ export class DvrManager {
   private latestPayload: DvrSyncPayload | null = null;
   private ffmpegStatus: FfmpegStatus = { available: false, source: 'none' };
   private recoveryInProgress = 0;
+  private evaluatingAutoDvr = false;
+  private reEvaluatePending = false;
+  private tickRunning = false;
+  private finalizingPaths = new Set<string>();
+  private recoverPromise: Promise<number> | null = null;
   private pausedManually = false;
   private pausedByGuardrail: string | undefined;
   private monitorTimer: NodeJS.Timeout | null = null;
-  private lastDiskStats = { vaultBytesUsed: 0, freeDiskBytes: 0, checkedAt: 0 };
+  private lastDiskStats = {
+    vaultBytesUsed: 0,
+    freeDiskBytes: 0,
+    totalDiskBytes: 0,
+    checkedAt: 0,
+  };
 
   private resolveStream: (username: string) => Promise<{
     ok: boolean;
@@ -158,6 +173,7 @@ export class DvrManager {
       const stats = await getVaultDiskStats(vaultRoot).catch(() => ({
         vaultBytesUsed: this.lastDiskStats.vaultBytesUsed,
         freeDiskBytes: this.lastDiskStats.freeDiskBytes,
+        totalDiskBytes: this.lastDiskStats.totalDiskBytes,
       }));
       this.lastDiskStats = { ...stats, checkedAt: now };
     }
@@ -183,7 +199,7 @@ export class DvrManager {
         bytesWritten: bytes,
         qualityLabel: s.qualityLabel,
         isManual: s.isManual,
-        hasAudio: true,
+        hasAudio: s.hasAudio,
         status: s.status,
       });
     }
@@ -195,6 +211,7 @@ export class DvrManager {
       vaultFolder: vaultRoot,
       vaultBytesUsed: this.lastDiskStats.vaultBytesUsed,
       freeDiskBytes: this.lastDiskStats.freeDiskBytes,
+      totalDiskBytes: this.lastDiskStats.totalDiskBytes,
       pausedByGuardrail: this.pausedByGuardrail,
       pausedManually: this.pausedManually,
     };
@@ -212,12 +229,36 @@ export class DvrManager {
       this.lastDiskStats.checkedAt = 0;
     }
 
+    const tierAutoMap = new Map<string, boolean>();
+    for (const t of payload.tiers) {
+      tierAutoMap.set(t.id, Boolean(t.autoDvr));
+    }
+    const autoEligibleUsernames = new Set(
+      payload.models
+        .filter((m) => Boolean(m.autoDvr || tierAutoMap.get(m.tierId)))
+        .map((m) => sanitizeVaultSegment(m.username))
+    );
+
     // Record live viewer timeline samples + viewer spike markers for active sessions
     const now = Date.now();
     for (const session of this.sessions.values()) {
+      if (
+        !session.isManual &&
+        (!payload.settings.dvr.enabled || !autoEligibleUsernames.has(session.username))
+      ) {
+        void this.stopRecording(session.username, false);
+        continue;
+      }
+      const matchedModel = payload.models.find(
+        (m) => sanitizeVaultSegment(m.username) === session.username
+      );
+      const rawName = matchedModel?.username || '';
       const live =
         payload.liveRooms[session.username] ||
-        payload.liveRooms[session.username.toLowerCase()];
+        payload.liveRooms[session.username.toLowerCase()] ||
+        (rawName
+          ? payload.liveRooms[rawName] || payload.liveRooms[rawName.toLowerCase()]
+          : undefined);
       if (live) {
         const offsetSec = Math.max(0, Math.round((now - session.startedAtMs) / 1000));
         const viewers = live.numUsers || 0;
@@ -234,7 +275,7 @@ export class DvrManager {
         ) {
           session.lastSpikeAtSec = offsetSec;
           session.markers.push({
-            id: `spk_${Date.now()}`,
+            id: `spk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
             offsetSec,
             label: `Viewer spike (${viewers.toLocaleString()})`,
             kind: 'viewer_spike',
@@ -270,6 +311,16 @@ export class DvrManager {
   }
 
   private async periodicTick(): Promise<void> {
+    if (this.tickRunning || !this.latestPayload) return;
+    this.tickRunning = true;
+    try {
+      await this.runPeriodicTick();
+    } finally {
+      this.tickRunning = false;
+    }
+  }
+
+  private async runPeriodicTick(): Promise<void> {
     if (!this.latestPayload) return;
     const now = Date.now();
     const dvrCfg = this.latestPayload.settings.dvr;
@@ -294,7 +345,13 @@ export class DvrManager {
           const maxBytes = dvrCfg.maxVaultSizeGb * GIGABYTE;
           if (stats.vaultBytesUsed >= maxBytes) {
             if (dvrCfg.diskCapPolicy === 'prune_oldest') {
-              await pruneOldestUnstarredRecordings(vaultRoot, 2 * GIGABYTE);
+              const freed = await pruneOldestUnstarredRecordings(vaultRoot, 2 * GIGABYTE);
+              if (freed === 0) {
+                this.pausedByGuardrail = `Paused: Vault reached ${dvrCfg.maxVaultSizeGb} GB cap (starred items preserved).`;
+                for (const s of this.sessions.values()) {
+                  if (!s.isManual) void this.stopRecording(s.username, false);
+                }
+              }
             } else {
               this.pausedByGuardrail = `Paused: Vault size reached ${dvrCfg.maxVaultSizeGb} GB cap.`;
               for (const s of this.sessions.values()) {
@@ -318,6 +375,19 @@ export class DvrManager {
           }
         } catch {
           // ignore if file not yet flushed
+        }
+
+        if (!session.audioProbed && session.bytesWritten > 65_536 && this.ffmpegStatus.available) {
+          session.audioProbed = true;
+          void probeMediaFile(this.ffmpegStatus, session.stagingTsPath)
+            .then((info) => {
+              session.hasAudio = info.hasAudio;
+            })
+            .catch(() => {});
+        }
+
+        if (session.status === 'finalizing' || session.stopRequested) {
+          continue;
         }
 
         // Stall detection if no bytes arrived for > reconnectGraceSec (e.g. silent CDN stall)
@@ -353,6 +423,22 @@ export class DvrManager {
   }
 
   private async evaluateAutoDvr(): Promise<void> {
+    if (this.evaluatingAutoDvr) {
+      this.reEvaluatePending = true;
+      return;
+    }
+    this.evaluatingAutoDvr = true;
+    try {
+      do {
+        this.reEvaluatePending = false;
+        await this.runEvaluateAutoDvrPass();
+      } while (this.reEvaluatePending);
+    } finally {
+      this.evaluatingAutoDvr = false;
+    }
+  }
+
+  private async runEvaluateAutoDvrPass(): Promise<void> {
     const payload = this.latestPayload;
     if (!payload) return;
     const dvrCfg: DvrSettings = payload.settings.dvr;
@@ -384,11 +470,15 @@ export class DvrManager {
         uname: sanitizeVaultSegment(m.username),
         tierRank: tierOrderMap.get(m.tierId) ?? 999,
       }))
-      .filter(({ uname }) => {
+      .filter(({ model, uname }) => {
         if (this.sessions.has(uname) || this.startingUsers.has(uname)) return false;
         const cooldown = this.failureCooldowns.get(uname);
         if (cooldown && Date.now() < cooldown.untilMs) return false;
-        const live = payload.liveRooms[uname] || payload.liveRooms[uname.toLowerCase()];
+        const live =
+          payload.liveRooms[uname] ||
+          payload.liveRooms[uname.toLowerCase()] ||
+          payload.liveRooms[model.username] ||
+          payload.liveRooms[model.username.toLowerCase()];
         if (!live) return false;
         return !dvrCfg.recordPublicOnly || isPublicShow(live.currentShow);
       })
@@ -464,11 +554,23 @@ export class DvrManager {
     if (!this.ffmpegStatus.ffmpegPath) {
       return { ok: false, error: 'FFmpeg not available.' };
     }
+    if (this.sessions.has(username) || this.startingUsers.has(username)) {
+      return { ok: true };
+    }
 
     this.startingUsers.add(username);
     try {
       const resolved = await this.resolveStream(username);
       if (!resolved.ok || !resolved.hlsUrl) {
+        if (!isManual) {
+          const prev = this.failureCooldowns.get(username);
+          const attempts = (prev?.attempts ?? 0) + 1;
+          const delayMs = Math.min(180_000, 20_000 * Math.pow(2, attempts - 1));
+          this.failureCooldowns.set(username, {
+            attempts,
+            untilMs: Date.now() + delayMs,
+          });
+        }
         return { ok: false, error: resolved.error || 'Model is not streaming live HLS.' };
       }
 
@@ -491,9 +593,15 @@ export class DvrManager {
         .replace(/[:.]/g, '-')
         .replace('T', '_')
         .slice(0, 19);
-      const showTag = sanitizeVaultSegment(resolved.roomStatus || 'public');
-      const stagingTsPath = path.join(dirs.stagingDir, `${tsSlug}.recording.ts`);
-      const targetMp4Path = path.join(dirs.recordingsDir, `${tsSlug}_${showTag}.mp4`);
+      const uniqueSuffix = Math.random().toString(36).slice(2, 6);
+      const localBaseName = formatLocalRecordingBaseName(now);
+      const stagingTsPath = resolveUniqueMp4Path(
+        dirs.stagingDir,
+        `${tsSlug}_${uniqueSuffix}`,
+        '.recording',
+        '.ts'
+      );
+      const targetMp4Path = resolveUniqueMp4Path(dirs.recordingsDir, localBaseName);
 
       // Capture resolved video + audio chunklists using browser headers and large input thread queues
       // to eliminate 403 rejections and audio/video LL-HLS queue stuttering
@@ -515,8 +623,11 @@ export class DvrManager {
         '-hide_banner',
         '-loglevel',
         'warning',
+        // Preserve original CDN HLS PTS clock across separate video+audio inputs so live-edge
+        // offsets never collapse independently, and zero out MPEG-TS default mux preload lag.
+        '-copyts',
         '-fflags',
-        '+genpts+discardcorrupt',
+        '+discardcorrupt',
         ...inputHeadArgs(selected.videoUrl),
         ...(selected.audioUrl ? inputHeadArgs(selected.audioUrl) : []),
         '-map',
@@ -524,6 +635,10 @@ export class DvrManager {
         ...(selected.audioUrl ? ['-map', '1:a:0?'] : ['-map', '0:a:0?']),
         '-c',
         'copy',
+        '-muxdelay',
+        '0',
+        '-muxpreload',
+        '0',
         '-max_muxing_queue_size',
         '1024',
         '-f',
@@ -564,6 +679,7 @@ export class DvrManager {
         lastBaselineViewers: resolved.numViewers ?? 0,
         lastSpikeAtSec: -999,
         stderrTail: '',
+        hasAudio: true,
       };
 
       this.sessions.set(username, session);
@@ -577,6 +693,7 @@ export class DvrManager {
 
       proc.on('error', (err) => {
         session.stderrTail = (session.stderrTail + `\nProcess error: ${err.message}`).slice(-4096);
+        void this.handleProcessClosed(session, 1);
       });
 
       proc.on('close', (code) => {
@@ -620,26 +737,50 @@ export class DvrManager {
     await this.emitStatus();
 
     session.stopPromise = new Promise<void>((resolve) => {
-      if (session.proc.exitCode !== null) {
+      if (session.proc.exitCode !== null || session.proc.signalCode !== null) {
         resolve();
         return;
       }
-      const done = () => resolve();
-      session.proc.once('close', done);
+      let settled = false;
+      let killTimer: NodeJS.Timeout | null = null;
+      let forceKillTimer: NodeJS.Timeout | null = null;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (killTimer) clearTimeout(killTimer);
+        if (forceKillTimer) clearTimeout(forceKillTimer);
+        session.proc.removeListener('close', finish);
+        resolve();
+      };
+
+      session.proc.once('close', finish);
       try {
         session.proc.stdin?.write('q\n');
       } catch {
         // ignore
       }
-      setTimeout(() => {
+      killTimer = setTimeout(() => {
+        if (settled) return;
         try {
-          if (!session.proc.killed && session.proc.exitCode === null) {
+          if (session.proc.exitCode === null && session.proc.signalCode === null) {
             session.proc.kill('SIGTERM');
           }
         } catch {
           // ignore
         }
-        resolve();
+        // Wait up to 1.5s for OS process exit + file lock release, escalating to SIGKILL
+        forceKillTimer = setTimeout(() => {
+          if (settled) return;
+          try {
+            if (session.proc.exitCode === null && session.proc.signalCode === null) {
+              session.proc.kill('SIGKILL');
+            }
+          } catch {
+            // ignore
+          }
+          finish();
+        }, 1500);
       }, 4500);
     });
 
@@ -652,6 +793,8 @@ export class DvrManager {
     exitCode: number | null
   ): Promise<void> {
     if (!this.sessions.has(session.username)) return;
+    const resolvedStaging = path.resolve(session.stagingTsPath);
+    this.finalizingPaths.add(resolvedStaging);
     this.sessions.delete(session.username);
 
     // Apply exponential cooldown backoff if stream exited early / failed without manual stop
@@ -682,6 +825,7 @@ export class DvrManager {
     try {
       await this.finalizeStagingFile(session);
     } finally {
+      this.finalizingPaths.delete(resolvedStaging);
       await this.emitStatus();
       if (shouldRequeue) {
         void this.evaluateAutoDvr();
@@ -698,7 +842,7 @@ export class DvrManager {
   }
 
   private async runFinalizeStagingFile(session: ActiveSession): Promise<void> {
-    const { stagingTsPath, targetMp4Path, username } = session;
+    const { stagingTsPath, username } = session;
     if (!fsSync.existsSync(stagingTsPath)) return;
 
     const st = await fs.stat(stagingTsPath).catch(() => null);
@@ -722,6 +866,14 @@ export class DvrManager {
       return;
     }
 
+    const vaultRoot = resolveVaultRoot(dvrCfg?.vaultFolder);
+    const dirs = getModelVaultDirs(vaultRoot, username);
+    await fs.mkdir(dirs.recordingsDir, { recursive: true });
+    const targetMp4Path = resolveUniqueMp4Path(
+      dirs.recordingsDir,
+      formatLocalRecordingBaseName(new Date(session.startedAtMs))
+    );
+
     const remuxRes = await remuxTsToMp4(this.ffmpegStatus, stagingTsPath, targetMp4Path);
     if (!remuxRes.ok) {
       this.onRecordingFinished({
@@ -742,7 +894,7 @@ export class DvrManager {
       viewerTimeline: session.viewerTimeline,
       sourceShowType: session.showType,
       generateStoryboard: this.latestPayload?.settings.snapshots.generateDvrStoryboards ?? true,
-      vaultRoot: resolveVaultRoot(dvrCfg?.vaultFolder),
+      vaultRoot,
     });
 
     this.onRecordingFinished({ username, item });
@@ -790,6 +942,7 @@ export class DvrManager {
       hasAudio: probe.hasAudio,
       sizeBytes: probe.sizeBytes,
       storyboardFileName: hasStoryboard ? storyboardName : undefined,
+      storyboardVersion: hasStoryboard ? STORYBOARD_FORMAT_VERSION : undefined,
       markers: opts.markers,
       viewerPeak: opts.viewerPeak,
       viewerTimeline: opts.viewerTimeline,
@@ -829,6 +982,21 @@ export class DvrManager {
     snapSettings?: SnapshotSettings
   ): Promise<number> {
     if (!this.ffmpegStatus.available) return 0;
+    if (this.recoverPromise) {
+      return this.recoverPromise;
+    }
+    this.recoverPromise = this.runRecoverInterruptedRecordings(vaultFolder, snapSettings).finally(
+      () => {
+        this.recoverPromise = null;
+      }
+    );
+    return this.recoverPromise;
+  }
+
+  private async runRecoverInterruptedRecordings(
+    vaultFolder?: string,
+    snapSettings?: SnapshotSettings
+  ): Promise<number> {
     const vaultRoot = resolveVaultRoot(vaultFolder);
     let userFolders: fsSync.Dirent[] = [];
     try {
@@ -837,9 +1005,10 @@ export class DvrManager {
       return 0;
     }
 
-    const activePaths = new Set(
-      Array.from(this.sessions.values()).map((s) => path.resolve(s.stagingTsPath))
-    );
+    const activePaths = new Set([
+      ...Array.from(this.sessions.values()).map((s) => path.resolve(s.stagingTsPath)),
+      ...Array.from(this.finalizingPaths),
+    ]);
     const pendingFiles: Array<{ username: string; tsPath: string }> = [];
 
     for (const entry of userFolders) {
@@ -873,6 +1042,9 @@ export class DvrManager {
     let recoveredCount = 0;
     for (const item of pendingFiles) {
       try {
+        if (this.finalizingPaths.has(item.tsPath)) {
+          continue;
+        }
         const st = await fs.stat(item.tsPath).catch(() => null);
         if (!st || st.size < 16_384) {
           await fs.unlink(item.tsPath).catch(() => {});
@@ -880,10 +1052,8 @@ export class DvrManager {
         }
         const dirs = getModelVaultDirs(vaultRoot, item.username);
         await fs.mkdir(dirs.recordingsDir, { recursive: true });
-        const baseName = path
-          .basename(item.tsPath, '.ts')
-          .replace(/\.recording$/, '');
-        const destMp4 = path.join(dirs.recordingsDir, `${baseName}_recovered.mp4`);
+        const localBase = formatLocalRecordingBaseName(st.birthtime || new Date());
+        const destMp4 = resolveUniqueMp4Path(dirs.recordingsDir, localBase, ' (recovered)');
         const remux = await remuxTsToMp4(this.ffmpegStatus, item.tsPath, destMp4);
         if (remux.ok) {
           await fs.unlink(item.tsPath).catch(() => {});
@@ -901,6 +1071,11 @@ export class DvrManager {
             username: item.username,
             item: recordItem,
             recovered: true,
+          });
+        } else {
+          // Quarantine unrecoverable .ts files so startup doesn't loop 900s transcode on every boot
+          await fs.rename(item.tsPath, `${item.tsPath}.corrupt`).catch(async () => {
+            await fs.unlink(item.tsPath).catch(() => {});
           });
         }
       } catch {
@@ -921,21 +1096,37 @@ export class DvrManager {
 
   async stopAllAndFinalize(timeoutMs = 15_000): Promise<void> {
     this.stopTimers();
-    const usernames = Array.from(this.sessions.keys());
-    if (usernames.length === 0) return;
+    const activeList = Array.from(this.sessions.entries());
+    if (activeList.length === 0) return;
 
     const finalizeAll = Promise.all(
-      usernames.map(async (u) => {
-        const s = this.sessions.get(u);
-        if (!s) return;
-        await this.stopRecording(u, false);
-        await this.finalizeStagingFile(s);
+      activeList.map(async ([u, s]) => {
+        await this.stopRecording(u, false).catch(() => {});
+        await this.finalizeStagingFile(s).catch(() => {});
       })
     );
 
+    let timedOut = false;
     await Promise.race([
       finalizeAll,
-      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      new Promise<void>((resolve) =>
+        setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs)
+      ),
     ]);
+
+    if (timedOut) {
+      for (const [, session] of activeList) {
+        try {
+          if (session.proc.exitCode === null && session.proc.signalCode === null) {
+            session.proc.kill('SIGKILL');
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 }

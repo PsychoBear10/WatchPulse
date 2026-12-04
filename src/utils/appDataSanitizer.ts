@@ -7,7 +7,15 @@ import {
   createDefaultAppData,
 } from '../services/bridge';
 import { AppData, AppSettings, ManualActivityStats, ModelRecord } from '../types/models';
-import { buildOriginalProfileUrl } from './sanitizer';
+import { buildOriginalProfileUrl, sanitizeUsername } from './sanitizer';
+
+function sanitizeHttpTemplate(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (!/^https?:\/\//i.test(trimmed)) return fallback;
+  return trimmed;
+}
 
 function isRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
@@ -100,25 +108,10 @@ export function sanitizeClientSettings(
         ? settingsRaw.autoDropOfflineStreams
         : Boolean(fallbackSettings.autoDropOfflineStreams),
     urlTemplates: {
-      cbhours:
-        typeof templatesRaw.cbhours === 'string' && templatesRaw.cbhours.trim()
-          ? templatesRaw.cbhours.trim()
-          : DEFAULT_URL_TEMPLATES.cbhours,
-      cbexplorer:
-        typeof templatesRaw.cbexplorer === 'string' &&
-        templatesRaw.cbexplorer.trim()
-          ? templatesRaw.cbexplorer.trim()
-          : DEFAULT_URL_TEMPLATES.cbexplorer,
-      archivebate:
-        typeof templatesRaw.archivebate === 'string' &&
-        templatesRaw.archivebate.trim()
-          ? templatesRaw.archivebate.trim()
-          : DEFAULT_URL_TEMPLATES.archivebate,
-      livePreview:
-        typeof templatesRaw.livePreview === 'string' &&
-        templatesRaw.livePreview.trim()
-          ? templatesRaw.livePreview.trim()
-          : DEFAULT_URL_TEMPLATES.livePreview,
+      cbhours: sanitizeHttpTemplate(templatesRaw.cbhours, DEFAULT_URL_TEMPLATES.cbhours),
+      cbexplorer: sanitizeHttpTemplate(templatesRaw.cbexplorer, DEFAULT_URL_TEMPLATES.cbexplorer),
+      archivebate: sanitizeHttpTemplate(templatesRaw.archivebate, DEFAULT_URL_TEMPLATES.archivebate),
+      livePreview: sanitizeHttpTemplate(templatesRaw.livePreview, DEFAULT_URL_TEMPLATES.livePreview),
     },
     liveFeed: {
       enabled:
@@ -132,6 +125,7 @@ export function sanitizeClientSettings(
             : '';
         if (
           !raw ||
+          !/^https?:\/\//i.test(raw) ||
           raw.includes('cbexplorer_users_online_v3.json') ||
           raw.includes('cb_users_online_v3.json') ||
           raw.includes('digitaloceanspaces.com') ||
@@ -259,6 +253,31 @@ export function sanitizeClientSettings(
           typeof dvrRaw.ffmpegPath === 'string'
             ? dvrRaw.ffmpegPath.trim()
             : fb.ffmpegPath ?? '',
+        backupReminderEnabled:
+          typeof dvrRaw.backupReminderEnabled === 'boolean'
+            ? dvrRaw.backupReminderEnabled
+            : fb.backupReminderEnabled ?? true,
+        ...(() => {
+          const warningPct =
+            typeof dvrRaw.backupWarningPct === 'number' &&
+            Number.isFinite(dvrRaw.backupWarningPct)
+              ? Math.min(50, Math.max(1, Math.round(dvrRaw.backupWarningPct)))
+              : fb.backupWarningPct ?? 10;
+          const rawCritPct =
+            typeof dvrRaw.backupCriticalPct === 'number' &&
+            Number.isFinite(dvrRaw.backupCriticalPct)
+              ? Math.min(25, Math.max(0, Math.round(dvrRaw.backupCriticalPct)))
+              : fb.backupCriticalPct ?? 3;
+          return {
+            backupWarningPct: warningPct,
+            backupCriticalPct: Math.min(rawCritPct, warningPct),
+          };
+        })(),
+        backupSnoozeHours:
+          typeof dvrRaw.backupSnoozeHours === 'number' &&
+          Number.isFinite(dvrRaw.backupSnoozeHours)
+            ? Math.min(168, Math.max(1, Math.round(dvrRaw.backupSnoozeHours)))
+            : fb.backupSnoozeHours ?? 24,
       };
     })(),
     snapshots: (() => {
@@ -321,14 +340,44 @@ function sanitizeClientModel(
     ? m.customLinks
         .filter(isRecord)
         .filter((l) => typeof l.url === 'string' && l.url.trim().length > 0)
-        .map((l, lIdx) => ({
-          id: typeof l.id === 'string' && l.id ? l.id : `link_${idx}_${lIdx}`,
-          label:
-            typeof l.label === 'string' && l.label.trim()
-              ? l.label.trim()
-              : 'Recording',
-          url: (l.url as string).trim(),
-        }))
+        .map((l, lIdx) => {
+          let trimmedUrl = (l.url as string).trim();
+          if (
+            (trimmedUrl.startsWith('"') && trimmedUrl.endsWith('"')) ||
+            (trimmedUrl.startsWith("'") && trimmedUrl.endsWith("'"))
+          ) {
+            trimmedUrl = trimmedUrl.slice(1, -1).trim();
+          }
+          if (/^file:\/\//i.test(trimmedUrl)) {
+            try {
+              const p = new URL(trimmedUrl);
+              let fsPath = decodeURIComponent(p.pathname);
+              const isWinDrive = /^\/[a-zA-Z]:/.test(fsPath);
+              if (isWinDrive) fsPath = fsPath.slice(1);
+              const isUnc = Boolean(p.host && p.host.toLowerCase() !== 'localhost');
+              if (isUnc) fsPath = `\\\\${p.host}${fsPath}`;
+              trimmedUrl = isWinDrive || isUnc ? fsPath.replace(/\//g, '\\') : fsPath;
+            } catch {
+              // ignore
+            }
+          }
+          const sourceType =
+            l.sourceType === 'local' ||
+            /^(?:[a-zA-Z]:[\\/]|\\\\|\/(?!\/))/.test(trimmedUrl)
+              ? ('local' as const)
+              : ('online' as const);
+          return {
+            id: typeof l.id === 'string' && l.id ? l.id : `link_${idx}_${lIdx}`,
+            label:
+              typeof l.label === 'string' && l.label.trim()
+                ? l.label.trim()
+                : sourceType === 'local'
+                  ? 'Local Video'
+                  : 'External VOD',
+            url: trimmedUrl,
+            sourceType,
+          };
+        })
     : [];
 
   let presenceHours: Record<string, number> | undefined;
@@ -373,15 +422,19 @@ function sanitizeClientModel(
     }
   }
 
+  const cleanUsername =
+    typeof m.username === 'string'
+      ? sanitizeUsername(m.username) || m.username.trim()
+      : '';
   return {
     id: typeof m.id === 'string' && m.id.trim() ? m.id.trim() : `model_${idx}`,
-    username: typeof m.username === 'string' ? m.username.trim() : '',
+    username: cleanUsername,
     displayName: typeof m.displayName === 'string' ? m.displayName : '',
     originalLink:
       typeof m.originalLink === 'string' && m.originalLink.trim()
         ? m.originalLink.trim()
-        : typeof m.username === 'string' && m.username.trim()
-          ? buildOriginalProfileUrl(m.username.trim())
+        : cleanUsername
+          ? buildOriginalProfileUrl(cleanUsername)
           : '',
     tierId,
     order: typeof m.order === 'number' && Number.isFinite(m.order) ? m.order : idx,
@@ -502,7 +555,24 @@ export function sanitizeClientAppData(raw: unknown): AppData {
     });
   }
 
-  const settings = sanitizeClientSettings(raw.settings, defaults.settings);
+  const rawSettings = sanitizeClientSettings(raw.settings, defaults.settings);
+  const deckSourceValid =
+    rawSettings.deckSourceFilter === 'inbox' ||
+    rawSettings.deckSourceFilter === 'all' ||
+    rawSettings.deckSourceFilter === 'due' ||
+    validTierIds.has(rawSettings.deckSourceFilter);
+  const settings: AppSettings = {
+    ...rawSettings,
+    deckSourceFilter: deckSourceValid ? rawSettings.deckSourceFilter : 'inbox',
+    snapshots: rawSettings.snapshots
+      ? {
+          ...rawSettings.snapshots,
+          targetTierIds: rawSettings.snapshots.targetTierIds.filter((id) =>
+            validTierIds.has(id)
+          ),
+        }
+      : rawSettings.snapshots,
+  };
   const retentionCutoffMs =
     Date.now() - settings.trashRetentionDays * 24 * 60 * 60 * 1000;
 

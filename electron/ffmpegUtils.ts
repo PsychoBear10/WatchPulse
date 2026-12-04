@@ -19,8 +19,22 @@ export interface MediaProbeInfo {
 
 function findCompanionFfprobe(ffmpegPath: string): string | undefined {
   if (!ffmpegPath) return undefined;
-  const dir = path.dirname(ffmpegPath);
   const ext = process.platform === 'win32' ? '.exe' : '';
+  const hasDir = path.dirname(ffmpegPath) !== '.' && (ffmpegPath.includes('/') || ffmpegPath.includes('\\'));
+  if (!hasDir) {
+    // When resolved via bare 'ffmpeg', look up sibling ffprobe on PATH instead of CWD
+    const pathEnv = process.env.PATH || '';
+    for (const dirEntry of pathEnv.split(path.delimiter)) {
+      const cleanDir = dirEntry.trim();
+      if (!cleanDir) continue;
+      const candidate = path.join(cleanDir, `ffprobe${ext}`);
+      if (fsSync.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    return undefined;
+  }
+  const dir = path.dirname(ffmpegPath);
   const candidate = path.join(dir, `ffprobe${ext}`);
   if (fsSync.existsSync(candidate)) {
     return candidate;
@@ -181,8 +195,9 @@ export async function runFfmpegCommand(
     }, timeoutMs);
 
     proc.stderr?.on('data', (chunk: Buffer) => {
-      if (stderr.length < 16_384) {
-        stderr += chunk.toString('utf8');
+      const txt = chunk.toString('utf8');
+      if (txt) {
+        stderr = (stderr + txt).slice(-16_384);
       }
     });
 
@@ -302,9 +317,9 @@ export async function selectHlsStreamArgs(
           ? 1080
           : 99999;
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
     const res = await net.fetch(masterUrl, {
       headers: {
         'User-Agent': STREAM_BROWSER_UA,
@@ -313,7 +328,6 @@ export async function selectHlsStreamArgs(
       },
       signal: controller.signal,
     });
-    clearTimeout(timer);
     if (!res.ok) {
       return { videoUrl: masterUrl, qualityLabel: qualityCap };
     }
@@ -377,16 +391,18 @@ export async function selectHlsStreamArgs(
       return { videoUrl: masterUrl, audioUrl: defaultAudioUrl, qualityLabel: 'Source' };
     }
 
-    // Pick highest resolution <= capHeight, else lowest available variant
-    const withinCap = variants
-      .filter((v) => v.height > 0 && v.height <= capHeight)
+    // Pick highest resolution <= capHeight, else lowest available resolution, or highest-bandwidth unresolutioned variant
+    const withHeight = variants.filter((v) => v.height > 0);
+    const withinCap = withHeight
+      .filter((v) => v.height <= capHeight)
       .sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
     const best =
       withinCap[0] ||
-      [...variants].sort((a, b) => a.height - b.height || a.bandwidth - b.bandwidth)[0];
+      [...withHeight].sort((a, b) => a.height - b.height || b.bandwidth - a.bandwidth)[0] ||
+      [...variants].sort((a, b) => b.bandwidth - a.bandwidth)[0];
 
     const resolvedAudioUrl = best.audioGroupId
-      ? audioGroupUrls.get(best.audioGroupId) || defaultAudioUrl
+      ? audioGroupUrls.get(best.audioGroupId)
       : undefined;
 
     return {
@@ -396,6 +412,94 @@ export async function selectHlsStreamArgs(
     };
   } catch {
     return { videoUrl: masterUrl, qualityLabel: qualityCap };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function probeTsSyncOffsets(
+  ffmpegStatus: FfmpegStatus,
+  tsPath: string
+): Promise<{
+  hasVideo: boolean;
+  hasAudio: boolean;
+  commonSeekSec: number;
+}> {
+  if (!ffmpegStatus.ffprobePath) {
+    return { hasVideo: true, hasAudio: true, commonSeekSec: 0 };
+  }
+  try {
+    const { stdout: streamJson } = await execFileAsync(
+      ffmpegStatus.ffprobePath,
+      [
+        '-v',
+        'quiet',
+        '-print_format',
+        'json',
+        '-show_streams',
+        '-show_format',
+        tsPath,
+      ],
+      { timeout: 15_000, windowsHide: true }
+    );
+    const parsed = JSON.parse(streamJson) as {
+      format?: { duration?: string };
+      streams?: Array<{ codec_type?: string; start_time?: string }>;
+    };
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const vStream = streams.find((s) => s.codec_type === 'video');
+    const aStream = streams.find((s) => s.codec_type === 'audio');
+    const totalDur = Number.parseFloat(parsed.format?.duration || '0') || 0;
+    if (!vStream || !aStream) {
+      return { hasVideo: Boolean(vStream), hasAudio: Boolean(aStream), commonSeekSec: 0 };
+    }
+    const vStart = Number.parseFloat(vStream.start_time || '0');
+    const aStart = Number.parseFloat(aStream.start_time || '0');
+    if (!Number.isFinite(vStart) || !Number.isFinite(aStart)) {
+      return { hasVideo: true, hasAudio: true, commonSeekSec: 0 };
+    }
+    const baseStart = Math.min(vStart, aStart);
+    const overlapTarget = Math.max(vStart, aStart);
+    if (overlapTarget - baseStart <= 0.05) {
+      return { hasVideo: true, hasAudio: true, commonSeekSec: 0 };
+    }
+
+    // Find the first video keyframe at or after overlapTarget so -c:v copy aligns cleanly
+    const { stdout: kfRaw } = await execFileAsync(
+      ffmpegStatus.ffprobePath,
+      [
+        '-v',
+        'error',
+        '-read_intervals',
+        '%+15',
+        '-select_streams',
+        'v:0',
+        '-skip_frame',
+        'nokey',
+        '-show_entries',
+        'frame=pts_time',
+        '-of',
+        'csv=p=0',
+        tsPath,
+      ],
+      { timeout: 15_000, windowsHide: true }
+    );
+    const kfs = kfRaw
+      .split(/\r?\n/)
+      .map((s) => Number.parseFloat(s.trim().replace(/,$/, '')))
+      .filter((n) => Number.isFinite(n));
+    const alignedKf = kfs.find((kf) => kf >= overlapTarget - 0.04);
+    if (alignedKf === undefined) {
+      return { hasVideo: true, hasAudio: true, commonSeekSec: 0 };
+    }
+    const seekSec = Math.max(0, alignedKf - baseStart);
+    const safeSeek =
+      seekSec > 0.05 && seekSec <= 12 && (totalDur <= 0 || seekSec < totalDur * 0.4)
+        ? Math.round(seekSec * 1000) / 1000
+        : 0;
+    return { hasVideo: true, hasAudio: true, commonSeekSec: safeSeek };
+  } catch {
+    return { hasVideo: true, hasAudio: true, commonSeekSec: 0 };
   }
 }
 
@@ -410,13 +514,52 @@ export async function remuxTsToMp4(
 
   await fs.mkdir(path.dirname(mp4Path), { recursive: true });
 
-  // Attempt 1: Lossless remux with AAC ADTS bitstream filter (fastest + zero quality loss)
+  const syncMeta = await probeTsSyncOffsets(ffmpegStatus, tsPath);
+
+  // Attempt 1 (When Audio exists): Lossless video (-c:v copy, near-zero CPU) + exact
+  // keyframe-overlap trim & clock-locked AAC audio resampling to eliminate A/V drift & lag.
+  if (syncMeta.hasAudio) {
+    const syncAudioArgs = [
+      '-y',
+      '-err_detect',
+      'ignore_err',
+      '-fflags',
+      '+discardcorrupt',
+      '-i',
+      tsPath,
+      ...(syncMeta.commonSeekSec > 0 ? ['-ss', syncMeta.commonSeekSec.toFixed(3)] : []),
+      '-map',
+      '0:v:0?',
+      '-map',
+      '0:a:0?',
+      '-c:v',
+      'copy',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '160k',
+      '-af',
+      'aresample=async=1:first_pts=0',
+      '-avoid_negative_ts',
+      'make_zero',
+      '-movflags',
+      '+faststart',
+      mp4Path,
+    ];
+    const rSync = await runFfmpegCommand(ffmpegStatus.ffmpegPath, syncAudioArgs, 600_000);
+    if (rSync.ok && fsSync.existsSync(mp4Path)) {
+      const st = await fs.stat(mp4Path);
+      if (st.size > 1024) return { ok: true };
+    }
+  }
+
+  // Attempt 2: Lossless remux with AAC ADTS bitstream filter
   const fastArgs = [
     '-y',
     '-err_detect',
     'ignore_err',
     '-fflags',
-    '+genpts+discardcorrupt',
+    '+discardcorrupt',
     '-i',
     tsPath,
     '-map',
@@ -427,6 +570,8 @@ export async function remuxTsToMp4(
     'copy',
     '-bsf:a',
     'aac_adtstoasc',
+    '-avoid_negative_ts',
+    'make_zero',
     '-movflags',
     '+faststart',
     mp4Path,
@@ -437,13 +582,13 @@ export async function remuxTsToMp4(
     if (st.size > 1024) return { ok: true };
   }
 
-  // Attempt 2: Lossless remux without bsf (handles non-ADTS streams)
+  // Attempt 3: Plain lossless remux without bsf (handles non-ADTS streams)
   const plainCopyArgs = [
     '-y',
     '-err_detect',
     'ignore_err',
     '-fflags',
-    '+genpts+discardcorrupt',
+    '+discardcorrupt',
     '-i',
     tsPath,
     '-map',
@@ -452,6 +597,8 @@ export async function remuxTsToMp4(
     '0:a:0?',
     '-c',
     'copy',
+    '-avoid_negative_ts',
+    'make_zero',
     '-movflags',
     '+faststart',
     mp4Path,
@@ -462,7 +609,7 @@ export async function remuxTsToMp4(
     if (st.size > 1024) return { ok: true };
   }
 
-  // Attempt 3: Clean H.264/AAC transcode fallback guaranteeing standard playable .mp4
+  // Attempt 4: Clean H.264/AAC transcode fallback with explicit async A/V clock alignment
   const transcodeArgs = [
     '-y',
     '-err_detect',
@@ -483,6 +630,10 @@ export async function remuxTsToMp4(
     'aac',
     '-b:a',
     '128k',
+    '-af',
+    'aresample=async=1:first_pts=0',
+    '-avoid_negative_ts',
+    'make_zero',
     '-movflags',
     '+faststart',
     mp4Path,
@@ -493,8 +644,27 @@ export async function remuxTsToMp4(
     if (st.size > 1024) return { ok: true };
   }
 
+  await fs.unlink(mp4Path).catch(() => {});
   return { ok: false, error: r3.stderr || r2.stderr || r1.stderr || 'Remux failed' };
 }
+
+export const HLS_FFMPEG_PERMISSIVE_ARGS = [
+  '-protocol_whitelist',
+  'file,http,https,tcp,tls,crypto',
+  '-allowed_extensions',
+  'ALL',
+  '-allowed_segment_extensions',
+  'ALL',
+  '-extension_picky',
+  '0',
+];
+
+export const HLS_FFMPEG_LEGACY_PERMISSIVE_ARGS = [
+  '-protocol_whitelist',
+  'file,http,https,tcp,tls,crypto',
+  '-allowed_extensions',
+  'ALL',
+];
 
 export async function generateStoryboardStrip(
   ffmpegStatus: FfmpegStatus,
@@ -502,24 +672,162 @@ export async function generateStoryboardStrip(
   durationSec: number,
   destJpgPath: string
 ): Promise<boolean> {
-  if (!ffmpegStatus.ffmpegPath || durationSec < 4) return false;
+  if (!ffmpegStatus.ffmpegPath) return false;
   try {
     await fs.mkdir(path.dirname(destJpgPath), { recursive: true });
-    const cols = 6;
-    const interval = Math.max(1, durationSec / cols);
-    const args = [
+    // Normalize pixel SAR=1 and aspect-preserve inside exact 320x180 (16:9) letterboxed tiles
+    // so 720p/1080p/4K, portrait, 4:3, and anamorphic videos never stretch inside Vault cards.
+    const tileFilter =
+      'setsar=1,scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:black';
+    if (durationSec >= 3) {
+      const cols = 6;
+      // Fast input-side seeks avoid decoding entire multi-hour recordings sequentially
+      const seekInputs: string[] = [];
+      const filterParts: string[] = [];
+      for (let i = 0; i < cols; i += 1) {
+        const pct = 0.06 + (i / (cols - 1)) * 0.86;
+        const t = Math.max(0, Math.min(durationSec - 0.5, durationSec * pct));
+        seekInputs.push('-ss', t.toFixed(2), '-i', mp4Path);
+        filterParts.push(`[${i}:v]${tileFilter}[v${i}]`);
+      }
+      const stackInputs = Array.from({ length: cols }, (_, i) => `[v${i}]`).join('');
+      const filterComplex = `${filterParts.join(';')};${stackInputs}hstack=inputs=${cols}[out]`;
+      const fastArgs = [
+        '-y',
+        ...seekInputs,
+        '-filter_complex',
+        filterComplex,
+        '-map',
+        '[out]',
+        '-frames:v',
+        '1',
+        '-q:v',
+        '4',
+        destJpgPath,
+      ];
+      const fastRes = await runFfmpegCommand(ffmpegStatus.ffmpegPath, fastArgs, 35_000);
+      if (fastRes.ok && fsSync.existsSync(destJpgPath)) {
+        return true;
+      }
+
+      const fpsExpr = `${cols}/${Math.max(1, durationSec).toFixed(2)}`;
+      const args = [
+        '-y',
+        '-i',
+        mp4Path,
+        '-vf',
+        `fps=${fpsExpr},${tileFilter},tile=${cols}x1`,
+        '-frames:v',
+        '1',
+        '-q:v',
+        '4',
+        destJpgPath,
+      ];
+      const res = await runFfmpegCommand(ffmpegStatus.ffmpegPath, args, 60_000);
+      if (res.ok && fsSync.existsSync(destJpgPath)) {
+        return true;
+      }
+    }
+    // Single-frame thumbnail fallback for very short videos (<3s) or edge streams
+    const seekSec = durationSec > 1.5 ? Math.min(3, durationSec * 0.25) : 0;
+    const singleArgs = [
       '-y',
+      ...(seekSec > 0 ? ['-ss', seekSec.toFixed(2)] : []),
       '-i',
       mp4Path,
       '-vf',
-      `fps=1/${interval.toFixed(2)},scale=240:-1,tile=${cols}x1`,
+      'setsar=1,scale=640:360:force_original_aspect_ratio=decrease,pad=640:360:(ow-iw)/2:(oh-ih)/2:black',
       '-frames:v',
       '1',
       '-q:v',
-      '5',
+      '3',
       destJpgPath,
     ];
-    const res = await runFfmpegCommand(ffmpegStatus.ffmpegPath, args, 60_000);
+    const r2 = await runFfmpegCommand(ffmpegStatus.ffmpegPath, singleArgs, 30_000);
+    return r2.ok && fsSync.existsSync(destJpgPath);
+  } catch {
+    return false;
+  }
+}
+
+export async function captureSingleFrameFromMedia(
+  ffmpegStatus: FfmpegStatus,
+  inputPathOrUrl: string,
+  destJpgPath: string,
+  headers?: Record<string, string>
+): Promise<boolean> {
+  if (!ffmpegStatus.ffmpegPath || !inputPathOrUrl) return false;
+  try {
+    await fs.mkdir(path.dirname(destJpgPath), { recursive: true });
+    const isRemote = /^https?:\/\//i.test(inputPathOrUrl);
+    const hdrLines = Object.entries(headers || {})
+      .filter(([k, v]) => Boolean(v) && k.toLowerCase() !== 'user-agent')
+      .map(([k, v]) => `${k}: ${v}`)
+      .join('\r\n');
+    const ffmpegHeaders = hdrLines ? `${hdrLines}\r\n` : '';
+    const uaEntry = Object.entries(headers || {}).find(
+      ([k, v]) => k.toLowerCase() === 'user-agent' && Boolean(v)
+    );
+    const ua = uaEntry?.[1] || STREAM_BROWSER_UA;
+
+    const buildArgs = (permissiveArgs: string[], seekSec: number): string[] => [
+      '-y',
+      ...(isRemote
+        ? [
+            ...permissiveArgs,
+            '-user_agent',
+            ua,
+            ...(ffmpegHeaders ? ['-headers', ffmpegHeaders] : []),
+            '-rw_timeout',
+            '12000000',
+          ]
+        : []),
+      ...(seekSec > 0 ? ['-ss', String(seekSec)] : []),
+      '-i',
+      inputPathOrUrl,
+      '-vf',
+      'scale=640:-1',
+      '-frames:v',
+      '1',
+      '-q:v',
+      '3',
+      destJpgPath,
+    ];
+
+    let res = await runFfmpegCommand(
+      ffmpegStatus.ffmpegPath,
+      buildArgs(HLS_FFMPEG_PERMISSIVE_ARGS, 2),
+      25_000
+    );
+    if (
+      isRemote &&
+      !res.ok &&
+      /Unrecognized option|Option not found/i.test(res.stderr)
+    ) {
+      res = await runFfmpegCommand(
+        ffmpegStatus.ffmpegPath,
+        buildArgs(HLS_FFMPEG_LEGACY_PERMISSIVE_ARGS, 2),
+        25_000
+      );
+    }
+    if (!res.ok || !fsSync.existsSync(destJpgPath)) {
+      res = await runFfmpegCommand(
+        ffmpegStatus.ffmpegPath,
+        buildArgs(HLS_FFMPEG_PERMISSIVE_ARGS, 0),
+        25_000
+      );
+      if (
+        isRemote &&
+        !res.ok &&
+        /Unrecognized option|Option not found/i.test(res.stderr)
+      ) {
+        res = await runFfmpegCommand(
+          ffmpegStatus.ffmpegPath,
+          buildArgs(HLS_FFMPEG_LEGACY_PERMISSIVE_ARGS, 0),
+          25_000
+        );
+      }
+    }
     return res.ok && fsSync.existsSync(destJpgPath);
   } catch {
     return false;
@@ -535,8 +843,9 @@ export async function captureHlsSingleFrame(
   try {
     await fs.mkdir(path.dirname(destJpgPath), { recursive: true });
     const resolved = await selectHlsStreamArgs(hlsUrl, '1080p');
-    const args = [
+    const buildSnapArgs = (permissiveArgs: string[]): string[] => [
       '-y',
+      ...permissiveArgs,
       '-user_agent',
       STREAM_BROWSER_UA,
       '-headers',
@@ -551,7 +860,18 @@ export async function captureHlsSingleFrame(
       '2',
       destJpgPath,
     ];
-    const res = await runFfmpegCommand(ffmpegStatus.ffmpegPath, args, 20_000);
+    let res = await runFfmpegCommand(
+      ffmpegStatus.ffmpegPath,
+      buildSnapArgs(HLS_FFMPEG_PERMISSIVE_ARGS),
+      20_000
+    );
+    if (!res.ok && /Unrecognized option|Option not found/i.test(res.stderr)) {
+      res = await runFfmpegCommand(
+        ffmpegStatus.ffmpegPath,
+        buildSnapArgs(HLS_FFMPEG_LEGACY_PERMISSIVE_ARGS),
+        20_000
+      );
+    }
     return res.ok && fsSync.existsSync(destJpgPath);
   } catch {
     return false;
@@ -563,7 +883,8 @@ export async function trimMp4Clip(
   sourcePath: string,
   startSec: number,
   endSec: number,
-  destPath: string
+  destPath: string,
+  frameAccurate = false
 ): Promise<{ ok: boolean; error?: string }> {
   if (!ffmpegStatus.ffmpegPath) {
     return { ok: false, error: 'FFmpeg unavailable.' };
@@ -572,34 +893,40 @@ export async function trimMp4Clip(
   const safeDuration = Math.max(0.5, endSec - safeStart);
   await fs.mkdir(path.dirname(destPath), { recursive: true });
 
-  const copyArgs = [
-    '-y',
-    '-ss',
-    safeStart.toFixed(2),
-    '-i',
-    sourcePath,
-    '-t',
-    safeDuration.toFixed(2),
-    '-c',
-    'copy',
-    '-avoid_negative_ts',
-    'make_zero',
-    '-movflags',
-    '+faststart',
-    destPath,
-  ];
-  const res = await runFfmpegCommand(ffmpegStatus.ffmpegPath, copyArgs, 120_000);
-  if (res.ok && fsSync.existsSync(destPath)) {
-    return { ok: true };
+  if (!frameAccurate) {
+    const copyArgs = [
+      '-y',
+      '-ss',
+      safeStart.toFixed(2),
+      '-i',
+      sourcePath,
+      '-t',
+      safeDuration.toFixed(2),
+      '-c',
+      'copy',
+      '-avoid_negative_ts',
+      'make_zero',
+      '-movflags',
+      '+faststart',
+      destPath,
+    ];
+    const res = await runFfmpegCommand(ffmpegStatus.ffmpegPath, copyArgs, 120_000);
+    if (res.ok && fsSync.existsSync(destPath)) {
+      return { ok: true };
+    }
   }
 
-  // Fallback keyframe-accurate transcode if stream copy cut cleanly failed
+  // Frame-accurate synchronous cut: fast coarse pre-seek followed by accurate decode+resample
+  // avoids keyframe-snap A/V desync completely.
+  const preSeek = Math.max(0, safeStart - 4);
+  const fineSeek = safeStart - preSeek;
   const encArgs = [
     '-y',
-    '-ss',
-    safeStart.toFixed(2),
+    ...(preSeek > 0 ? ['-ss', preSeek.toFixed(2)] : []),
     '-i',
     sourcePath,
+    '-ss',
+    fineSeek.toFixed(2),
     '-t',
     safeDuration.toFixed(2),
     '-c:v',
@@ -607,11 +934,15 @@ export async function trimMp4Clip(
     '-preset',
     'veryfast',
     '-crf',
-    '20',
+    '19',
     '-c:a',
     'aac',
     '-b:a',
-    '128k',
+    '160k',
+    '-af',
+    'aresample=async=1',
+    '-avoid_negative_ts',
+    'make_zero',
     '-movflags',
     '+faststart',
     destPath,

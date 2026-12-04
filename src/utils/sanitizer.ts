@@ -35,20 +35,159 @@ const ROUTE_PREFIX_SEGMENTS = new Set([
 const DOMAIN_LIKE_REGEX =
   /^(?:(?:https?:\/\/|\/\/)(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/?#:]|$)|(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?\/)/i;
 
+function safeDecodeComponent(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    return seg;
+  }
+}
+
+/**
+ * Extracts `src` if the user pasted an HTML `<iframe src="..."></iframe>` embed snippet.
+ */
+export function extractIframeSrc(rawInput: string): string {
+  const trimmed = String(rawInput || '').trim();
+  if (!/<iframe\b/i.test(trimmed)) return trimmed;
+  const match =
+    trimmed.match(/\bsrc\s*=\s*["']([^"']+)["']/i) ||
+    trimmed.match(/\bsrc\s*=\s*([^\s>]+)/i);
+  return match && match[1] ? match[1].trim() : trimmed;
+}
+
+/**
+ * Recognizes mega.nz / mega.co.nz share & embed URLs (including legacy `#!ID!KEY` fragments)
+ * and normalizes them into `https://mega.nz/embed/<ID>#<KEY>`, preserving decryption keys intact.
+ */
+export function normalizeMegaEmbedUrl(rawInput: string): string | null {
+  const extracted = extractIframeSrc(rawInput);
+  if (!extracted) return null;
+  let candidate = extracted.trim();
+  if (/^\/\//.test(candidate)) {
+    candidate = `https:${candidate}`;
+  } else if (/^(?:www\.)?mega\.(?:nz|co\.nz)\//i.test(candidate)) {
+    candidate = `https://${candidate}`;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'mega.nz' && !host.endsWith('.mega.nz') && host !== 'mega.co.nz' && !host.endsWith('.mega.co.nz')) {
+      return null;
+    }
+
+    const hash = parsed.hash || '';
+    // Legacy format: https://mega.nz/#!<ID>!<KEY>
+    if (hash.startsWith('#!')) {
+      const legacyParts = hash.slice(2).split('!');
+      if (legacyParts[0]) {
+        const id = legacyParts[0].trim();
+        const key = legacyParts[1] ? `#${legacyParts[1].trim()}` : '';
+        return `https://mega.nz/embed/${id}${key}`;
+      }
+    }
+
+    // Modern format: /file/<ID>#<KEY> or /embed/<ID>#<KEY> (or /file/<ID>/<KEY>)
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length >= 2) {
+      const kind = segments[0].toLowerCase();
+      const id = segments[1].trim();
+      if ((kind === 'file' || kind === 'embed') && id) {
+        const cleanHash = hash || (segments[2] ? `#${segments[2].trim()}` : '');
+        return `https://mega.nz/embed/${id}${cleanHash}`;
+      }
+    }
+
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function isMegaVodUrl(rawInput: string): boolean {
+  return normalizeMegaEmbedUrl(rawInput) !== null;
+}
+
 export function isLikelyUrl(input: string): boolean {
-  const trimmed = input.trim();
-  if (!trimmed) return false;
-  if (/^https?:\/\//i.test(trimmed)) return true;
+  const extracted = extractIframeSrc(input);
+  const trimmed = extracted.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  if (normalizeMegaEmbedUrl(trimmed)) return true;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const p = new URL(trimmed);
+      return p.protocol === 'http:' || p.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
   return DOMAIN_LIKE_REGEX.test(trimmed);
 }
 
 export function normalizeExternalUrl(input: string): string {
-  const trimmed = input.trim();
-  if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (/^\/\//.test(trimmed)) return `https:${trimmed}`;
-  if (DOMAIN_LIKE_REGEX.test(trimmed)) return `https://${trimmed}`;
+  const mega = normalizeMegaEmbedUrl(input);
+  if (mega) return mega;
+  const trimmed = extractIframeSrc(input).trim();
+  if (!trimmed || /\s/.test(trimmed)) return '';
+  if (/^(?:javascript|vbscript|data|file):/i.test(trimmed)) return '';
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^\/\//.test(trimmed)
+      ? `https:${trimmed}`
+      : DOMAIN_LIKE_REGEX.test(trimmed)
+        ? `https://${trimmed}`
+        : '';
+  if (!candidate) return '';
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.toString();
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Strips surrounding Windows Explorer "Copy as path" quotes and normalizes file:/// URIs.
+ */
+export function cleanExternalVodInput(rawInput: string): string {
+  let trimmed = String(rawInput || '').trim();
+  if (/<iframe\b/i.test(trimmed)) {
+    trimmed = extractIframeSrc(trimmed);
+  }
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  const mega = normalizeMegaEmbedUrl(trimmed);
+  if (mega) return mega;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      let fsPath = decodeURIComponent(parsed.pathname);
+      const isWinDrive = /^\/[a-zA-Z]:/.test(fsPath);
+      if (isWinDrive) {
+        fsPath = fsPath.slice(1);
+      }
+      const isUnc = Boolean(parsed.host && parsed.host.toLowerCase() !== 'localhost');
+      if (isUnc) {
+        fsPath = `\\\\${parsed.host}${fsPath}`;
+      }
+      return isWinDrive || isUnc ? fsPath.replace(/\//g, '\\') : fsPath;
+    } catch {
+      return trimmed;
+    }
+  }
   return trimmed;
+}
+
+export function isLocalVodPath(rawInput: string): boolean {
+  const cleaned = cleanExternalVodInput(rawInput);
+  if (!cleaned) return false;
+  if (/^https?:\/\//i.test(cleaned)) return false;
+  return /^(?:[a-zA-Z]:[\\/]|\\\\|\/(?!\/))/.test(cleaned);
 }
 
 /**
@@ -78,7 +217,7 @@ export function sanitizeUsername(rawInput: string): string {
         parsed.searchParams.get('model');
       const segments = parsed.pathname
         .split('/')
-        .map((seg) => decodeURIComponent(seg).trim())
+        .map((seg) => safeDecodeComponent(seg).trim())
         .filter(Boolean);
 
       if (

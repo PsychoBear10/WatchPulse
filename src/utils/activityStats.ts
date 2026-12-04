@@ -38,7 +38,7 @@ function prunePresenceBuckets(
   if (!existing) return next;
   for (const [key, mins] of Object.entries(existing)) {
     const parsedMs = Date.parse(`${key}:00:00`);
-    if (Number.isFinite(parsedMs) && parsedMs >= cutoffMs && mins > 0) {
+    if (Number.isFinite(parsedMs) && parsedMs >= cutoffMs && Number.isFinite(mins) && mins > 0) {
       next[key] = Math.min(60, mins);
     }
   }
@@ -126,7 +126,7 @@ export function buildPresenceHoursFromCbexplorerStreams(
     let cursorMs = effectiveStartMs;
     while (cursorMs < cappedEndMs) {
       const dt = new Date(cursorMs);
-      const nextHourMs = new Date(
+      const rawNextHourMs = new Date(
         dt.getFullYear(),
         dt.getMonth(),
         dt.getDate(),
@@ -135,6 +135,14 @@ export function buildPresenceHoursFromCbexplorerStreams(
         0,
         0
       ).getTime();
+      // Guard DST fall-back 2h jump so the repeated hour isn't skipped or lost
+      const deltaMs = rawNextHourMs - cursorMs;
+      const nextHourMs =
+        deltaMs > 3_600_000
+          ? cursorMs + (deltaMs - 3_600_000)
+          : rawNextHourMs > cursorMs
+            ? rawNextHourMs
+            : cursorMs + 3_600_000;
       const segmentEndMs = Math.min(cappedEndMs, nextHourMs);
       const overlapMins = Math.max(0, (segmentEndMs - cursorMs) / 60000);
       if (overlapMins > 0) {
@@ -274,9 +282,6 @@ export function getUsuallyLiveNowMeta(
 
     if (hour !== prevHour && hour !== curHour && hour !== nextHour) continue;
 
-    // Do not let today's ongoing live tick self-predict a schedule habit
-    if (rawDateKey === todayKey) continue;
-
     const slotMid = getAlignedSlotDate(
       year,
       month,
@@ -287,6 +292,9 @@ export function getUsuallyLiveNowMeta(
       nextHour
     );
     const slotKey = formatDateKey(slotMid);
+
+    // Exclude only today's ongoing aligned window so 00:xx from ~23h ago still counts when curHour is 23
+    if (slotKey === todayKey) continue;
 
     const ageDays = Math.max(
       1,
@@ -439,7 +447,7 @@ export function getUsuallyLiveNowMeta(
 
   const prefersNextHour = weightedNextScore > weightedCurScore * 1.35;
   const isExpectedSoon = prefersNextHour || (weightedCurScore < 15 && weightedNextScore >= 20);
-  const badgeText = isExpectedSoon ? 'Expected (< 1 hr)' : 'Usual';
+  const badgeText = isExpectedSoon ? 'Expected' : 'Usual';
   const targetHourStr = pad2(prefersNextHour ? nextHour : curHour);
   const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const summarySuffix =
@@ -483,7 +491,7 @@ export function computeActivitySummary(
   if (model.presenceHours) {
     for (const [key, mins] of Object.entries(model.presenceHours)) {
       const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})$/.exec(key);
-      if (!match || mins <= 0) continue;
+      if (!match || !Number.isFinite(mins) || mins <= 0) continue;
 
       const year = Number.parseInt(match[1], 10);
       const month = Number.parseInt(match[2], 10) - 1;
@@ -664,7 +672,7 @@ export function computeWatchlistScheduleMatrix(
 
     for (const [key, mins] of Object.entries(model.presenceHours)) {
       const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2})$/.exec(key);
-      if (!match || mins <= 0) continue;
+      if (!match || !Number.isFinite(mins) || mins <= 0) continue;
 
       const year = Number.parseInt(match[1], 10);
       const month = Number.parseInt(match[2], 10) - 1;
@@ -727,8 +735,8 @@ export function computeWatchlistScheduleMatrix(
   // Find 2-hour peak window across the entire week
   let bestDay = 4; // default Friday
   let bestStartHour = 21;
-  let bestWindowModelCount = -1;
-  let bestWindowTotalMins = -1;
+  let bestWindowModelCount = 0;
+  let bestWindowTotalMins = 0;
   let bestWindowTopModels: MatrixModelItem[] = [];
 
   for (let d = 0; d < 7; d += 1) {
@@ -754,9 +762,10 @@ export function computeWatchlistScheduleMatrix(
         matrix[d][h].totalMinutes + matrix[dNext][hNext].totalMinutes;
 
       if (
-        distinctCount > bestWindowModelCount ||
-        (distinctCount === bestWindowModelCount &&
-          totalMins > bestWindowTotalMins)
+        (distinctCount > 0 || totalMins > 0) &&
+        (distinctCount > bestWindowModelCount ||
+          (distinctCount === bestWindowModelCount &&
+            totalMins > bestWindowTotalMins))
       ) {
         bestWindowModelCount = distinctCount;
         bestWindowTotalMins = totalMins;
@@ -779,14 +788,14 @@ export function computeWatchlistScheduleMatrix(
     label: `${MATRIX_DAY_SHORTS[bestDay]} ${pad2(bestStartHour)}:00 – ${pad2(
       peakEndHour
     )}:00`,
-    modelCount: Math.max(0, bestWindowModelCount),
-    totalHours: Number((Math.max(0, bestWindowTotalMins) / 60).toFixed(1)),
+    modelCount: bestWindowModelCount,
+    totalHours: Number((bestWindowTotalMins / 60).toFixed(1)),
     topModels: bestWindowTopModels.slice(0, 5),
   };
 
   // Find most active day of the week
   let mostActiveDayIdx = 5; // default Saturday
-  let mostActiveDayMins = -1;
+  let mostActiveDayMins = 0;
   let mostActiveDayDistinctModels = 0;
 
   for (let d = 0; d < 7; d += 1) {

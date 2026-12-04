@@ -46,22 +46,30 @@ export const RecyclingBinModal: React.FC<RecyclingBinModalProps> = ({
 
   const getDaysRemaining = (deletedAt?: string) => {
     if (!deletedAt) return retentionDays;
-    const elapsedDays = (Date.now() - Date.parse(deletedAt)) / MS_PER_DAY;
+    const parsedMs = Date.parse(deletedAt);
+    if (!Number.isFinite(parsedMs)) return retentionDays;
+    const elapsedDays = (Date.now() - parsedMs) / MS_PER_DAY;
     return Math.max(0, Math.ceil(retentionDays - elapsedDays));
   };
 
   const getOriginTierName = (tierId?: string) => {
     if (!tierId || tierId === 'inbox') return data.inbox.name;
-    return data.tiers.find((t) => t.id === tierId)?.name ?? data.inbox.name;
+    return (
+      data.tiers.find((t) => t.id === tierId)?.name ??
+      `Deleted Tier (→ ${data.inbox.name})`
+    );
+  };
+
+  const handleClose = () => {
+    setConfirmEmpty(false);
+    setSearch('');
+    onClose();
   };
 
   return (
     <ModalShell
       open={open}
-      onClose={() => {
-        setConfirmEmpty(false);
-        onClose();
-      }}
+      onClose={handleClose}
       title={`Recycling Bin (${trashed.length})`}
       subtitle={`Deleted models are retained for ${retentionDays} days, then permanently purged along with local data.`}
       maxWidthClass="max-w-3xl"
@@ -108,7 +116,7 @@ export const RecyclingBinModal: React.FC<RecyclingBinModalProps> = ({
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
           >
             Done

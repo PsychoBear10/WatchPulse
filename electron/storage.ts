@@ -8,10 +8,14 @@ import {
   LiveFeedConfig,
   ManualActivityStats,
   ModelRecord,
+  ModelStrikeEntry,
+  PendingTierReview,
   SnapshotSettings,
+  StrikePresetSettings,
   ThemeMode,
   TraySettings,
   UrlTemplates,
+  VaultMarker,
 } from './types';
 
 export const DATA_FILE_NAME = 'watchpulse-data.json';
@@ -49,6 +53,58 @@ export const DEFAULT_TRAY_SETTINGS: TraySettings = {
   launchOnStartup: false,
   startMinimizedInTray: true,
 };
+
+export const DEFAULT_STRIKE_PRESETS: StrikePresetSettings = {
+  positive: [
+    'Great Show',
+    'High Energy',
+    'Reliable Schedule',
+    'Audio/Cam Quality',
+    'Above-Tier Vibe',
+    'Filthy / Uninhibited',
+    'Real Explicit Public',
+    'Fast Goal / Toy Play',
+    'Marathon / Multiple Rounds',
+    'Replay / Clip Gold',
+    'Killer Angles / Close-Ups',
+    'Elite Tease & Dirty Talk',
+    'Actually Engaged',
+  ],
+  negative: [
+    'Low Effort / Boring',
+    'Mostly Private / Away',
+    'Audio/Cam Issues',
+    'Erratic / No-Show',
+    'Not My Vibe',
+    'Tip-Bait / Blueballing',
+    'Clothed / All Talk',
+    'Shameless Tip Begging',
+    'Fake / Robotic Act',
+    'Ticket / Pvt Grinder',
+    'Doomscrolling / Zoned Out',
+    'Bad Angles / Terrible Cam',
+    'Lag / Pixelated Stream',
+    'Zero Replay Value',
+    'Quick Hit & Ghost',
+  ],
+};
+
+function sanitizeStrikePresetList(rawList: unknown, fallback: readonly string[]): string[] {
+  if (!Array.isArray(rawList)) return [...fallback];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, 60);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
 
 export const DEFAULT_DVR_SETTINGS: DvrSettings = {
   enabled: false,
@@ -152,12 +208,15 @@ export function createDefaultAppData(): AppData {
     trashedModels: [],
     settings: {
       confirmDelete: true,
-      deckSourceFilter: 'inbox',
+      deckSourceFilter: '__due__',
+      triageDefaultMigrated: true,
       showKeyboardHints: true,
       defaultReviewCadenceDays: 14,
       reviewSpreadDays: 7,
       staleOfflineDays: 30,
       trashRetentionDays: 45,
+      defaultPromoThreshold: 3,
+      defaultDemoThreshold: 3,
       autoDropOfflineStreams: false,
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
@@ -165,6 +224,10 @@ export function createDefaultAppData(): AppData {
       tray: { ...DEFAULT_TRAY_SETTINGS },
       dvr: { ...DEFAULT_DVR_SETTINGS },
       snapshots: { ...DEFAULT_SNAPSHOT_SETTINGS, targetTierIds: [] },
+      strikePresets: {
+        positive: [...DEFAULT_STRIKE_PRESETS.positive],
+        negative: [...DEFAULT_STRIKE_PRESETS.negative],
+      },
     },
   };
 }
@@ -255,6 +318,51 @@ function sanitizeModelRecord(
             /^(?:[a-zA-Z]:[\\/]|\\\\|\/(?!\/))/.test(trimmedUrl)
               ? ('local' as const)
               : ('online' as const);
+          const rawChapters = Array.isArray(link.chapters)
+            ? link.chapters
+                .filter(isRecord)
+                .map((ch, chIdx): VaultMarker | null => {
+                  if (
+                    typeof ch.offsetSec !== 'number' ||
+                    !Number.isFinite(ch.offsetSec)
+                  ) {
+                    return null;
+                  }
+                  const offsetSec = Number(Math.max(0, ch.offsetSec).toFixed(2));
+                  const endSec =
+                    typeof ch.endSec === 'number' &&
+                    Number.isFinite(ch.endSec) &&
+                    ch.endSec > offsetSec
+                      ? Number(ch.endSec.toFixed(2))
+                      : undefined;
+                  return {
+                    id:
+                      typeof ch.id === 'string' && ch.id.trim()
+                        ? ch.id.trim()
+                        : `chap_${idx}_${linkIdx}_${chIdx}`,
+                    offsetSec,
+                    ...(endSec !== undefined ? { endSec } : {}),
+                    label:
+                      typeof ch.label === 'string' && ch.label.trim()
+                        ? ch.label.trim().slice(0, 120)
+                        : `Chapter ${chIdx + 1}`,
+                    ...(typeof ch.description === 'string' && ch.description.trim()
+                      ? { description: ch.description.trim().slice(0, 400) }
+                      : {}),
+                    kind: ch.kind === 'viewer_spike' ? 'viewer_spike' : 'manual',
+                    ...(typeof ch.viewers === 'number' &&
+                    Number.isFinite(ch.viewers) &&
+                    ch.viewers >= 0
+                      ? { viewers: Math.round(ch.viewers) }
+                      : {}),
+                    createdAt: isValidIsoTimestamp(ch.createdAt)
+                      ? ch.createdAt
+                      : now,
+                  };
+                })
+                .filter((x): x is VaultMarker => x !== null)
+                .sort((a, b) => a.offsetSec - b.offsetSec)
+            : [];
           return {
             id:
               typeof link.id === 'string' && link.id
@@ -268,6 +376,14 @@ function sanitizeModelRecord(
                   : 'External VOD',
             url: trimmedUrl,
             sourceType,
+            ...(rawChapters.length > 0 ? { chapters: rawChapters } : {}),
+            ...(typeof link.linkedFromFile === 'string' &&
+            link.linkedFromFile.trim()
+              ? { linkedFromFile: link.linkedFromFile.trim() }
+              : {}),
+            ...(isValidIsoTimestamp(link.chaptersUpdatedAt)
+              ? { chaptersUpdatedAt: link.chaptersUpdatedAt }
+              : {}),
           };
         })
     : [];
@@ -327,6 +443,81 @@ function sanitizeModelRecord(
       ? `https://chaturbate.com/${encodeURIComponent(cleanHandle)}/`
       : '');
 
+  const clampScore = (v: unknown): number =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(-10, Math.min(10, Math.round(v)))
+      : 0;
+  const strikeScore = clampScore(m.strikeScore);
+  const strikeHistory: ModelStrikeEntry[] | undefined = Array.isArray(m.strikeHistory)
+    ? m.strikeHistory
+        .filter(isRecord)
+        .map((e, eIdx): ModelStrikeEntry | null => {
+          if (typeof e.reason !== 'string' || !e.reason.trim()) return null;
+          const delta: 1 | -1 = e.delta === 1 || e.kind === 'positive' ? 1 : -1;
+          const src =
+            e.source === 'stage' ||
+            e.source === 'wall' ||
+            e.source === 'vault' ||
+            e.source === 'triage' ||
+            e.source === 'home'
+              ? e.source
+              : ('casefile' as const);
+          const verdict =
+            e.verdictAction === 'approve' ||
+            e.verdictAction === 'custom_tier' ||
+            e.verdictAction === 'retain_reset' ||
+            e.verdictAction === 'retain_probation'
+              ? e.verdictAction
+              : undefined;
+          return {
+            id: typeof e.id === 'string' && e.id.trim() ? e.id.trim() : `stk_${idx}_${eIdx}`,
+            kind: delta === 1 ? 'positive' : 'negative',
+            delta,
+            reason: e.reason.trim().slice(0, 120),
+            ...(typeof e.note === 'string' && e.note.trim()
+              ? { note: e.note.trim().slice(0, 280) }
+              : {}),
+            source: src,
+            createdAt: isValidIsoTimestamp(e.createdAt) ? e.createdAt : now,
+            tierIdSnapshot:
+              typeof e.tierIdSnapshot === 'string' && e.tierIdSnapshot.trim()
+                ? e.tierIdSnapshot.trim()
+                : tierId,
+            ...(verdict ? { verdictAction: verdict } : {}),
+            ...(typeof e.verdictSummary === 'string' && e.verdictSummary.trim()
+              ? { verdictSummary: e.verdictSummary.trim().slice(0, 160) }
+              : {}),
+            ...(typeof e.resultingScore === 'number' && Number.isFinite(e.resultingScore)
+              ? { resultingScore: clampScore(e.resultingScore) }
+              : {}),
+          };
+        })
+        .filter((x): x is ModelStrikeEntry => x !== null)
+        .slice(-120)
+    : undefined;
+
+  let pendingTierReview: PendingTierReview | undefined;
+  if (isRecord(m.pendingTierReview)) {
+    const pr = m.pendingTierReview;
+    if (
+      (pr.kind === 'promotion' || pr.kind === 'demotion') &&
+      typeof pr.suggestedTierId === 'string' &&
+      (pr.suggestedTierId === 'inbox' || validTierIds.has(pr.suggestedTierId))
+    ) {
+      pendingTierReview = {
+        kind: pr.kind,
+        triggeredAt: isValidIsoTimestamp(pr.triggeredAt) ? pr.triggeredAt : now,
+        fromTierId:
+          typeof pr.fromTierId === 'string' &&
+          (pr.fromTierId === 'inbox' || validTierIds.has(pr.fromTierId))
+            ? pr.fromTierId
+            : tierId,
+        suggestedTierId: pr.suggestedTierId,
+        strikeScoreAtTrigger: clampScore(pr.strikeScoreAtTrigger),
+      };
+    }
+  }
+
   return {
     id:
       typeof m.id === 'string' && m.id.trim() ? m.id.trim() : `model_${idx}`,
@@ -356,6 +547,25 @@ function sanitizeModelRecord(
     manualActivityStats,
     autoDvr: Boolean(m.autoDvr),
     thumbnailPinned: Boolean(m.thumbnailPinned),
+    ...(strikeScore !== 0 ? { strikeScore } : {}),
+    ...(strikeHistory && strikeHistory.length > 0 ? { strikeHistory } : {}),
+    ...(pendingTierReview ? { pendingTierReview } : {}),
+    autoDemotedFromTierId:
+      tierId === 'inbox' &&
+      typeof m.autoDemotedFromTierId === 'string' &&
+      m.autoDemotedFromTierId.trim()
+        ? m.autoDemotedFromTierId.trim()
+        : undefined,
+    autoDemotedFromTierName:
+      tierId === 'inbox' &&
+      typeof m.autoDemotedFromTierName === 'string' &&
+      m.autoDemotedFromTierName.trim()
+        ? m.autoDemotedFromTierName.trim()
+        : undefined,
+    autoDemotedAt:
+      tierId === 'inbox' && isValidIsoTimestamp(m.autoDemotedAt)
+        ? m.autoDemotedAt
+        : undefined,
     deletedAt: isValidIsoTimestamp(m.deletedAt) ? m.deletedAt : undefined,
     deletedFromTierId:
       typeof m.deletedFromTierId === 'string' ? m.deletedFromTierId : undefined,
@@ -377,6 +587,11 @@ export function sanitizeAppData(raw: unknown): AppData {
   if (rawInboxKey) {
     usedHotkeys.add(rawInboxKey);
   }
+  const inboxPromoThreshold =
+    typeof inboxRaw.strikePromoThreshold === 'number' &&
+    Number.isFinite(inboxRaw.strikePromoThreshold)
+      ? Math.min(10, Math.max(1, Math.round(inboxRaw.strikePromoThreshold)))
+      : undefined;
   const inbox = {
     id: 'inbox' as const,
     name:
@@ -388,6 +603,9 @@ export function sanitizeAppData(raw: unknown): AppData {
         ? inboxRaw.color
         : defaults.inbox.color,
     hotkey: rawInboxKey,
+    ...(inboxPromoThreshold !== undefined
+      ? { strikePromoThreshold: inboxPromoThreshold }
+      : {}),
   };
 
   const seenTierIds = new Set<string>(['inbox']);
@@ -434,6 +652,24 @@ export function sanitizeAppData(raw: unknown): AppData {
                 ? t.reviewSpreadDays
                 : undefined,
             autoDvr: Boolean(t.autoDvr),
+            ...(typeof t.strikePromoThreshold === 'number' &&
+            Number.isFinite(t.strikePromoThreshold)
+              ? {
+                  strikePromoThreshold: Math.min(
+                    10,
+                    Math.max(1, Math.round(t.strikePromoThreshold))
+                  ),
+                }
+              : {}),
+            ...(typeof t.strikeDemoThreshold === 'number' &&
+            Number.isFinite(t.strikeDemoThreshold)
+              ? {
+                  strikeDemoThreshold: Math.min(
+                    10,
+                    Math.max(1, Math.round(t.strikeDemoThreshold))
+                  ),
+                }
+              : {}),
           };
         })
         .sort((a, b) => a.order - b.order)
@@ -511,10 +747,29 @@ export function sanitizeAppData(raw: unknown): AppData {
       typeof settingsRaw.confirmDelete === 'boolean'
         ? settingsRaw.confirmDelete
         : true,
-    deckSourceFilter:
-      typeof settingsRaw.deckSourceFilter === 'string'
-        ? settingsRaw.deckSourceFilter
-        : 'inbox',
+    deckSourceFilter: (() => {
+      const rawFilter =
+        typeof settingsRaw.deckSourceFilter === 'string'
+          ? settingsRaw.deckSourceFilter
+          : '__due__';
+      const migrated =
+        typeof settingsRaw.triageDefaultMigrated === 'boolean'
+          ? settingsRaw.triageDefaultMigrated
+          : false;
+      const normalized =
+        rawFilter === '__reviews__' || rawFilter === 'due'
+          ? '__due__'
+          : !migrated && rawFilter === 'inbox'
+            ? '__due__'
+            : rawFilter;
+      const isValid =
+        normalized === '__due__' ||
+        normalized === 'inbox' ||
+        normalized === 'all' ||
+        validTierIds.has(normalized);
+      return isValid ? normalized : '__due__';
+    })(),
+    triageDefaultMigrated: true,
     showKeyboardHints:
       typeof settingsRaw.showKeyboardHints === 'boolean'
         ? settingsRaw.showKeyboardHints
@@ -538,6 +793,16 @@ export function sanitizeAppData(raw: unknown): AppData {
         ? settingsRaw.staleOfflineDays
         : 30,
     trashRetentionDays,
+    defaultPromoThreshold:
+      typeof settingsRaw.defaultPromoThreshold === 'number' &&
+      Number.isFinite(settingsRaw.defaultPromoThreshold)
+        ? Math.min(10, Math.max(1, Math.round(settingsRaw.defaultPromoThreshold)))
+        : 3,
+    defaultDemoThreshold:
+      typeof settingsRaw.defaultDemoThreshold === 'number' &&
+      Number.isFinite(settingsRaw.defaultDemoThreshold)
+        ? Math.min(10, Math.max(1, Math.round(settingsRaw.defaultDemoThreshold)))
+        : 3,
     autoDropOfflineStreams:
       typeof settingsRaw.autoDropOfflineStreams === 'boolean'
         ? settingsRaw.autoDropOfflineStreams
@@ -777,6 +1042,13 @@ export function sanitizeAppData(raw: unknown): AppData {
           typeof snapRaw.generateDvrStoryboards === 'boolean'
             ? snapRaw.generateDvrStoryboards
             : DEFAULT_SNAPSHOT_SETTINGS.generateDvrStoryboards,
+      };
+    })(),
+    strikePresets: (() => {
+      const spRaw = isRecord(settingsRaw.strikePresets) ? settingsRaw.strikePresets : {};
+      return {
+        positive: sanitizeStrikePresetList(spRaw.positive, DEFAULT_STRIKE_PRESETS.positive),
+        negative: sanitizeStrikePresetList(spRaw.negative, DEFAULT_STRIKE_PRESETS.negative),
       };
     })(),
   };

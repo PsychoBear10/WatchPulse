@@ -6,8 +6,26 @@ import {
   DEFAULT_URL_TEMPLATES,
   createDefaultAppData,
 } from '../services/bridge';
-import { AppData, AppSettings, ManualActivityStats, ModelRecord } from '../types/models';
+import {
+  AppData,
+  AppSettings,
+  ManualActivityStats,
+  ModelRecord,
+  ModelStrikeEntry,
+  PendingTierReview,
+} from '../types/models';
 import { buildOriginalProfileUrl, sanitizeUsername } from './sanitizer';
+import {
+  MAX_STRIKE_HISTORY,
+  MAX_STRIKE_THRESHOLD,
+  NEGATIVE_STRIKE_PRESETS,
+  POSITIVE_STRIKE_PRESETS,
+  STRIKE_THRESHOLD,
+  clampStrikeScore,
+  sanitizeStrikePresetList,
+  sanitizeStrikeThresholdValue,
+} from './strikes';
+import { sanitizeVodChaptersList } from './vodChapters';
 
 function sanitizeHttpTemplate(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
@@ -75,6 +93,10 @@ export function sanitizeClientSettings(
       typeof settingsRaw.deckSourceFilter === 'string'
         ? settingsRaw.deckSourceFilter
         : fallbackSettings.deckSourceFilter,
+    triageDefaultMigrated:
+      typeof settingsRaw.triageDefaultMigrated === 'boolean'
+        ? settingsRaw.triageDefaultMigrated
+        : false,
     showKeyboardHints:
       typeof settingsRaw.showKeyboardHints === 'boolean'
         ? settingsRaw.showKeyboardHints
@@ -103,6 +125,14 @@ export function sanitizeClientSettings(
       settingsRaw.trashRetentionDays >= 1
         ? Math.round(settingsRaw.trashRetentionDays)
         : fallbackSettings.trashRetentionDays,
+    defaultPromoThreshold:
+      sanitizeStrikeThresholdValue(settingsRaw.defaultPromoThreshold) ??
+      sanitizeStrikeThresholdValue(fallbackSettings.defaultPromoThreshold) ??
+      STRIKE_THRESHOLD,
+    defaultDemoThreshold:
+      sanitizeStrikeThresholdValue(settingsRaw.defaultDemoThreshold) ??
+      sanitizeStrikeThresholdValue(fallbackSettings.defaultDemoThreshold) ??
+      STRIKE_THRESHOLD,
     autoDropOfflineStreams:
       typeof settingsRaw.autoDropOfflineStreams === 'boolean'
         ? settingsRaw.autoDropOfflineStreams
@@ -319,6 +349,20 @@ export function sanitizeClientSettings(
             : fb.generateDvrStoryboards,
       };
     })(),
+    strikePresets: (() => {
+      const spRaw = isRecord(settingsRaw.strikePresets) ? settingsRaw.strikePresets : {};
+      const fb = fallbackSettings.strikePresets;
+      return {
+        positive: sanitizeStrikePresetList(
+          spRaw.positive,
+          fb?.positive ?? POSITIVE_STRIKE_PRESETS
+        ),
+        negative: sanitizeStrikePresetList(
+          spRaw.negative,
+          fb?.negative ?? NEGATIVE_STRIKE_PRESETS
+        ),
+      };
+    })(),
   };
 }
 
@@ -366,6 +410,7 @@ function sanitizeClientModel(
             /^(?:[a-zA-Z]:[\\/]|\\\\|\/(?!\/))/.test(trimmedUrl)
               ? ('local' as const)
               : ('online' as const);
+          const chapters = sanitizeVodChaptersList(l.chapters, `link_${idx}_${lIdx}`);
           return {
             id: typeof l.id === 'string' && l.id ? l.id : `link_${idx}_${lIdx}`,
             label:
@@ -376,6 +421,13 @@ function sanitizeClientModel(
                   : 'External VOD',
             url: trimmedUrl,
             sourceType,
+            ...(chapters.length > 0 ? { chapters } : {}),
+            ...(typeof l.linkedFromFile === 'string' && l.linkedFromFile.trim()
+              ? { linkedFromFile: l.linkedFromFile.trim() }
+              : {}),
+            ...(isValidIsoTimestamp(l.chaptersUpdatedAt)
+              ? { chaptersUpdatedAt: l.chaptersUpdatedAt }
+              : {}),
           };
         })
     : [];
@@ -426,6 +478,77 @@ function sanitizeClientModel(
     typeof m.username === 'string'
       ? sanitizeUsername(m.username) || m.username.trim()
       : '';
+  const strikeScore = clampStrikeScore(m.strikeScore, MAX_STRIKE_THRESHOLD);
+  const strikeHistory: ModelStrikeEntry[] | undefined = Array.isArray(m.strikeHistory)
+    ? m.strikeHistory
+        .filter(isRecord)
+        .map((e, eIdx): ModelStrikeEntry | null => {
+          if (typeof e.reason !== 'string' || !e.reason.trim()) return null;
+          const delta: 1 | -1 = e.delta === 1 || e.kind === 'positive' ? 1 : -1;
+          const src =
+            e.source === 'stage' ||
+            e.source === 'wall' ||
+            e.source === 'vault' ||
+            e.source === 'triage' ||
+            e.source === 'home'
+              ? e.source
+              : ('casefile' as const);
+          const verdict =
+            e.verdictAction === 'approve' ||
+            e.verdictAction === 'custom_tier' ||
+            e.verdictAction === 'retain_reset' ||
+            e.verdictAction === 'retain_probation'
+              ? e.verdictAction
+              : undefined;
+          return {
+            id: typeof e.id === 'string' && e.id.trim() ? e.id.trim() : `stk_${idx}_${eIdx}`,
+            kind: delta === 1 ? 'positive' : 'negative',
+            delta,
+            reason: e.reason.trim().slice(0, 120),
+            ...(typeof e.note === 'string' && e.note.trim()
+              ? { note: e.note.trim().slice(0, 280) }
+              : {}),
+            source: src,
+            createdAt: isValidIsoTimestamp(e.createdAt) ? e.createdAt : now,
+            tierIdSnapshot:
+              typeof e.tierIdSnapshot === 'string' && e.tierIdSnapshot.trim()
+                ? e.tierIdSnapshot.trim()
+                : tierId,
+            ...(verdict ? { verdictAction: verdict } : {}),
+            ...(typeof e.verdictSummary === 'string' && e.verdictSummary.trim()
+              ? { verdictSummary: e.verdictSummary.trim().slice(0, 160) }
+              : {}),
+            ...(typeof e.resultingScore === 'number' && Number.isFinite(e.resultingScore)
+              ? { resultingScore: clampStrikeScore(e.resultingScore, MAX_STRIKE_THRESHOLD) }
+              : {}),
+          };
+        })
+        .filter((x): x is ModelStrikeEntry => x !== null)
+        .slice(-MAX_STRIKE_HISTORY)
+    : undefined;
+
+  let pendingTierReview: PendingTierReview | undefined;
+  if (isRecord(m.pendingTierReview)) {
+    const pr = m.pendingTierReview;
+    if (
+      (pr.kind === 'promotion' || pr.kind === 'demotion') &&
+      typeof pr.suggestedTierId === 'string' &&
+      (pr.suggestedTierId === 'inbox' || validTierIds.has(pr.suggestedTierId))
+    ) {
+      pendingTierReview = {
+        kind: pr.kind,
+        triggeredAt: isValidIsoTimestamp(pr.triggeredAt) ? pr.triggeredAt : now,
+        fromTierId:
+          typeof pr.fromTierId === 'string' &&
+          (pr.fromTierId === 'inbox' || validTierIds.has(pr.fromTierId))
+            ? pr.fromTierId
+            : tierId,
+        suggestedTierId: pr.suggestedTierId,
+        strikeScoreAtTrigger: clampStrikeScore(pr.strikeScoreAtTrigger),
+      };
+    }
+  }
+
   return {
     id: typeof m.id === 'string' && m.id.trim() ? m.id.trim() : `model_${idx}`,
     username: cleanUsername,
@@ -458,6 +581,25 @@ function sanitizeClientModel(
     manualActivityStats,
     autoDvr: Boolean(m.autoDvr),
     thumbnailPinned: Boolean(m.thumbnailPinned),
+    ...(strikeScore !== 0 ? { strikeScore } : {}),
+    ...(strikeHistory && strikeHistory.length > 0 ? { strikeHistory } : {}),
+    ...(pendingTierReview ? { pendingTierReview } : {}),
+    autoDemotedFromTierId:
+      tierId === 'inbox' &&
+      typeof m.autoDemotedFromTierId === 'string' &&
+      m.autoDemotedFromTierId.trim()
+        ? m.autoDemotedFromTierId.trim()
+        : undefined,
+    autoDemotedFromTierName:
+      tierId === 'inbox' &&
+      typeof m.autoDemotedFromTierName === 'string' &&
+      m.autoDemotedFromTierName.trim()
+        ? m.autoDemotedFromTierName.trim()
+        : undefined,
+    autoDemotedAt:
+      tierId === 'inbox' && isValidIsoTimestamp(m.autoDemotedAt)
+        ? m.autoDemotedAt
+        : undefined,
     deletedAt: isValidIsoTimestamp(m.deletedAt) ? m.deletedAt : undefined,
     deletedFromTierId:
       typeof m.deletedFromTierId === 'string' ? m.deletedFromTierId : undefined,
@@ -476,6 +618,7 @@ export function sanitizeClientAppData(raw: unknown): AppData {
       : defaults.inbox.hotkey;
   if (rawInboxKey) usedHotkeys.add(rawInboxKey);
 
+  const inboxStrikePromo = sanitizeStrikeThresholdValue(inboxRaw.strikePromoThreshold);
   const inbox = {
     id: 'inbox' as const,
     name:
@@ -487,6 +630,7 @@ export function sanitizeClientAppData(raw: unknown): AppData {
         ? inboxRaw.color
         : defaults.inbox.color,
     hotkey: rawInboxKey,
+    ...(inboxStrikePromo !== undefined ? { strikePromoThreshold: inboxStrikePromo } : {}),
   };
 
   const seenTierIds = new Set<string>(['inbox']);
@@ -529,6 +673,12 @@ export function sanitizeClientAppData(raw: unknown): AppData {
                 ? t.reviewSpreadDays
                 : undefined,
             autoDvr: Boolean(t.autoDvr),
+            ...(sanitizeStrikeThresholdValue(t.strikePromoThreshold) !== undefined
+              ? { strikePromoThreshold: sanitizeStrikeThresholdValue(t.strikePromoThreshold) }
+              : {}),
+            ...(sanitizeStrikeThresholdValue(t.strikeDemoThreshold) !== undefined
+              ? { strikeDemoThreshold: sanitizeStrikeThresholdValue(t.strikeDemoThreshold) }
+              : {}),
           };
         })
         .sort((a, b) => a.order - b.order)
@@ -556,14 +706,22 @@ export function sanitizeClientAppData(raw: unknown): AppData {
   }
 
   const rawSettings = sanitizeClientSettings(raw.settings, defaults.settings);
+  const normalizedDeckSource =
+    rawSettings.deckSourceFilter === '__reviews__' ||
+    rawSettings.deckSourceFilter === 'due'
+      ? '__due__'
+      : !rawSettings.triageDefaultMigrated && rawSettings.deckSourceFilter === 'inbox'
+        ? '__due__'
+        : rawSettings.deckSourceFilter;
   const deckSourceValid =
-    rawSettings.deckSourceFilter === 'inbox' ||
-    rawSettings.deckSourceFilter === 'all' ||
-    rawSettings.deckSourceFilter === 'due' ||
-    validTierIds.has(rawSettings.deckSourceFilter);
+    normalizedDeckSource === '__due__' ||
+    normalizedDeckSource === 'inbox' ||
+    normalizedDeckSource === 'all' ||
+    validTierIds.has(normalizedDeckSource);
   const settings: AppSettings = {
     ...rawSettings,
-    deckSourceFilter: deckSourceValid ? rawSettings.deckSourceFilter : 'inbox',
+    deckSourceFilter: deckSourceValid ? normalizedDeckSource : '__due__',
+    triageDefaultMigrated: true,
     snapshots: rawSettings.snapshots
       ? {
           ...rawSettings.snapshots,

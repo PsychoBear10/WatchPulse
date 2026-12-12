@@ -17,6 +17,7 @@ import {
   DEFAULT_REVIEW_SPREAD_DAYS,
   createModelReviewStatusHelper,
 } from '../../utils/review';
+import { usePersistedState } from '../../utils/viewState';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
 import { ModelAvatar } from '../common/ModelAvatar';
@@ -57,9 +58,9 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
     toggleCbexplorer,
   } = useAppStore();
 
-  const [search, setSearch] = useState('');
-  const [tagFilter, setTagFilter] = useState('all');
-  const [cbFilter, setCbFilter] = useState<'all' | 'added' | 'pending'>('all');
+  const [search, setSearch] = usePersistedState('kanban.search', '');
+  const [tagFilter, setTagFilter] = usePersistedState('kanban.tagFilter', 'all');
+  const [cbFilter, setCbFilter] = usePersistedState<'all' | 'added' | 'pending'>('kanban.cbFilter', 'all');
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {

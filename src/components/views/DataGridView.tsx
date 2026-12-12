@@ -19,6 +19,7 @@ import {
   DEFAULT_REVIEW_SPREAD_DAYS,
   createModelReviewStatusHelper,
 } from '../../utils/review';
+import { usePersistedState } from '../../utils/viewState';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
 import { ModelAvatar } from '../common/ModelAvatar';
@@ -53,20 +54,20 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     bulkUpdateModels,
   } = useAppStore();
 
-  const [search, setSearch] = useState('');
-  const [tierFilter, setTierFilter] = useState('all');
-  const [tagFilter, setTagFilter] = useState('all');
-  const [cbFilter, setCbFilter] = useState<'all' | 'added' | 'pending'>('all');
-  const [statusFilter, setStatusFilter] = useState<
+  const [search, setSearch] = usePersistedState('datagrid.search', '');
+  const [tierFilter, setTierFilter] = usePersistedState('datagrid.tierFilter', 'all');
+  const [tagFilter, setTagFilter] = usePersistedState('datagrid.tagFilter', 'all');
+  const [cbFilter, setCbFilter] = usePersistedState<'all' | 'added' | 'pending'>('datagrid.cbFilter', 'all');
+  const [statusFilter, setStatusFilter] = usePersistedState<
     'all' | 'live' | 'due' | 'stale' | 'offline2w' | 'offline1mo'
-  >('all');
-  const [sortKey, setSortKey] = useState<SortKey>('updatedAt');
-  const [sortDir, setSortDir] = useState<SortDir>('desc');
+  >('datagrid.statusFilter', 'all');
+  const [sortKey, setSortKey] = usePersistedState<SortKey>('datagrid.sortKey', 'updatedAt');
+  const [sortDir, setSortDir] = usePersistedState<SortDir>('datagrid.sortDir', 'desc');
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkTierId, setBulkTierId] = useState('');
   const [bulkTagInput, setBulkTagInput] = useState('');
-  const [pageSize, setPageSize] = useState<number>(100);
+  const [pageSize, setPageSize] = usePersistedState<number>('datagrid.pageSize', 100);
   const [currentPage, setCurrentPage] = useState<number>(1);
 
   const sortedTiers = useMemo(

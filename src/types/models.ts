@@ -8,6 +8,8 @@ export interface TierDefinition {
   reviewCadenceDays?: number;
   reviewSpreadDays?: number;
   autoDvr?: boolean;
+  strikePromoThreshold?: number;
+  strikeDemoThreshold?: number;
 }
 
 export interface InboxConfig {
@@ -15,6 +17,7 @@ export interface InboxConfig {
   name: string;
   color: string;
   hotkey: string;
+  strikePromoThreshold?: number;
 }
 
 export interface CustomLink {
@@ -22,6 +25,40 @@ export interface CustomLink {
   label: string;
   url: string;
   sourceType?: 'online' | 'local';
+  chapters?: VaultMarker[];
+  linkedFromFile?: string;
+  chaptersUpdatedAt?: string;
+}
+
+export type StrikeKind = 'positive' | 'negative';
+export type StrikeSource = 'casefile' | 'stage' | 'wall' | 'vault' | 'triage' | 'home';
+export type PendingTierReviewKind = 'promotion' | 'demotion';
+export type ReviewVerdictAction =
+  | 'approve'
+  | 'custom_tier'
+  | 'retain_reset'
+  | 'retain_probation';
+
+export interface ModelStrikeEntry {
+  id: string;
+  kind: StrikeKind;
+  delta: 1 | -1;
+  reason: string;
+  note?: string;
+  source: StrikeSource;
+  createdAt: string;
+  tierIdSnapshot: string;
+  verdictAction?: ReviewVerdictAction;
+  verdictSummary?: string;
+  resultingScore?: number;
+}
+
+export interface PendingTierReview {
+  kind: PendingTierReviewKind;
+  triggeredAt: string;
+  fromTierId: string;
+  suggestedTierId: string;
+  strikeScoreAtTrigger: number;
 }
 
 export interface RenameVaultItemResult {
@@ -97,6 +134,12 @@ export interface ModelRecord {
   manualActivityStats?: ManualActivityStats;
   autoDvr?: boolean;
   thumbnailPinned?: boolean;
+  strikeScore?: number;
+  strikeHistory?: ModelStrikeEntry[];
+  pendingTierReview?: PendingTierReview;
+  autoDemotedFromTierId?: string;
+  autoDemotedFromTierName?: string;
+  autoDemotedAt?: string;
   deletedAt?: string;
   deletedFromTierId?: string;
 }
@@ -161,14 +204,22 @@ export interface SnapshotSettings {
   generateDvrStoryboards: boolean;
 }
 
+export interface StrikePresetSettings {
+  positive: string[];
+  negative: string[];
+}
+
 export interface AppSettings {
   confirmDelete: boolean;
   deckSourceFilter: string;
+  triageDefaultMigrated?: boolean;
   showKeyboardHints: boolean;
   defaultReviewCadenceDays: number;
   reviewSpreadDays?: number;
   staleOfflineDays: number;
   trashRetentionDays: number;
+  defaultPromoThreshold?: number;
+  defaultDemoThreshold?: number;
   autoDropOfflineStreams?: boolean;
   urlTemplates: UrlTemplates;
   liveFeed: LiveFeedConfig;
@@ -176,6 +227,7 @@ export interface AppSettings {
   tray?: TraySettings;
   dvr?: DvrSettings;
   snapshots?: SnapshotSettings;
+  strikePresets?: StrikePresetSettings;
 }
 
 export interface AppData {
@@ -554,6 +606,16 @@ export interface ElectronBridgeAPI {
   }) => Promise<ExternalVodThumbnailResult>;
   getExternalVodMediaUrl?: (filePath: string) => string;
   revealExternalFile?: (filePath: string) => Promise<boolean>;
+  exportVodChaptersJson?: (params: {
+    defaultFileName: string;
+    jsonText: string;
+  }) => Promise<{ canceled: boolean; filePath?: string; error?: string }>;
+  pickChapterDatafile?: () => Promise<{
+    canceled: boolean;
+    fileName?: string;
+    content?: string;
+    error?: string;
+  }>;
   setFullscreenWindow?: () => Promise<boolean>;
   setStandardMaximizedWindow?: () => Promise<boolean>;
   isWindowFullscreen?: () => Promise<boolean>;

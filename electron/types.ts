@@ -8,6 +8,8 @@ export interface TierDefinition {
   reviewCadenceDays?: number;
   reviewSpreadDays?: number;
   autoDvr?: boolean;
+  strikePromoThreshold?: number;
+  strikeDemoThreshold?: number;
 }
 
 export interface InboxConfig {
@@ -15,6 +17,7 @@ export interface InboxConfig {
   name: string;
   color: string;
   hotkey: string;
+  strikePromoThreshold?: number;
 }
 
 export interface CustomLink {
@@ -22,6 +25,31 @@ export interface CustomLink {
   label: string;
   url: string;
   sourceType?: 'online' | 'local';
+  chapters?: VaultMarker[];
+  linkedFromFile?: string;
+  chaptersUpdatedAt?: string;
+}
+
+export interface ModelStrikeEntry {
+  id: string;
+  kind: 'positive' | 'negative';
+  delta: 1 | -1;
+  reason: string;
+  note?: string;
+  source: 'casefile' | 'stage' | 'wall' | 'vault' | 'triage' | 'home';
+  createdAt: string;
+  tierIdSnapshot: string;
+  verdictAction?: 'approve' | 'custom_tier' | 'retain_reset' | 'retain_probation';
+  verdictSummary?: string;
+  resultingScore?: number;
+}
+
+export interface PendingTierReview {
+  kind: 'promotion' | 'demotion';
+  triggeredAt: string;
+  fromTierId: string;
+  suggestedTierId: string;
+  strikeScoreAtTrigger: number;
 }
 
 export interface RenameVaultItemResult {
@@ -69,6 +97,12 @@ export interface ModelRecord {
   manualActivityStats?: ManualActivityStats;
   autoDvr?: boolean;
   thumbnailPinned?: boolean;
+  strikeScore?: number;
+  strikeHistory?: ModelStrikeEntry[];
+  pendingTierReview?: PendingTierReview;
+  autoDemotedFromTierId?: string;
+  autoDemotedFromTierName?: string;
+  autoDemotedAt?: string;
   deletedAt?: string;
   deletedFromTierId?: string;
 }
@@ -133,21 +167,30 @@ export interface SnapshotSettings {
   generateDvrStoryboards: boolean;
 }
 
+export interface StrikePresetSettings {
+  positive: string[];
+  negative: string[];
+}
+
 export interface AppSettings {
   confirmDelete: boolean;
   deckSourceFilter: string;
+  triageDefaultMigrated?: boolean;
   showKeyboardHints: boolean;
   themeMode?: ThemeMode;
   defaultReviewCadenceDays: number;
   reviewSpreadDays?: number;
   staleOfflineDays: number;
   trashRetentionDays: number;
+  defaultPromoThreshold?: number;
+  defaultDemoThreshold?: number;
   autoDropOfflineStreams?: boolean;
   urlTemplates: UrlTemplates;
   liveFeed: LiveFeedConfig;
   tray?: TraySettings;
   dvr?: DvrSettings;
   snapshots?: SnapshotSettings;
+  strikePresets?: StrikePresetSettings;
 }
 
 export interface AppData {

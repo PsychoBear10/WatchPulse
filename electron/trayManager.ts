@@ -105,13 +105,28 @@ export class TrayManager {
     const isDev = process.env.NODE_ENV === 'development';
     if (isDev) return;
     try {
+      const exePath = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
+      const openAtLogin = Boolean(settings.launchOnStartup);
+      const startSilent = Boolean(openAtLogin && settings.startMinimizedInTray);
+      const bootArgs = startSilent ? ['--tray-boot'] : [];
+
+      if (process.platform === 'win32') {
+        // Clear any stale legacy/non-silent Run entry before writing the authoritative WatchPulse entry
+        app.setLoginItemSettings({ openAtLogin: false, path: exePath, args: [] });
+        app.setLoginItemSettings({
+          openAtLogin: false,
+          name: 'WatchPulse',
+          path: exePath,
+          args: [],
+        });
+      }
+
       app.setLoginItemSettings({
-        openAtLogin: Boolean(settings.launchOnStartup),
-        path: app.getPath('exe'),
-        args:
-          settings.launchOnStartup && settings.startMinimizedInTray
-            ? ['--tray-boot']
-            : [],
+        openAtLogin,
+        openAsHidden: startSilent,
+        name: 'WatchPulse',
+        path: exePath,
+        args: bootArgs,
       });
     } catch (err) {
       console.error('[WatchPulse] Failed to update startup login setting:', err);

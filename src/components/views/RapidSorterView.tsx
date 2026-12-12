@@ -23,7 +23,13 @@ import {
 } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
-import { CustomLink, ModelRecord } from '../../types/models';
+import {
+  CustomLink,
+  ModelRecord,
+  VaultRecordingItem,
+  VaultSnapshotItem,
+} from '../../types/models';
+import { StoryboardHoverOverlay } from '../common/StoryboardHoverPreview';
 import { isEditableTarget } from '../../utils/hotkeys';
 import {
   DEFAULT_REVIEW_SPREAD_DAYS,
@@ -31,10 +37,13 @@ import {
   formatRelativeAge,
 } from '../../utils/review';
 import { normalizeExternalUrl, sanitizeUsername } from '../../utils/sanitizer';
+import { resolveMediaSrc } from '../../utils/media';
 import { ActivityHeatmap } from '../common/ActivityHeatmap';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
 import { ModelAvatar } from '../common/ModelAvatar';
+import { TierReviewVerdictPanel } from '../common/TierReviewVerdictPanel';
+import { computePendingReviewForScore } from '../../utils/strikes';
 import { TagInput } from '../common/TagInput';
 
 interface RapidSorterViewProps {
@@ -89,6 +98,9 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
   const [showInspector, setShowInspector] = useState(false);
   const [flashColor, setFlashColor] = useState<string | null>(null);
   const [usernameDraft, setUsernameDraft] = useState('');
+  const [vaultSnapshots, setVaultSnapshots] = useState<VaultSnapshotItem[]>([]);
+  const [vaultRecordings, setVaultRecordings] = useState<VaultRecordingItem[]>([]);
+  const [cardScrubRatio, setCardScrubRatio] = useState<number | null>(null);
 
   // Quick-add custom link draft inside inspector
   const [newLinkLabel, setNewLinkLabel] = useState('');
@@ -102,12 +114,75 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     setBypassedIds((prev) => prev.filter((id) => validIds.has(id)));
   }, [data.models]);
 
+  useEffect(() => {
+    setCardScrubRatio(null);
+  }, [data.models, skippedIds, sessionSortedIds]);
+
+  useEffect(() => {
+    if (!desktopBridge.isElectron()) return;
+    let cancelled = false;
+    const loadVaultThumbs = async () => {
+      try {
+        const overview = await desktopBridge.listVaultMedia();
+        if (!cancelled) {
+          setVaultSnapshots(overview.snapshots || []);
+          setVaultRecordings(overview.recordings || []);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    void loadVaultThumbs();
+    const unsub = desktopBridge.onSnapshotCaptured(() => {
+      void loadVaultThumbs();
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, [data.settings.dvr?.vaultFolder]);
+
+  const vaultScrubByUser = useMemo(() => {
+    const out = new Map<string, { storyboardUrl?: string; snapshotUrls: string[] }>();
+    const snapsByUser = new Map<string, VaultSnapshotItem[]>();
+    for (const s of vaultSnapshots) {
+      const k = s.username.toLowerCase();
+      const list = snapsByUser.get(k) || [];
+      list.push(s);
+      snapsByUser.set(k, list);
+    }
+    for (const [k, list] of snapsByUser.entries()) {
+      const urls = [...list]
+        .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
+        .map((s) => s.mediaUrl)
+        .filter(Boolean);
+      if (urls.length > 0) out.set(k, { snapshotUrls: urls });
+    }
+    const recsSorted = [...vaultRecordings].sort(
+      (a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)
+    );
+    for (const r of recsSorted) {
+      if (!r.storyboardUrl) continue;
+      const k = r.username.toLowerCase();
+      const existing = out.get(k) || { snapshotUrls: [] };
+      if (!existing.storyboardUrl) {
+        existing.storyboardUrl = r.storyboardUrl;
+        out.set(k, existing);
+      }
+    }
+    return out;
+  }, [vaultRecordings, vaultSnapshots]);
+
   const sortedTiers = useMemo(
     () => [...data.tiers].sort((a, b) => a.order - b.order),
     [data.tiers]
   );
 
-  const sourceFilter = data.settings.deckSourceFilter || 'inbox';
+  const rawSourceFilter = data.settings.deckSourceFilter || '__due__';
+  const sourceFilter =
+    rawSourceFilter === '__reviews__' || rawSourceFilter === 'due'
+      ? '__due__'
+      : rawSourceFilter;
 
   // Reset deck session when sourceFilter changes
   const prevSourceFilterRef = useRef(sourceFilter);
@@ -143,24 +218,57 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     ]
   );
 
-  const dueCount = useMemo(() => {
-    return data.models.filter((m) => reviewHelper.getStatus(m).isDueForReview).length;
-  }, [data.models, reviewHelper]);
+  const hasPendingStrikeReview = useCallback(
+    (m: ModelRecord) =>
+      Boolean(
+        m.pendingTierReview ||
+          computePendingReviewForScore(
+            m.tierId,
+            m.strikeScore ?? 0,
+            data.tiers,
+            data.inbox,
+            undefined,
+            undefined,
+            data.settings
+          )
+      ),
+    [data.inbox, data.settings, data.tiers]
+  );
+
+  const reviewQueueCount = useMemo(() => {
+    return data.models.filter(
+      (m) => hasPendingStrikeReview(m) || reviewHelper.getStatus(m).isDueForReview
+    ).length;
+  }, [data.models, hasPendingStrikeReview, reviewHelper]);
 
   const filteredModels = useMemo(() => {
     return data.models
       .filter((m) => {
-        if (sourceFilter === '__due__') {
-          const st = reviewHelper.getStatus(m);
-          if (!st.isDueForReview) return false;
+        if (sourceFilter === '__due__' || sourceFilter === '__reviews__') {
+          if (!hasPendingStrikeReview(m) && !reviewHelper.getStatus(m).isDueForReview) {
+            return false;
+          }
         } else if (sourceFilter !== 'all' && m.tierId !== sourceFilter) {
           return false;
         }
         if (pendingWatchlistOnly && m.cbexplorerAdded) return false;
         return true;
       })
-      .sort((a, b) => a.order - b.order);
-  }, [data.models, pendingWatchlistOnly, reviewHelper, sourceFilter]);
+      .sort((a, b) => {
+        if (sourceFilter === '__due__' || sourceFilter === '__reviews__') {
+          const strikeDiff =
+            Number(hasPendingStrikeReview(b)) - Number(hasPendingStrikeReview(a));
+          if (strikeDiff !== 0) return strikeDiff;
+        }
+        return a.order - b.order;
+      });
+  }, [
+    data.models,
+    hasPendingStrikeReview,
+    pendingWatchlistOnly,
+    reviewHelper,
+    sourceFilter,
+  ]);
 
   // Exclude models that have already been triaged or bypassed in this session to prevent endless loops
   const eligibleModels = useMemo(() => {
@@ -508,11 +616,11 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
               }}
               className="studio-input !w-auto text-xs font-medium !py-1.5 cursor-pointer"
             >
+              <option value="__due__">
+                Review Queue (Due + Strikes) ({reviewQueueCount})
+              </option>
               <option value="inbox">
                 {data.inbox.name} ({countForFilter('inbox')})
-              </option>
-              <option value="__due__">
-                Due for Re-sort ({dueCount})
               </option>
               <option value="all">
                 All Models ({countForFilter('all')})
@@ -770,6 +878,49 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                             {activeTierMeta?.name}
                           </span>
 
+                          {activeModel.tierId === 'inbox' &&
+                            (activeModel.autoDemotedFromTierName ||
+                              activeModel.autoDemotedFromTierId) &&
+                            (() => {
+                              const prevTier = activeModel.autoDemotedFromTierId
+                                ? data.tiers.find((t) => t.id === activeModel.autoDemotedFromTierId)
+                                : undefined;
+                              const prevName =
+                                prevTier?.name || activeModel.autoDemotedFromTierName;
+                              if (!prevName) return null;
+                              return (
+                                <>
+                                  <span
+                                    title={
+                                      activeModel.autoDemotedAt
+                                        ? `Auto-demoted to Unsorted from ${prevName} on ${new Date(activeModel.autoDemotedAt).toLocaleDateString()}`
+                                        : `Previously in ${prevName}`
+                                    }
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-200 border border-amber-400/35"
+                                  >
+                                    {prevTier?.color && (
+                                      <span
+                                        className="w-1.5 h-1.5 rounded-full"
+                                        style={{ backgroundColor: prevTier.color }}
+                                      />
+                                    )}
+                                    Previously: {prevName}
+                                  </span>
+                                  {prevTier && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleAssignTier(prevTier.id, prevTier.color)}
+                                      title={`Restore @${activeModel.username} back to ${prevTier.name}`}
+                                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/45 transition-colors cursor-pointer"
+                                    >
+                                      <RotateCcw className="w-2.5 h-2.5" />
+                                      Restore to {prevTier.name}
+                                    </button>
+                                  )}
+                                </>
+                              );
+                            })()}
+
                           {skippedIds.includes(activeModel.id) && (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
                               Skipped earlier
@@ -881,6 +1032,51 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                     </div>
                   </div>
 
+                  {/* Hover-to-Scrub Vault Storyboard / Snapshot Preview */}
+                  {(() => {
+                    const scrub = vaultScrubByUser.get(activeModel.username.toLowerCase());
+                    const hasPreview =
+                      Boolean(scrub?.storyboardUrl) ||
+                      (scrub?.snapshotUrls.length ?? 0) > 1 ||
+                      Boolean(activeModel.thumbnail);
+                    if (!hasPreview || !scrub) return null;
+                    const basePoster =
+                      resolveMediaSrc(activeModel.thumbnail) || scrub.snapshotUrls[0] || '';
+                    return (
+                      <div
+                        onMouseMove={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          if (rect.width <= 0) return;
+                          const ratio = Math.min(0.99, Math.max(0, (e.clientX - rect.left) / rect.width));
+                          setCardScrubRatio(ratio);
+                        }}
+                        onMouseLeave={() => setCardScrubRatio(null)}
+                        className="relative aspect-video w-full max-h-48 rounded-xl bg-black/60 border border-white/10 overflow-hidden group cursor-ew-resize"
+                      >
+                        {basePoster ? (
+                          <img
+                            src={basePoster}
+                            alt={activeModel.username}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : null}
+                        <StoryboardHoverOverlay
+                          storyboardUrl={scrub.storyboardUrl}
+                          snapshotUrls={scrub.snapshotUrls}
+                          hoverRatio={cardScrubRatio}
+                          label={scrub.storyboardUrl ? 'Vault Storyboard Scrub' : undefined}
+                        />
+                        {cardScrubRatio === null && (
+                          <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md text-[10px] font-medium bg-black/75 text-slate-200 border border-white/10 backdrop-blur-sm">
+                            {scrub.storyboardUrl
+                              ? 'Hover to scrub Vault storyboard'
+                              : `Hover to browse ${Math.min(8, scrub.snapshotUrls.length)} Vault snaps`}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                   {/* Prominent CBExplorer Watchlist Switch */}
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                     <CbexplorerToggle
@@ -903,6 +1099,22 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {/* Promotion / Demotion Review Panel when flagged */}
+                  {(activeModel.pendingTierReview ||
+                    hasPendingStrikeReview(activeModel) ||
+                    (activeModel.strikeScore ?? 0) !== 0) && (
+                    <TierReviewVerdictPanel
+                      model={activeModel}
+                      compact
+                      onVerdictComplete={() => {
+                        setSessionSorted((n) => n + 1);
+                        setSessionSortedIds((prev) =>
+                          prev.includes(activeModel.id) ? prev : [...prev, activeModel.id]
+                        );
+                      }}
+                    />
+                  )}
 
                   {/* Compact Inline Profile Links */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">

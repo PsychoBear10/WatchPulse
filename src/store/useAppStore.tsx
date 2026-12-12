@@ -25,7 +25,9 @@ import {
   InboxConfig,
   LiveRoomInfo,
   ModelRecord,
+  ReviewVerdictAction,
   SnapshotCapturedEvent,
+  StrikeSource,
   ThemeMode,
   TierDefinition,
   ToastNotice,
@@ -37,6 +39,14 @@ import {
   computeActivitySummary,
   recordPresenceTick,
 } from '../utils/activityStats';
+import {
+  applyModelStrike,
+  clampStrikeScore,
+  rebalanceModelsForStrikeThresholds,
+  removeModelStrikeEntry,
+  resolveModelTierReview,
+  resolveTierStrikeThresholds,
+} from '../utils/strikes';
 import {
   sanitizeClientAppData,
   sanitizeClientSettings,
@@ -228,6 +238,26 @@ interface AppContextValue {
   vaultStorageHealth: VaultStorageHealth;
   backupSnoozedUntilMs: number;
   snoozeBackupReminder: (hoursOverride?: number) => void;
+
+  // v4.0.8 Case File Strike System & Promotion/Demotion Review
+  recordModelStrike: (
+    modelId: string,
+    params: {
+      delta: 1 | -1;
+      reason?: string;
+      note?: string;
+      source?: StrikeSource;
+    }
+  ) => void;
+  removeModelStrike: (modelId: string, entryId: string) => void;
+  resolveTierReview: (
+    modelId: string,
+    verdict: {
+      action: ReviewVerdictAction;
+      targetTierId?: string;
+      note?: string;
+    }
+  ) => void;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -450,7 +480,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         if (!hydrated.settings.liveFeed.enabled && (hydrated.settings.staleOfflineDays ?? 30) > 0) {
           const initialDemotion = autoDemoteStaleOfflineModels(
             hydrated.models,
-            hydrated.settings.staleOfflineDays ?? 30
+            hydrated.settings.staleOfflineDays ?? 30,
+            Date.now(),
+            undefined,
+            hydrated.tiers
           );
           if (initialDemotion.demotedCount > 0) {
             hydrated = {
@@ -927,9 +960,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         const now = new Date().toISOString();
         const models = prev.models.map((m) => {
           if (m.id !== id) return m;
+          const movingOutOfInbox =
+            patch.tierId !== undefined && patch.tierId !== 'inbox';
           return {
             ...m,
             ...patch,
+            ...(movingOutOfInbox
+              ? {
+                  autoDemotedFromTierId: undefined,
+                  autoDemotedFromTierName: undefined,
+                  autoDemotedAt: undefined,
+                }
+              : {}),
             username: nextUsername,
             updatedAt: now,
           };
@@ -978,9 +1020,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           if (!moving) return prev;
 
           const now = new Date().toISOString();
+          const newThresholds = resolveTierStrikeThresholds(
+            targetTierId,
+            prev.tiers,
+            prev.inbox,
+            prev.settings
+          );
           const updatedModel: ModelRecord = {
             ...moving,
             tierId: targetTierId,
+            ...(targetTierId !== 'inbox'
+              ? {
+                  autoDemotedFromTierId: undefined,
+                  autoDemotedFromTierName: undefined,
+                  autoDemotedAt: undefined,
+                }
+              : {}),
+            ...(moving.tierId !== targetTierId
+              ? {
+                  pendingTierReview: undefined,
+                  strikeScore: clampStrikeScore(moving.strikeScore ?? 0, newThresholds),
+                }
+              : {}),
             updatedAt: now,
             lastReviewedAt: now,
           };
@@ -1310,6 +1371,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           return {
             ...m,
             tierId: isTierValid ? options.tierId! : m.tierId,
+            ...(isTierValid && options.tierId !== 'inbox'
+              ? {
+                  autoDemotedFromTierId: undefined,
+                  autoDemotedFromTierName: undefined,
+                  autoDemotedAt: undefined,
+                }
+              : {}),
             order: isTierValid ? nextOrder : m.order,
             cbexplorerAdded:
               options.cbexplorerAdded !== undefined
@@ -1332,14 +1400,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const updateInbox = useCallback(
     (patch: Partial<Omit<InboxConfig, 'id'>>) => {
-      commitData((prev) => ({
-        ...prev,
-        inbox: {
+      commitData((prev) => {
+        const nextInbox: InboxConfig = {
           ...prev.inbox,
           ...patch,
           id: 'inbox',
-        },
-      }));
+        };
+        const shouldRebalance = 'strikePromoThreshold' in patch;
+        return {
+          ...prev,
+          inbox: nextInbox,
+          models: shouldRebalance
+            ? rebalanceModelsForStrikeThresholds(
+                prev.models,
+                prev.tiers,
+                nextInbox,
+                prev.settings
+              )
+            : prev.models,
+        };
+      });
     },
     [commitData]
   );
@@ -1365,10 +1445,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const updateTier = useCallback(
     (id: string, patch: Partial<Omit<TierDefinition, 'id'>>) => {
-      commitData((prev) => ({
-        ...prev,
-        tiers: prev.tiers.map((t) => (t.id === id ? { ...t, ...patch } : t)),
-      }), 'Update tier');
+      commitData((prev) => {
+        const nextTiers = prev.tiers.map((t) => (t.id === id ? { ...t, ...patch } : t));
+        const shouldRebalance =
+          'strikePromoThreshold' in patch || 'strikeDemoThreshold' in patch;
+        return {
+          ...prev,
+          tiers: nextTiers,
+          models: shouldRebalance
+            ? rebalanceModelsForStrikeThresholds(
+                prev.models,
+                nextTiers,
+                prev.inbox,
+                prev.settings
+              )
+            : prev.models,
+        };
+      }, 'Update tier');
     },
     [commitData]
   );
@@ -1388,7 +1481,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         for (const leftover of byId.values()) {
           reordered.push({ ...leftover, order: reordered.length });
         }
-        return { ...prev, tiers: reordered };
+        return {
+          ...prev,
+          tiers: reordered,
+          models: rebalanceModelsForStrikeThresholds(
+            prev.models,
+            reordered,
+            prev.inbox,
+            prev.settings
+          ),
+        };
       }, 'Reorder tiers');
     },
     [commitData]
@@ -1413,7 +1515,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
         const nextSource =
           prev.settings.deckSourceFilter === id
-            ? 'inbox'
+            ? '__due__'
             : prev.settings.deckSourceFilter;
 
         const nextSnapshots = prev.settings.snapshots
@@ -1442,13 +1544,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const updateSettings = useCallback(
     (patch: Partial<AppSettings>) => {
-      commitData((prev) => ({
-        ...prev,
-        settings: sanitizeClientSettings(
+      commitData((prev) => {
+        const nextSettings = sanitizeClientSettings(
           { ...prev.settings, ...patch },
           prev.settings
-        ),
-      }));
+        );
+        const shouldRebalance =
+          'defaultPromoThreshold' in patch || 'defaultDemoThreshold' in patch;
+        return {
+          ...prev,
+          settings: nextSettings,
+          models: shouldRebalance
+            ? rebalanceModelsForStrikeThresholds(
+                prev.models,
+                prev.tiers,
+                prev.inbox,
+                nextSettings
+              )
+            : prev.models,
+        };
+      });
     },
     [commitData]
   );
@@ -2120,7 +2235,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         current.models,
         staleDays,
         Date.now(),
-        liveRoomsRef.current
+        liveRoomsRef.current,
+        current.tiers
       );
       if (demoted.demotedCount > 0) {
         commitData(
@@ -2239,6 +2355,127 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       }));
     },
     [commitData]
+  );
+
+  const recordModelStrike = useCallback(
+    (
+      modelId: string,
+      params: {
+        delta: 1 | -1;
+        reason?: string;
+        note?: string;
+        source?: StrikeSource;
+      }
+    ) => {
+      let toastMsg = '';
+      let toastTone: 'success' | 'warning' | 'info' = 'info';
+
+      commitData((prev) => {
+        const target = prev.models.find((m) => m.id === modelId);
+        if (!target) return prev;
+        const nextModel = applyModelStrike(
+          target,
+          params,
+          prev.tiers,
+          prev.inbox,
+          prev.settings
+        );
+        const score = nextModel.strikeScore ?? 0;
+        const scoreLabel = score > 0 ? `+${score}` : String(score);
+        const thresholds = resolveTierStrikeThresholds(
+          target.tierId,
+          prev.tiers,
+          prev.inbox,
+          prev.settings
+        );
+        if (nextModel.pendingTierReview) {
+          const destName =
+            nextModel.pendingTierReview.suggestedTierId === 'inbox'
+              ? prev.inbox.name
+              : prev.tiers.find((t) => t.id === nextModel.pendingTierReview?.suggestedTierId)
+                  ?.name ?? 'target playlist';
+          toastMsg =
+            nextModel.pendingTierReview.kind === 'promotion'
+              ? `@${target.username} reached +${thresholds.promoThreshold} strikes — queued for Promotion Review (to ${destName})`
+              : `@${target.username} reached -${thresholds.demoThreshold} strikes — queued for Demotion Review (to ${destName})`;
+          toastTone = nextModel.pendingTierReview.kind === 'promotion' ? 'success' : 'warning';
+        } else {
+          toastMsg = `${params.delta > 0 ? '+1' : '-1'} strike for @${target.username} (Net: ${scoreLabel})`;
+          toastTone = params.delta > 0 ? 'success' : 'info';
+        }
+        return {
+          ...prev,
+          models: prev.models.map((m) => (m.id === modelId ? nextModel : m)),
+        };
+      });
+
+      if (toastMsg) {
+        notify(toastMsg, toastTone);
+      }
+    },
+    [commitData, notify]
+  );
+
+  const removeModelStrike = useCallback(
+    (modelId: string, entryId: string) => {
+      commitData((prev) => ({
+        ...prev,
+        models: prev.models.map((m) =>
+          m.id === modelId
+            ? removeModelStrikeEntry(
+                m,
+                entryId,
+                prev.tiers,
+                prev.inbox,
+                undefined,
+                prev.settings
+              )
+            : m
+        ),
+      }));
+    },
+    [commitData]
+  );
+
+  const resolveTierReview = useCallback(
+    (
+      modelId: string,
+      verdict: {
+        action: ReviewVerdictAction;
+        targetTierId?: string;
+        note?: string;
+      }
+    ) => {
+      let toastMsg = '';
+      commitData(
+        (prev) => {
+          const target = prev.models.find((m) => m.id === modelId);
+          if (!target) return prev;
+          const resolved = resolveModelTierReview(
+            target,
+            verdict,
+            prev.tiers,
+            prev.inbox,
+            prev.settings
+          );
+          const lastEntry = resolved.strikeHistory?.[resolved.strikeHistory.length - 1];
+          if (lastEntry?.verdictSummary) {
+            toastMsg = `@${target.username}: ${lastEntry.verdictSummary}`;
+          }
+          return {
+            ...prev,
+            models: prev.models.map((m) => (m.id === modelId ? resolved : m)),
+          };
+        },
+        verdict.action === 'approve' || verdict.action === 'custom_tier'
+          ? 'Resolve Tier Review'
+          : undefined
+      );
+      if (toastMsg) {
+        notify(toastMsg, 'success');
+      }
+    },
+    [commitData, notify]
   );
 
   const toggleTierAutoDvr = useCallback(
@@ -2595,6 +2832,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       vaultStorageHealth,
       backupSnoozedUntilMs,
       snoozeBackupReminder,
+      recordModelStrike,
+      removeModelStrike,
+      resolveTierReview,
     }),
     [
       data,
@@ -2657,6 +2897,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       vaultStorageHealth,
       backupSnoozedUntilMs,
       snoozeBackupReminder,
+      recordModelStrike,
+      removeModelStrike,
+      resolveTierReview,
     ]
   );
 

@@ -6,6 +6,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { DvrQualityCap, FfmpegStatus } from './types';
+import { liveHlsRelay } from './liveHlsRelay';
 
 const execFileAsync = promisify(execFile);
 
@@ -666,6 +667,27 @@ export const HLS_FFMPEG_LEGACY_PERMISSIVE_ARGS = [
   'ALL',
 ];
 
+const extensionPickySupportCache = new Map<string, boolean>();
+
+export async function getPermissiveHlsFfmpegArgs(ffmpegPath: string): Promise<string[]> {
+  if (!ffmpegPath) return HLS_FFMPEG_LEGACY_PERMISSIVE_ARGS;
+  let supported = extensionPickySupportCache.get(ffmpegPath);
+  if (supported === undefined) {
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        ffmpegPath,
+        ['-hide_banner', '-h', 'demuxer=hls'],
+        { timeout: 5000, windowsHide: true }
+      );
+      supported = /-extension_picky\b/.test(`${stdout}\n${stderr}`);
+    } catch {
+      supported = false;
+    }
+    extensionPickySupportCache.set(ffmpegPath, supported);
+  }
+  return supported ? HLS_FFMPEG_PERMISSIVE_ARGS : HLS_FFMPEG_LEGACY_PERMISSIVE_ARGS;
+}
+
 export async function generateStoryboardStrip(
   ffmpegStatus: FfmpegStatus,
   mp4Path: string,
@@ -840,20 +862,20 @@ export async function captureHlsSingleFrame(
   destJpgPath: string
 ): Promise<boolean> {
   if (!ffmpegStatus.ffmpegPath || !hlsUrl) return false;
+  let relayHandle: Awaited<ReturnType<typeof liveHlsRelay.registerStream>> | null = null;
   try {
     await fs.mkdir(path.dirname(destJpgPath), { recursive: true });
     const resolved = await selectHlsStreamArgs(hlsUrl, '1080p');
-    const buildSnapArgs = (permissiveArgs: string[]): string[] => [
+    relayHandle = await liveHlsRelay.registerStream([hlsUrl, resolved.videoUrl]);
+    const inputUrl = relayHandle.mapUrl(resolved.videoUrl, true);
+    const permissiveArgs = await getPermissiveHlsFfmpegArgs(ffmpegStatus.ffmpegPath);
+    const buildSnapArgs = (hlsArgs: string[]): string[] => [
       '-y',
-      ...permissiveArgs,
-      '-user_agent',
-      STREAM_BROWSER_UA,
-      '-headers',
-      STREAM_FFMPEG_HEADERS,
+      ...hlsArgs,
       '-rw_timeout',
       '10000000',
       '-i',
-      resolved.videoUrl,
+      inputUrl,
       '-frames:v',
       '1',
       '-q:v',
@@ -862,7 +884,7 @@ export async function captureHlsSingleFrame(
     ];
     let res = await runFfmpegCommand(
       ffmpegStatus.ffmpegPath,
-      buildSnapArgs(HLS_FFMPEG_PERMISSIVE_ARGS),
+      buildSnapArgs(permissiveArgs),
       20_000
     );
     if (!res.ok && /Unrecognized option|Option not found/i.test(res.stderr)) {
@@ -875,6 +897,8 @@ export async function captureHlsSingleFrame(
     return res.ok && fsSync.existsSync(destJpgPath);
   } catch {
     return false;
+  } finally {
+    relayHandle?.unregister();
   }
 }
 

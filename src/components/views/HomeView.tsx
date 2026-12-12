@@ -7,6 +7,7 @@ import {
   MonitorPlay,
   Plus,
   Radio,
+  RotateCcw,
   Search,
   Sparkles,
   Users,
@@ -14,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { desktopBridge } from '../../services/bridge';
-import { ModelRecord, VaultSnapshotItem } from '../../types/models';
+import { ModelRecord, VaultRecordingItem, VaultSnapshotItem } from '../../types/models';
 import {
   computeActivitySummary,
   getUsuallyLiveNowMeta,
@@ -28,6 +29,8 @@ import {
   createModelReviewStatusHelper,
   formatRelativeAge,
 } from '../../utils/review';
+import { useChunkedRenderLimit, usePersistedState } from '../../utils/viewState';
+import { StoryboardHoverOverlay } from '../common/StoryboardHoverPreview';
 
 interface HomeViewProps {
   onOpenCaseFile: (modelId: string) => void;
@@ -36,8 +39,8 @@ interface HomeViewProps {
   onAddModel: () => void;
 }
 
-type HomeFilterMode = 'all' | 'live' | 'usual' | 'due' | 'dvr';
-type HomeSortMode = 'live' | 'hours' | 'recent' | 'name';
+type HomeFilterMode = 'all' | 'live' | 'usual' | 'due' | 'review' | 'dvr';
+type HomeSortMode = 'live' | 'hours' | 'recent' | 'offline' | 'added' | 'name';
 
 export const HomeView: React.FC<HomeViewProps> = ({
   onOpenCaseFile,
@@ -51,14 +54,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
     activeRecordingsByUsername,
     dvrStatus,
     notify,
+    moveModelToTier,
     toggleModelAutoDvr,
   } = useAppStore();
 
-  const [search, setSearch] = useState('');
-  const [tierFilter, setTierFilter] = useState<string>('all');
-  const [filterMode, setFilterMode] = useState<HomeFilterMode>('all');
-  const [sortMode, setSortMode] = useState<HomeSortMode>('live');
+  const [search, setSearch] = usePersistedState('home.search', '');
+  const [tierFilter, setTierFilter] = usePersistedState<string>('home.tierFilter', 'all');
+  const [filterMode, setFilterMode] = usePersistedState<HomeFilterMode>('home.filterMode', 'all');
+  const [sortMode, setSortMode] = usePersistedState<HomeSortMode>('home.sortMode', 'live');
+  const [density, setDensity] = usePersistedState<'regular' | 'compact'>('home.density', 'regular');
   const [vaultSnapshots, setVaultSnapshots] = useState<VaultSnapshotItem[]>([]);
+  const [vaultRecordings, setVaultRecordings] = useState<VaultRecordingItem[]>([]);
+  const [scrubHover, setScrubHover] = useState<{ id: string; ratio: number } | null>(null);
   const [failedThumbUrls, setFailedThumbUrls] = useState<Set<string>>(new Set());
   const [clockTick, setClockTick] = useState(0);
 
@@ -94,6 +101,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
         const overview = await desktopBridge.listVaultMedia();
         if (!cancelled) {
           setVaultSnapshots(overview.snapshots || []);
+          setVaultRecordings(overview.recordings || []);
         }
       } catch {
         // ignore
@@ -127,6 +135,39 @@ export const HomeView: React.FC<HomeViewProps> = ({
     }
     return out;
   }, [vaultSnapshots]);
+
+  const vaultScrubByUser = useMemo(() => {
+    const out = new Map<string, { storyboardUrl?: string; snapshotUrls: string[] }>();
+    const snapsByUser = new Map<string, VaultSnapshotItem[]>();
+    for (const s of vaultSnapshots) {
+      const k = s.username.toLowerCase();
+      const list = snapsByUser.get(k) || [];
+      list.push(s);
+      snapsByUser.set(k, list);
+    }
+    for (const [k, list] of snapsByUser.entries()) {
+      const urls = [...list]
+        .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
+        .map((s) => s.mediaUrl)
+        .filter(Boolean);
+      if (urls.length > 0) {
+        out.set(k, { snapshotUrls: urls });
+      }
+    }
+    const recsSorted = [...vaultRecordings].sort(
+      (a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)
+    );
+    for (const r of recsSorted) {
+      if (!r.storyboardUrl) continue;
+      const k = r.username.toLowerCase();
+      const existing = out.get(k) || { snapshotUrls: [] };
+      if (!existing.storyboardUrl) {
+        existing.storyboardUrl = r.storyboardUrl;
+        out.set(k, existing);
+      }
+    }
+    return out;
+  }, [vaultRecordings, vaultSnapshots]);
 
   const tiersById = useMemo(() => {
     const map = new Map<
@@ -231,13 +272,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
     let due = 0;
     let usual = 0;
     let dvr = 0;
+    let review = 0;
     for (const item of enrichedModels) {
       if (item.isLive) live++;
       if (item.review.isDueForReview) due++;
       if (item.usual.isUsuallyLiveNow) usual++;
       if (item.isAutoDvr) dvr++;
+      if (item.model.pendingTierReview) review++;
     }
-    return { total: enrichedModels.length, live, due, usual, dvr };
+    return { total: enrichedModels.length, live, due, usual, dvr, review };
   }, [enrichedModels]);
 
   const filteredModels = useMemo(() => {
@@ -247,6 +290,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
       if (filterMode === 'live' && !item.isLive) return false;
       if (filterMode === 'due' && !item.review.isDueForReview) return false;
       if (filterMode === 'usual' && !item.usual.isUsuallyLiveNow) return false;
+      if (filterMode === 'review' && !item.model.pendingTierReview) return false;
       if (filterMode === 'dvr' && !item.isAutoDvr) return false;
       if (q) {
         const hay = `${item.model.username} ${item.model.displayName} ${item.model.notes} ${item.model.tags.join(' ')}`.toLowerCase();
@@ -278,6 +322,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
         const tsB = Date.parse(b.model.lastSeenLiveAt || b.model.updatedAt || b.model.createdAt) || 0;
         return tsB - tsA;
       }
+      if (sortMode === 'offline') {
+        if (a.isLive !== b.isLive) return a.isLive ? 1 : -1;
+        const offA = a.review.daysOffline ?? -1;
+        const offB = b.review.daysOffline ?? -1;
+        if (offA !== offB) return offB - offA;
+        const seenA = Date.parse(a.model.lastSeenLiveAt || a.model.createdAt) || 0;
+        const seenB = Date.parse(b.model.lastSeenLiveAt || b.model.createdAt) || 0;
+        return seenA - seenB || a.model.username.localeCompare(b.model.username);
+      }
+      if (sortMode === 'added') {
+        const crA = Date.parse(a.model.createdAt) || 0;
+        const crB = Date.parse(b.model.createdAt) || 0;
+        return crB - crA || a.model.username.localeCompare(b.model.username);
+      }
       return (a.model.displayName || a.model.username).localeCompare(
         b.model.displayName || b.model.username
       );
@@ -285,6 +343,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
     return list;
   }, [enrichedModels, search, tierFilter, filterMode, sortMode]);
+
+  const homeChunked = useChunkedRenderLimit(
+    filteredModels.length,
+    36,
+    24,
+    `${tierFilter}|${filterMode}|${sortMode}|${search}`
+  );
 
   return (
     <div className="h-full flex flex-col overflow-hidden">
@@ -345,6 +410,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 { id: 'live', label: `Live (${counts.live})` },
                 { id: 'usual', label: `Usual (${counts.usual})` },
                 { id: 'due', label: `Due (${counts.due})` },
+                { id: 'review', label: `Review (${counts.review})` },
                 { id: 'dvr', label: `DVR (${counts.dvr})` },
               ] as const
             ).map((opt) => (
@@ -370,6 +436,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 { id: 'live', label: 'Live' },
                 { id: 'hours', label: 'Hours' },
                 { id: 'recent', label: 'Recent' },
+                { id: 'offline', label: 'Offline Longest' },
+                { id: 'added', label: 'Newly Added' },
                 { id: 'name', label: 'A–Z' },
               ] as const
             ).map((opt) => (
@@ -384,6 +452,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 }`}
               >
                 {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Density Toggle */}
+          <div
+            className="hidden sm:flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5"
+            title="Card grid density"
+          >
+            {(['regular', 'compact'] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setDensity(mode)}
+                className={`px-2 py-1 rounded-lg font-medium capitalize transition-all ${
+                  density === mode
+                    ? 'bg-white/15 text-white'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {mode}
               </button>
             ))}
           </div>
@@ -427,9 +516,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </button>
             )}
           </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-            {filteredModels.map(
+        ) : (() => {
+          const homeChunk = homeChunked;
+          const visibleModels = filteredModels.slice(0, homeChunk.limit);
+          const gridClass =
+            density === 'compact'
+              ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2.5'
+              : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4';
+          return (
+          <>
+          <div className={gridClass}>
+            {visibleModels.map(
               ({
                 model,
                 isLive,
@@ -473,7 +570,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     className="group liquid-card rounded-2xl overflow-hidden text-left cursor-pointer hover:border-indigo-400/50 hover:shadow-xl hover:shadow-indigo-500/10 transition-all flex flex-col focus:outline-none focus:ring-2 focus:ring-indigo-400/60"
                   >
                     {/* 16:9 Media Header */}
-                    <div className="aspect-video w-full bg-black/50 relative overflow-hidden">
+                    <div
+                      onMouseMove={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (rect.width <= 0) return;
+                        const ratio = Math.min(0.99, Math.max(0, (e.clientX - rect.left) / rect.width));
+                        setScrubHover({ id: model.id, ratio });
+                      }}
+                      onMouseLeave={() =>
+                        setScrubHover((prev) => (prev?.id === model.id ? null : prev))
+                      }
+                      className="aspect-video w-full bg-black/50 relative overflow-hidden"
+                    >
                       {thumbSrc && !failedThumbUrls.has(thumbSrc) ? (
                         <img
                           src={thumbSrc}
@@ -499,6 +607,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           </span>
                         </div>
                       )}
+
+                      {(() => {
+                        const scrub = vaultScrubByUser.get(model.username.toLowerCase());
+                        if (!scrub) return null;
+                        return (
+                          <StoryboardHoverOverlay
+                            storyboardUrl={scrub.storyboardUrl}
+                            snapshotUrls={scrub.snapshotUrls}
+                            hoverRatio={scrubHover?.id === model.id ? scrubHover.ratio : null}
+                          />
+                        );
+                      })()}
 
                       <div className="absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/75 via-black/25 to-transparent pointer-events-none" />
 
@@ -544,6 +664,42 @@ export const HomeView: React.FC<HomeViewProps> = ({
                       {/* Bottom Overlay Chips inside Image */}
                       <div className="absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between gap-1.5 pointer-events-none">
                         <div className="flex items-center gap-1">
+                          {model.pendingTierReview && (
+                            <span
+                              title={
+                                model.pendingTierReview.kind === 'promotion'
+                                  ? `Queued for Promotion Review (${
+                                      model.pendingTierReview.strikeScoreAtTrigger > 0
+                                        ? `+${model.pendingTierReview.strikeScoreAtTrigger}`
+                                        : model.pendingTierReview.strikeScoreAtTrigger
+                                    } strikes)`
+                                  : `Queued for Demotion Review (${model.pendingTierReview.strikeScoreAtTrigger} strikes)`
+                              }
+                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9px] font-bold border backdrop-blur-md ${
+                                model.pendingTierReview.kind === 'promotion'
+                                  ? 'bg-emerald-950/90 text-emerald-200 border-emerald-400/60'
+                                  : 'bg-rose-950/90 text-rose-200 border-rose-400/60'
+                              }`}
+                            >
+                              {model.pendingTierReview.kind === 'promotion'
+                                ? 'PROMOTE REVIEW'
+                                : 'DEMOTE REVIEW'}
+                            </span>
+                          )}
+                          {!model.pendingTierReview && (model.strikeScore ?? 0) !== 0 && (
+                            <span
+                              title="Net Case File Strike Balance"
+                              className={`px-1.5 py-0.5 rounded-md text-[9px] font-mono font-bold border backdrop-blur-md ${
+                                (model.strikeScore ?? 0) > 0
+                                  ? 'bg-emerald-950/85 text-emerald-300 border-emerald-400/45'
+                                  : 'bg-amber-950/85 text-amber-300 border-amber-400/45'
+                              }`}
+                            >
+                              {(model.strikeScore ?? 0) > 0
+                                ? `+${model.strikeScore}`
+                                : model.strikeScore}
+                            </span>
+                          )}
                           {model.thumbnailPinned && (
                             <span
                               title="Pinned snapshot"
@@ -579,7 +735,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     </div>
 
                     {/* Frosted Card Body */}
-                    <div className="p-3.5 space-y-2.5 flex-1 flex flex-col justify-between">
+                    <div
+                      className={`${
+                        density === 'compact' ? 'p-2.5 space-y-2' : 'p-3.5 space-y-2.5'
+                      } flex-1 flex flex-col justify-between`}
+                    >
                       <div>
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
@@ -589,6 +749,49 @@ export const HomeView: React.FC<HomeViewProps> = ({
                             <div className="text-[11px] font-mono text-indigo-300/90 truncate">
                               @{model.username}
                             </div>
+                            {model.tierId === 'inbox' &&
+                              (model.autoDemotedFromTierName || model.autoDemotedFromTierId) &&
+                              (() => {
+                                const prevTier = model.autoDemotedFromTierId
+                                  ? data.tiers.find((t) => t.id === model.autoDemotedFromTierId)
+                                  : undefined;
+                                const prevName = prevTier?.name || model.autoDemotedFromTierName;
+                                if (!prevName) return null;
+                                return (
+                                  <div
+                                    className="mt-1 flex items-center gap-1.5 flex-wrap"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <span
+                                      title={
+                                        model.autoDemotedAt
+                                          ? `Auto-demoted from ${prevName} on ${new Date(model.autoDemotedAt).toLocaleDateString()} after 1mo+ offline`
+                                          : `Previously in ${prevName}`
+                                      }
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-amber-500/15 text-amber-200 border border-amber-400/35 max-w-full truncate"
+                                    >
+                                      {prevTier?.color && (
+                                        <span
+                                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                                          style={{ backgroundColor: prevTier.color }}
+                                        />
+                                      )}
+                                      <span className="truncate">Prev: {prevName}</span>
+                                    </span>
+                                    {prevTier && (
+                                      <button
+                                        type="button"
+                                        onClick={() => moveModelToTier(model.id, prevTier.id)}
+                                        title={`Restore @${model.username} back to ${prevTier.name}`}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/40 transition-colors"
+                                      >
+                                        <RotateCcw className="w-2.5 h-2.5" />
+                                        Restore
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                           </div>
 
                           {/* Minimal Icon-Only Quick Actions */}
@@ -677,7 +880,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
               }
             )}
           </div>
-        )}
+          {homeChunk.hasMore && (
+            <div ref={homeChunk.sentinelRef} className="flex justify-center pt-5 pb-2">
+              <button
+                type="button"
+                onClick={homeChunk.showAll}
+                className="px-4 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 transition-colors"
+              >
+                Show all remaining ({filteredModels.length - visibleModels.length} more)
+              </button>
+            </div>
+          )}
+          </>
+          );
+        })()}
       </div>
     </div>
   );

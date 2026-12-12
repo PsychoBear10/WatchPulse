@@ -1,4 +1,4 @@
-import { ModelRecord } from '../types/models';
+import { ModelRecord, TierDefinition } from '../types/models';
 
 export interface ActivitySummary {
   tracked30DayHours: number;
@@ -549,6 +549,8 @@ export function computeActivitySummary(
   };
 }
 
+export type ScheduleConsistencyMode = 'consistent' | 'all';
+
 export interface MatrixModelItem {
   id: string;
   username: string;
@@ -557,6 +559,13 @@ export interface MatrixModelItem {
   thumbnail?: string;
   minutes: number;
   hours: number;
+  occurrences30d: number;
+  recent14dOccurrences: number;
+  weeksInWindow: number;
+  avgMinutesPerAppearance: number;
+  isConsistent: boolean;
+  recencyScore: number;
+  tierWeight: number;
 }
 
 export interface ScheduleMatrixCell {
@@ -566,7 +575,12 @@ export interface ScheduleMatrixCell {
   hour: number;
   hourLabel: string;
   timeWindowLabel: string;
+  weekdayCountInWindow: number;
   activeModelCount: number;
+  totalPoolCount: number;
+  consistentModelCount: number;
+  avgConcurrent: number;
+  tierWeightedScore: number;
   totalMinutes: number;
   totalHours: number;
   models: MatrixModelItem[];
@@ -575,10 +589,13 @@ export interface ScheduleMatrixCell {
 export interface WatchlistScheduleMatrixResult {
   matrix: ScheduleMatrixCell[][]; // [dayIndex 0..6][hour 0..23]
   maxModelCount: number;
+  maxAvgConcurrent: number;
+  maxTierWeightedScore: number;
   maxMinutes: number;
   totalModelsConsidered: number;
   modelsWithScheduleData: number;
   totalBroadcastHours30d: number;
+  consistencyMode: ScheduleConsistencyMode;
   peakWindow: {
     dayIndex: number;
     dayName: string;
@@ -587,6 +604,7 @@ export interface WatchlistScheduleMatrixResult {
     endHour: number;
     label: string;
     modelCount: number;
+    avgConcurrent: number;
     totalHours: number;
     topModels: MatrixModelItem[];
   };
@@ -605,12 +623,20 @@ export interface WatchlistScheduleMatrixResult {
     hourLabel: string;
     timeWindowLabel: string;
     activeModelCount: number;
+    avgConcurrent: number;
     models: MatrixModelItem[];
   };
   upcoming2Hours: {
     expectedModelCount: number;
     models: MatrixModelItem[];
   };
+}
+
+export interface ScheduleMatrixOptions {
+  tierId?: string;
+  now?: Date;
+  tiers?: TierDefinition[];
+  consistencyMode?: ScheduleConsistencyMode;
 }
 
 const MATRIX_DAY_NAMES = [
@@ -624,20 +650,56 @@ const MATRIX_DAY_NAMES = [
 ];
 const MATRIX_DAY_SHORTS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
+function buildTierWeightMap(tiers?: TierDefinition[]): Map<string, number> {
+  const weights = new Map<string, number>();
+  if (!tiers || tiers.length === 0) {
+    return weights;
+  }
+  const sorted = [...tiers].sort((a, b) => a.order - b.order);
+  const total = sorted.length;
+  sorted.forEach((tier, idx) => {
+    // Top custom tier gets highest multiplier; gracefully scales down across custom playlists
+    const weight = Number((1 + ((total - 1 - idx) / Math.max(1, total)) * 1.5).toFixed(2));
+    weights.set(tier.id, weight);
+  });
+  return weights;
+}
+
+function countWeekdaysInWindow(now: Date, daysWindow = 30): number[] {
+  const counts = [0, 0, 0, 0, 0, 0, 0];
+  const anchor = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0);
+  for (let offset = 0; offset < daysWindow; offset += 1) {
+    const dt = new Date(anchor.getTime() - offset * 24 * 60 * 60 * 1000);
+    const monIdx = (dt.getDay() + 6) % 7;
+    counts[monIdx] += 1;
+  }
+  return counts.map((c) => Math.max(1, c));
+}
+
 export function computeWatchlistScheduleMatrix(
   models: ModelRecord[],
-  options?: { tierId?: string; now?: Date }
+  optionsOrTierSet?: ScheduleMatrixOptions | Set<string>
 ): WatchlistScheduleMatrixResult {
-  const now = options?.now ?? new Date();
-  const selectedTier = options?.tierId;
+  const options: ScheduleMatrixOptions =
+    optionsOrTierSet instanceof Set ? {} : optionsOrTierSet ?? {};
+  const tierFilterSet = optionsOrTierSet instanceof Set ? optionsOrTierSet : null;
+  const now = options.now ?? new Date();
+  const selectedTier = options.tierId;
+  const consistencyMode: ScheduleConsistencyMode = options.consistencyMode ?? 'all';
+  const tierWeightMap = buildTierWeightMap(options.tiers);
 
   const targetModels = models.filter((m) => {
     if (m.deletedAt) return false;
+    if (tierFilterSet) {
+      return tierFilterSet.has(m.tierId);
+    }
     if (selectedTier && selectedTier !== 'all' && m.tierId !== selectedTier) {
       return false;
     }
     return true;
   });
+
+  const weekdayCounts = countWeekdaysInWindow(now, 30);
 
   const matrix: ScheduleMatrixCell[][] = Array.from({ length: 7 }, (_, d) =>
     Array.from({ length: 24 }, (_, h) => {
@@ -650,7 +712,12 @@ export function computeWatchlistScheduleMatrix(
         hour: h,
         hourLabel: `${startH}:00`,
         timeWindowLabel: `${startH}:00 – ${endH}:00`,
+        weekdayCountInWindow: weekdayCounts[d],
         activeModelCount: 0,
+        totalPoolCount: 0,
+        consistentModelCount: 0,
+        avgConcurrent: 0,
+        tierWeightedScore: 0,
         totalMinutes: 0,
         totalHours: 0,
         models: [],
@@ -659,14 +726,30 @@ export function computeWatchlistScheduleMatrix(
   );
 
   const cutoffMs = now.getTime() - 30 * 24 * 60 * 60 * 1000;
+  const recent14dMs = now.getTime() - 14 * 24 * 60 * 60 * 1000;
   const modelsWithData = new Set<string>();
   let totalTrackedMinutes = 0;
 
   for (const model of targetModels) {
     if (!model.presenceHours) continue;
 
-    const modelSlotMins: number[][] = Array.from({ length: 7 }, () =>
-      Array.from({ length: 24 }, () => 0)
+    const modelTierWeight =
+      model.tierId === 'inbox' ? 0.65 : tierWeightMap.get(model.tierId) ?? 1.0;
+
+    interface SlotAccum {
+      minutes: number;
+      dates30d: Set<string>;
+      dates14d: Set<string>;
+      weightedMins: number;
+    }
+
+    const modelSlots: SlotAccum[][] = Array.from({ length: 7 }, () =>
+      Array.from({ length: 24 }, () => ({
+        minutes: 0,
+        dates30d: new Set<string>(),
+        dates14d: new Set<string>(),
+        weightedMins: 0,
+      }))
     );
     let hasValidData = false;
 
@@ -681,50 +764,131 @@ export function computeWatchlistScheduleMatrix(
       if (hour < 0 || hour > 23) continue;
 
       const dt = new Date(year, month, day, hour, 0, 0, 0);
-      if (dt.getTime() < cutoffMs) continue;
+      const dtMs = dt.getTime();
+      if (dtMs < cutoffMs) continue;
+
+      // Suppress brief logoff tail (<= 10m) immediately following >= 25m in prior hour
+      if (mins <= 10) {
+        const prevDt = new Date(dtMs - 60 * 60 * 1000);
+        const prevKey = getHourBucketKey(prevDt);
+        const prevMins = model.presenceHours[prevKey];
+        if (typeof prevMins === 'number' && Number.isFinite(prevMins) && prevMins >= 25) {
+          continue;
+        }
+      }
 
       const jsDay = dt.getDay(); // Sun=0..Sat=6
       const monIdx = (jsDay + 6) % 7; // Mon=0..Sun=6
+      const dateStamp = `${match[1]}-${match[2]}-${match[3]}`;
+      const isRecent = dtMs >= recent14dMs;
+      const recencyMult = isRecent ? 1.5 : 1.0;
 
-      modelSlotMins[monIdx][hour] += mins;
+      const slot = modelSlots[monIdx][hour];
+      slot.minutes += mins;
+      slot.dates30d.add(dateStamp);
+      if (isRecent) {
+        slot.dates14d.add(dateStamp);
+      }
+      slot.weightedMins += mins * recencyMult;
       hasValidData = true;
     }
 
     if (hasValidData) {
-      modelsWithData.add(model.id);
+      let modelIncludedInAnySlot = false;
 
       for (let d = 0; d < 7; d += 1) {
+        const weeksInWindow = weekdayCounts[d];
         for (let h = 0; h < 24; h += 1) {
-          const slotMins = modelSlotMins[d][h];
-          if (slotMins > 0) {
-            matrix[d][h].totalMinutes += slotMins;
-            totalTrackedMinutes += slotMins;
-            matrix[d][h].models.push({
-              id: model.id,
-              username: model.username,
-              displayName: model.displayName || model.username,
-              tierId: model.tierId,
-              thumbnail: model.thumbnail,
-              minutes: Math.round(slotMins),
-              hours: Number((slotMins / 60).toFixed(1)),
-            });
+          const slot = modelSlots[d][h];
+          if (slot.minutes <= 0) continue;
+
+          const occurrences30d = slot.dates30d.size;
+          const recent14dOccurrences = slot.dates14d.size;
+          const isConsistent =
+            occurrences30d >= 2 || (recent14dOccurrences >= 1 && slot.minutes >= 45);
+          const avgMins = Math.round(slot.minutes / Math.max(1, occurrences30d));
+          const recencyScore = Number(
+            ((slot.weightedMins / 60) * (occurrences30d / weeksInWindow)).toFixed(2)
+          );
+
+          const cell = matrix[d][h];
+          cell.totalPoolCount += 1;
+          if (isConsistent) {
+            cell.consistentModelCount += 1;
           }
+
+          if (consistencyMode === 'consistent' && !isConsistent) {
+            continue;
+          }
+
+          modelIncludedInAnySlot = true;
+          cell.totalMinutes += slot.minutes;
+          totalTrackedMinutes += slot.minutes;
+          cell.models.push({
+            id: model.id,
+            username: model.username,
+            displayName: model.displayName || model.username,
+            tierId: model.tierId,
+            thumbnail: model.thumbnail,
+            minutes: Math.round(slot.minutes),
+            hours: Number((slot.minutes / 60).toFixed(1)),
+            occurrences30d,
+            recent14dOccurrences,
+            weeksInWindow,
+            avgMinutesPerAppearance: avgMins,
+            isConsistent,
+            recencyScore,
+            tierWeight: modelTierWeight,
+          });
         }
+      }
+
+      if (modelIncludedInAnySlot || consistencyMode === 'all') {
+        modelsWithData.add(model.id);
       }
     }
   }
 
   let maxModelCount = 0;
+  let maxAvgConcurrent = 0;
+  let maxTierWeightedScore = 0;
   let maxMinutes = 0;
 
   for (let d = 0; d < 7; d += 1) {
+    const weeks = weekdayCounts[d];
     for (let h = 0; h < 24; h += 1) {
       const cell = matrix[d][h];
-      cell.models.sort((a, b) => b.minutes - a.minutes);
+      cell.models.sort((a, b) => {
+        if (b.occurrences30d !== a.occurrences30d) {
+          return b.occurrences30d - a.occurrences30d;
+        }
+        if (b.recencyScore !== a.recencyScore) {
+          return b.recencyScore - a.recencyScore;
+        }
+        return b.minutes - a.minutes;
+      });
       cell.activeModelCount = cell.models.length;
       cell.totalHours = Number((cell.totalMinutes / 60).toFixed(1));
+
+      let occurrenceSum = 0;
+      let weightedSum = 0;
+      for (const item of cell.models) {
+        occurrenceSum += item.occurrences30d;
+        const recentBonus = item.recent14dOccurrences > 0 ? 1.15 : 0.9;
+        weightedSum += (item.occurrences30d / weeks) * item.tierWeight * recentBonus;
+      }
+
+      cell.avgConcurrent = Number((occurrenceSum / weeks).toFixed(1));
+      cell.tierWeightedScore = Number(weightedSum.toFixed(1));
+
       if (cell.activeModelCount > maxModelCount) {
         maxModelCount = cell.activeModelCount;
+      }
+      if (cell.avgConcurrent > maxAvgConcurrent) {
+        maxAvgConcurrent = cell.avgConcurrent;
+      }
+      if (cell.tierWeightedScore > maxTierWeightedScore) {
+        maxTierWeightedScore = cell.tierWeightedScore;
       }
       if (cell.totalMinutes > maxMinutes) {
         maxMinutes = cell.totalMinutes;
@@ -735,7 +899,9 @@ export function computeWatchlistScheduleMatrix(
   // Find 2-hour peak window across the entire week
   let bestDay = 4; // default Friday
   let bestStartHour = 21;
+  let bestWindowRankScore = -1;
   let bestWindowModelCount = 0;
+  let bestWindowAvgConcurrent = 0;
   let bestWindowTotalMins = 0;
   let bestWindowTopModels: MatrixModelItem[] = [];
 
@@ -752,6 +918,12 @@ export function computeWatchlistScheduleMatrix(
         if (existing) {
           existing.minutes += m.minutes;
           existing.hours = Number((existing.minutes / 60).toFixed(1));
+          existing.occurrences30d = Math.max(existing.occurrences30d, m.occurrences30d);
+          existing.recent14dOccurrences = Math.max(
+            existing.recent14dOccurrences,
+            m.recent14dOccurrences
+          );
+          existing.recencyScore = Math.max(existing.recencyScore, m.recencyScore);
         } else {
           combined.set(m.id, { ...m });
         }
@@ -760,19 +932,30 @@ export function computeWatchlistScheduleMatrix(
       const distinctCount = combined.size;
       const totalMins =
         matrix[d][h].totalMinutes + matrix[dNext][hNext].totalMinutes;
+      const avgConcurrentPair = Number(
+        ((matrix[d][h].avgConcurrent + matrix[dNext][hNext].avgConcurrent) / 2).toFixed(1)
+      );
+      const rankScore =
+        consistencyMode === 'consistent'
+          ? avgConcurrentPair * 1000 + distinctCount * 10 + totalMins / 600
+          : distinctCount * 1000 + avgConcurrentPair * 100 + totalMins / 600;
 
       if (
         (distinctCount > 0 || totalMins > 0) &&
-        (distinctCount > bestWindowModelCount ||
-          (distinctCount === bestWindowModelCount &&
-            totalMins > bestWindowTotalMins))
+        (rankScore > bestWindowRankScore ||
+          (rankScore === bestWindowRankScore && totalMins > bestWindowTotalMins))
       ) {
+        bestWindowRankScore = rankScore;
         bestWindowModelCount = distinctCount;
+        bestWindowAvgConcurrent = avgConcurrentPair;
         bestWindowTotalMins = totalMins;
         bestDay = d;
         bestStartHour = h;
         bestWindowTopModels = Array.from(combined.values()).sort(
-          (a, b) => b.minutes - a.minutes
+          (a, b) =>
+            b.occurrences30d - a.occurrences30d ||
+            b.recencyScore - a.recencyScore ||
+            b.minutes - a.minutes
         );
       }
     }
@@ -789,6 +972,7 @@ export function computeWatchlistScheduleMatrix(
       peakEndHour
     )}:00`,
     modelCount: bestWindowModelCount,
+    avgConcurrent: bestWindowAvgConcurrent,
     totalHours: Number((bestWindowTotalMins / 60).toFixed(1)),
     topModels: bestWindowTopModels.slice(0, 5),
   };
@@ -835,6 +1019,7 @@ export function computeWatchlistScheduleMatrix(
     hourLabel: currentCell.hourLabel,
     timeWindowLabel: currentCell.timeWindowLabel,
     activeModelCount: currentCell.activeModelCount,
+    avgConcurrent: currentCell.avgConcurrent,
     models: currentCell.models,
   };
 
@@ -855,16 +1040,22 @@ export function computeWatchlistScheduleMatrix(
   }
 
   const upcomingModels = Array.from(upcomingMap.values()).sort(
-    (a, b) => b.minutes - a.minutes
+    (a, b) =>
+      b.occurrences30d - a.occurrences30d ||
+      b.recencyScore - a.recencyScore ||
+      b.minutes - a.minutes
   );
 
   return {
     matrix,
     maxModelCount,
+    maxAvgConcurrent,
+    maxTierWeightedScore,
     maxMinutes,
     totalModelsConsidered: targetModels.length,
     modelsWithScheduleData: modelsWithData.size,
     totalBroadcastHours30d: Number((totalTrackedMinutes / 60).toFixed(1)),
+    consistencyMode,
     peakWindow,
     mostActiveDay,
     currentSlot,

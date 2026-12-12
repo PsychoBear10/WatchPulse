@@ -13,6 +13,7 @@ import {
   LayoutGrid,
   Lock,
   Maximize2,
+  Minus,
   MonitorPlay,
   PanelLeftClose,
   PanelLeftOpen,
@@ -21,10 +22,12 @@ import {
   Pin,
   PinOff,
   Play,
+  Plus,
   Radio,
   RefreshCw,
   RotateCcw,
   Search,
+  SkipBack,
   SkipForward,
   Sliders,
   SlidersHorizontal,
@@ -55,6 +58,7 @@ import {
   createModelReviewStatusHelper,
   formatRelativeAge,
 } from '../../utils/review';
+import { readPersistedViewState, usePersistedState, writePersistedViewState } from '../../utils/viewState';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LiveStreamPlayer } from '../common/LiveStreamPlayer';
 import { ModelAvatar } from '../common/ModelAvatar';
@@ -203,25 +207,44 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     addLiveBookmark,
     captureStreamSnapshot,
     toggleModelAutoDvr,
+    recordModelStrike,
   } = useAppStore();
 
   const hoverTimerRef = useRef<number | null>(null);
 
-  const [railOpen, setRailOpen] = useState(true);
-  const [search, setSearch] = useState('');
-  const [tierFilter, setTierFilter] = useState<string>('all');
-  const [onlyLive, setOnlyLive] = useState(false);
-  const [dueOnly, setDueOnly] = useState(false);
+  const [railOpen, setRailOpen] = usePersistedState('live.railOpen', true);
+  const [search, setSearch] = usePersistedState('live.search', '');
+  const [tierFilter, setTierFilter] = usePersistedState<string>('live.tierFilter', 'all');
+  const [onlyLive, setOnlyLive] = usePersistedState('live.onlyLive', false);
+  const [dueOnly, setDueOnly] = usePersistedState('live.dueOnly', false);
   const [scheduleHourKey, setScheduleHourKey] = useState(() => new Date().getHours());
-  const [collapsedTiers, setCollapsedTiers] = useState<Set<string>>(new Set());
-
-  const [layoutMode, setLayoutMode] = useState<MonitorLayoutMode>(
-    returnLabel ? 'single' : 'grid'
+  const [collapsedTierIds, setCollapsedTierIds] = usePersistedState<string[]>(
+    'live.collapsedTierIds',
+    [],
+    (v): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string')
   );
-  const [gridShowFilter, setGridShowFilter] = useState<GridShowFilter>('all');
-  const [gridCols, setGridCols] = useState<'auto' | 2 | 3 | 4 | 5>('auto');
+  const collapsedTiers = useMemo(() => new Set(collapsedTierIds), [collapsedTierIds]);
+
+  const [layoutMode, setLayoutModeState] = useState<MonitorLayoutMode>(() =>
+    returnLabel ? 'single' : readPersistedViewState<MonitorLayoutMode>('live.layoutMode', 'grid')
+  );
+  const setLayoutMode = (next: React.SetStateAction<MonitorLayoutMode>) => {
+    setLayoutModeState((prev) => {
+      const resolved = typeof next === 'function' ? next(prev) : next;
+      writePersistedViewState('live.layoutMode', resolved);
+      return resolved;
+    });
+  };
+  const [gridShowFilter, setGridShowFilter] = usePersistedState<GridShowFilter>(
+    'live.gridShowFilter',
+    'all'
+  );
+  const [gridCols, setGridCols] = usePersistedState<'auto' | 2 | 3 | 4 | 5>('live.gridCols', 'auto');
   const [gridMenuOpen, setGridMenuOpen] = useState(false);
-  const [hoverPreviewEnabled, setHoverPreviewEnabled] = useState(true);
+  const [hoverPreviewEnabled, setHoverPreviewEnabled] = usePersistedState(
+    'live.hoverPreviewEnabled',
+    true
+  );
   const [hoveredModelId, setHoveredModelId] = useState<string | null>(null);
   const snapshotTick = 0;
   const [failedThumbs, setFailedThumbs] = useState<Record<string, string>>({});
@@ -940,7 +963,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     setHoveredModelId((prev) => (prev === modelId ? null : prev));
   };
 
-  const handleNextVisibleModel = () => {
+  const stepVisibleModel = (delta: -1 | 1) => {
     const navList =
       gridCards.length > 0
         ? gridCards.map((c) => c.model)
@@ -948,8 +971,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     if (navList.length === 0) return;
     const idx = activeModel
       ? navList.findIndex((m) => m.id === activeModel.id)
-      : -1;
-    const next = navList[(idx + 1) % navList.length];
+      : delta > 0
+        ? -1
+        : 0;
+    const next = navList[(idx + delta + navList.length) % navList.length];
     if (next) {
       onSelectModel(next.id);
       setLayoutMode('single');
@@ -1161,12 +1186,11 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          setCollapsedTiers((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(group.id)) next.delete(group.id);
-                            else next.add(group.id);
-                            return next;
-                          })
+                          setCollapsedTierIds((prev) =>
+                            prev.includes(group.id)
+                              ? prev.filter((id) => id !== group.id)
+                              : [...prev, group.id]
+                          )
                         }
                         className="flex items-center gap-1.5 min-w-0 text-left flex-1"
                       >
@@ -1465,15 +1489,26 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               )}
 
               {layoutMode === 'single' && activeModel && (gridCards.length > 1 || flatVisibleModels.length > 1) && (
-                <button
-                  type="button"
-                  onClick={handleNextVisibleModel}
-                  title="Jump to next model"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 hover:text-white border border-white/15 shadow-sm transition-all"
-                >
-                  Next
-                  <SkipForward className="w-3.5 h-3.5" />
-                </button>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => stepVisibleModel(-1)}
+                    title="Jump to previous model"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 hover:text-white border border-white/15 shadow-sm transition-all"
+                  >
+                    <SkipBack className="w-3.5 h-3.5" />
+                    Back
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepVisibleModel(1)}
+                    title="Jump to next model"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 hover:text-white border border-white/15 shadow-sm transition-all"
+                  >
+                    Next
+                    <SkipForward className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               )}
 
               {feedConfigured && (
@@ -1751,6 +1786,49 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     size="compact"
                   />
 
+                  <div className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-white/[0.05] border border-white/15">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        recordModelStrike(activeModel.id, {
+                          delta: 1,
+                          source: 'stage',
+                        })
+                      }
+                      title="Add +1 Positive Strike"
+                      className="p-1 rounded-lg text-emerald-300 hover:bg-emerald-500/20 transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                    <span
+                      title="Net Case File Strikes"
+                      className={`px-1 text-[10px] font-mono font-bold ${
+                        (activeModel.strikeScore ?? 0) > 0
+                          ? 'text-emerald-300'
+                          : (activeModel.strikeScore ?? 0) < 0
+                            ? 'text-rose-300'
+                            : 'text-slate-400'
+                      }`}
+                    >
+                      {(activeModel.strikeScore ?? 0) > 0
+                        ? `+${activeModel.strikeScore}`
+                        : (activeModel.strikeScore ?? 0)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        recordModelStrike(activeModel.id, {
+                          delta: -1,
+                          source: 'stage',
+                        })
+                      }
+                      title="Log -1 Negative Strike"
+                      className="p-1 rounded-lg text-rose-300 hover:bg-rose-500/20 transition-colors"
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => onEditModel(activeModel)}
@@ -1770,7 +1848,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           {layoutMode === 'grid' ? (
             <>
               {/* CBExplorer-style Watchlist Grid Toolbar */}
-              <div className="px-4 py-2 border-b border-white/10 bg-surface/85 backdrop-blur-md flex flex-wrap items-center justify-between gap-2 shrink-0 transition-colors">
+              <div className="relative z-30 px-4 py-2 border-b border-white/10 bg-surface/85 backdrop-blur-md flex flex-wrap items-center justify-between gap-2 shrink-0 transition-colors">
                 <div className="flex flex-wrap items-center gap-2">
                   {/* Show Filter: Public Live / All Online / All Models */}
                   <div className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5 shadow-sm">
@@ -1885,10 +1963,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                   {gridMenuOpen && (
                     <>
                       <div
-                        className="fixed inset-0 z-20"
+                        className="fixed inset-0 z-40"
                         onClick={() => setGridMenuOpen(false)}
                       />
-                      <div className="absolute right-0 top-full mt-1.5 w-64 rounded-2xl liquid-glass-card shadow-2xl p-3.5 space-y-3 z-30">
+                      <div className="absolute right-0 top-full mt-1.5 w-64 rounded-2xl liquid-panel border border-white/15 bg-[#111522]/95 backdrop-blur-xl shadow-2xl p-3.5 space-y-3 z-50">
                         <div className="space-y-1.5">
                           <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                             Grid Columns
@@ -2114,7 +2192,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                           )}
 
                           {/* Status Badges Top-Left */}
-                          <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1.5 pointer-events-none max-w-[calc(100%-7.5rem)]">
+                          <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1.5 pointer-events-none max-w-[calc(100%-1rem)]">
                             {statusMeta ? (
                               <span
                                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border backdrop-blur-sm ${statusMeta.badgeClass}`}
@@ -2175,9 +2253,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             )}
                           </div>
 
-                          {/* Card Wall Pick / Hide Top-Right */}
+                          {/* Card Quick-Action Overlay Bottom-Right */}
                           <div
-                            className="absolute top-2 right-2 flex items-center gap-1"
+                            className="absolute bottom-2 right-2 flex flex-wrap items-center justify-end gap-1 max-w-[calc(100%-1rem)]"
                             onClick={(e) => e.stopPropagation()}
                           >
                             {/* Jump Directly to Stage Mode Button */}
@@ -2662,6 +2740,26 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                                 </option>
                               ))}
                             </select>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                recordModelStrike(model.id, { delta: 1, source: 'wall' })
+                              }
+                              title="Log +1 Positive Strike"
+                              className="p-1 rounded text-emerald-300 hover:bg-emerald-500/20 shrink-0"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                recordModelStrike(model.id, { delta: -1, source: 'wall' })
+                              }
+                              title="Log -1 Negative Strike"
+                              className="p-1 rounded text-rose-300 hover:bg-rose-500/20 shrink-0"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
                             <button
                               type="button"
                               onClick={() => {

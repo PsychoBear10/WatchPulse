@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   Camera,
+  Check,
   CheckCircle2,
   CircleDot,
   Film,
@@ -9,16 +12,23 @@ import {
   HardDrive,
   Keyboard,
   Link2,
+  Minus,
   Moon,
   Palette,
+  Pencil,
+  Plus,
   Power,
   Radio,
   RotateCcw,
+  Scale,
   ShieldCheck,
   Sliders,
   SlidersHorizontal,
   Sparkles,
   Sun,
+  Trash2,
+  Wrench,
+  X,
 } from 'lucide-react';
 import {
   DEFAULT_DVR_SETTINGS,
@@ -31,10 +41,21 @@ import {
 import { useAppStore } from '../../store/useAppStore';
 import { AppData, DvrDiskCapPolicy, DvrQualityCap, FfmpegStatus, LiveFetchResult, SnapshotScope } from '../../types/models';
 import { buildFeedPageUrl, extractRoomsFromPayload } from '../../utils/liveFeed';
+import {
+  DEFAULT_STRIKE_PRESETS,
+  MAX_STRIKE_THRESHOLD,
+  MIN_STRIKE_THRESHOLD,
+  NEGATIVE_STRIKE_PRESETS,
+  POSITIVE_STRIKE_PRESETS,
+  STRIKE_THRESHOLD,
+  getAdjacentTierTarget,
+  resolveTierStrikeThresholds,
+  sanitizeStrikeThresholdValue,
+} from '../../utils/strikes';
 import { ModalShell } from '../common/ModalShell';
 import { TierPlaylistManagerPanel } from '../common/TierPlaylistManagerPanel';
 
-export type SettingsTab = 'general' | 'playlists' | 'live' | 'dvr' | 'templates';
+export type SettingsTab = 'general' | 'playlists' | 'live' | 'advanced';
 
 interface SettingsModalProps {
   open: boolean;
@@ -144,6 +165,65 @@ const DraftTextInput: React.FC<{
   );
 };
 
+const DraftOptionalThresholdInput: React.FC<{
+  value?: number;
+  placeholder: string;
+  onCommit: (next: number | undefined) => void;
+  title?: string;
+}> = ({ value, placeholder, onCommit, title }) => {
+  const [draft, setDraft] = React.useState(value !== undefined ? String(value) : '');
+  const focusedRef = React.useRef(false);
+
+  React.useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(value !== undefined ? String(value) : '');
+    }
+  }, [value]);
+
+  const commit = () => {
+    const trimmed = draft.trim();
+    if (!trimmed) {
+      setDraft('');
+      onCommit(undefined);
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    const sanitized = sanitizeStrikeThresholdValue(parsed);
+    if (sanitized === undefined) {
+      setDraft(value !== undefined ? String(value) : '');
+      return;
+    }
+    setDraft(String(sanitized));
+    onCommit(sanitized);
+  };
+
+  return (
+    <input
+      type="number"
+      min={MIN_STRIKE_THRESHOLD}
+      max={MAX_STRIKE_THRESHOLD}
+      value={draft}
+      placeholder={placeholder}
+      title={title}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          (e.currentTarget as HTMLInputElement).blur();
+        }
+      }}
+      onBlur={() => {
+        focusedRef.current = false;
+        commit();
+      }}
+      className="w-16 studio-input !px-2 !py-1 text-xs text-center font-mono"
+    />
+  );
+};
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
@@ -152,6 +232,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const {
     data,
     appInfo,
+    updateInbox,
+    updateTier,
     updateSettings,
     restoreBackupData,
     loadDemoModels,
@@ -160,9 +242,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     notify,
   } = useAppStore();
 
+  const sortedTiers = React.useMemo(
+    () => [...data.tiers].sort((a, b) => a.order - b.order),
+    [data.tiers]
+  );
+
   const trayCfg = data.settings.tray ?? DEFAULT_TRAY_SETTINGS;
   const dvrCfg = data.settings.dvr ?? DEFAULT_DVR_SETTINGS;
   const snapCfg = data.settings.snapshots ?? DEFAULT_SNAPSHOT_SETTINGS;
+  const strikePresetsCfg = data.settings.strikePresets ?? {
+    positive: [...POSITIVE_STRIKE_PRESETS],
+    negative: [...NEGATIVE_STRIKE_PRESETS],
+  };
 
   const updateTray = (patch: Partial<typeof trayCfg>) =>
     updateSettings({ tray: { ...trayCfg, ...patch } });
@@ -170,6 +261,81 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     updateSettings({ dvr: { ...dvrCfg, ...patch } });
   const updateSnapshots = (patch: Partial<typeof snapCfg>) =>
     updateSettings({ snapshots: { ...snapCfg, ...patch } });
+  const updateStrikePresets = (patch: Partial<typeof strikePresetsCfg>) =>
+    updateSettings({ strikePresets: { ...strikePresetsCfg, ...patch } });
+
+  const [newPresetDraft, setNewPresetDraft] = useState<{
+    positive: string;
+    negative: string;
+  }>({ positive: '', negative: '' });
+  const [editingPreset, setEditingPreset] = useState<{
+    kind: 'positive' | 'negative';
+    index: number;
+    draft: string;
+  } | null>(null);
+
+  const handleAddPreset = (kind: 'positive' | 'negative') => {
+    const clean = newPresetDraft[kind].trim().slice(0, 60);
+    if (!clean) return;
+    const current = strikePresetsCfg[kind];
+    if (current.some((item) => item.toLowerCase() === clean.toLowerCase())) {
+      notify(`Preset "${clean}" already exists.`, 'warning');
+      return;
+    }
+    updateStrikePresets({ [kind]: [...current, clean] });
+    setNewPresetDraft((prev) => ({ ...prev, [kind]: '' }));
+    notify(`Added ${kind === 'positive' ? '+1' : '−1'} preset "${clean}".`, 'success');
+  };
+
+  const handleSaveEditPreset = () => {
+    if (!editingPreset) return;
+    const clean = editingPreset.draft.trim().slice(0, 60);
+    if (!clean) {
+      notify('Preset name cannot be empty.', 'warning');
+      return;
+    }
+    const { kind, index } = editingPreset;
+    const current = strikePresetsCfg[kind];
+    if (
+      current.some(
+        (item, idx) => idx !== index && item.toLowerCase() === clean.toLowerCase()
+      )
+    ) {
+      notify(`Preset "${clean}" already exists.`, 'warning');
+      return;
+    }
+    const next = [...current];
+    next[index] = clean;
+    updateStrikePresets({ [kind]: next });
+    setEditingPreset(null);
+    notify(`Updated preset to "${clean}".`, 'success');
+  };
+
+  const handleDeletePreset = (kind: 'positive' | 'negative', index: number) => {
+    const current = strikePresetsCfg[kind];
+    const removed = current[index];
+    updateStrikePresets({ [kind]: current.filter((_, idx) => idx !== index) });
+    if (editingPreset?.kind === kind && editingPreset.index === index) {
+      setEditingPreset(null);
+    }
+    if (removed) {
+      notify(`Removed preset "${removed}".`, 'info');
+    }
+  };
+
+  const handleMovePreset = (
+    kind: 'positive' | 'negative',
+    index: number,
+    dir: -1 | 1
+  ) => {
+    const current = [...strikePresetsCfg[kind]];
+    const target = index + dir;
+    if (target < 0 || target >= current.length) return;
+    const [moved] = current.splice(index, 1);
+    current.splice(target, 0, moved);
+    updateStrikePresets({ [kind]: current });
+    setEditingPreset(null);
+  };
 
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [testingFeed, setTestingFeed] = useState(false);
@@ -242,7 +408,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       open={open}
       onClose={onClose}
       title="Settings & Under-the-Hood Config"
-      subtitle={`WatchPulse v${appInfo?.version ?? '4.0.7'}`}
+      subtitle={`WatchPulse v${appInfo?.version ?? '4.0.8'}`}
       maxWidthClass="max-w-4xl"
       heightClass="h-[84vh] min-h-[580px] max-h-[820px]"
       disableEscapeClose={tab === 'playlists' && isRecordingHotkey}
@@ -257,20 +423,520 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
     >
       <div className="space-y-5">
-        {/* Settings Tabs */}
+        {/* Merged 4-Tab Settings Bar */}
         <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-black/40 border border-white/[0.08] w-fit">
           {tabButton('general', 'General & Tray', <Sliders className="w-3.5 h-3.5" />)}
-          {tabButton('playlists', 'Playlists & Tiers', <SlidersHorizontal className="w-3.5 h-3.5" />)}
-          {tabButton('live', 'Live Monitor & Re-Sort', <Radio className="w-3.5 h-3.5" />)}
-          {tabButton('dvr', 'Auto-DVR & Vault', <Film className="w-3.5 h-3.5" />)}
-          {tabButton('templates', 'URL Templates', <Link2 className="w-3.5 h-3.5" />)}
+          {tabButton('playlists', 'Playlists, Strikes & Review', <SlidersHorizontal className="w-3.5 h-3.5" />)}
+          {tabButton('live', 'Live, DVR & Snapshots', <Radio className="w-3.5 h-3.5" />)}
+          {tabButton('advanced', 'Advanced', <Wrench className="w-3.5 h-3.5" />)}
         </div>
 
         {tab === 'playlists' && (
-          <TierPlaylistManagerPanel
-            active={open && tab === 'playlists'}
-            onRecordingChange={setIsRecordingHotkey}
-          />
+          <div className="space-y-6">
+            <TierPlaylistManagerPanel
+              active={open && tab === 'playlists'}
+              onRecordingChange={setIsRecordingHotkey}
+            />
+
+            {/* Dynamic Per-Playlist Strike Thresholds & Global Review Cadence */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200 flex items-center gap-2">
+                    <Scale className="w-4 h-4 text-indigo-400" />
+                    <span>Dynamic Strike Thresholds &amp; Re-Sort Rules</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Configure per-playlist Promotion (+) and Demotion (−) strike bars (1–10), plus periodic re-sort and stale thresholds. Leave per-playlist boxes blank to inherit the global defaults.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateSettings({
+                      defaultPromoThreshold: STRIKE_THRESHOLD,
+                      defaultDemoThreshold: STRIKE_THRESHOLD,
+                    });
+                    sortedTiers.forEach((t) =>
+                      updateTier(t.id, {
+                        strikePromoThreshold: undefined,
+                        strikeDemoThreshold: undefined,
+                      })
+                    );
+                    updateInbox({ strikePromoThreshold: undefined });
+                    notify('Reset all playlist strike thresholds to global default (3).', 'info');
+                  }}
+                  className="text-[11px] text-slate-400 hover:text-white underline"
+                >
+                  Reset Strike Defaults
+                </button>
+              </div>
+
+              {/* Global Defaults Row */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-emerald-300/90 mb-1">
+                    Default +Promo At
+                  </label>
+                  <DraftNumberInput
+                    min={MIN_STRIKE_THRESHOLD}
+                    max={MAX_STRIKE_THRESHOLD}
+                    fallback={STRIKE_THRESHOLD}
+                    value={data.settings.defaultPromoThreshold ?? STRIKE_THRESHOLD}
+                    onCommit={(val) => updateSettings({ defaultPromoThreshold: val })}
+                    className="studio-input text-xs text-center font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-rose-300/90 mb-1">
+                    Default −Demo At
+                  </label>
+                  <DraftNumberInput
+                    min={MIN_STRIKE_THRESHOLD}
+                    max={MAX_STRIKE_THRESHOLD}
+                    fallback={STRIKE_THRESHOLD}
+                    value={data.settings.defaultDemoThreshold ?? STRIKE_THRESHOLD}
+                    onCommit={(val) => updateSettings({ defaultDemoThreshold: val })}
+                    className="studio-input text-xs text-center font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Review Cadence (d)
+                  </label>
+                  <DraftNumberInput
+                    min={0}
+                    max={365}
+                    fallback={0}
+                    value={data.settings.defaultReviewCadenceDays}
+                    onCommit={(val) => updateSettings({ defaultReviewCadenceDays: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Spread Window (d)
+                  </label>
+                  <DraftNumberInput
+                    min={0}
+                    max={60}
+                    fallback={0}
+                    value={data.settings.reviewSpreadDays ?? 7}
+                    onCommit={(val) => updateSettings({ reviewSpreadDays: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Stale Offline (d)
+                  </label>
+                  <DraftNumberInput
+                    min={0}
+                    max={365}
+                    fallback={0}
+                    value={data.settings.staleOfflineDays}
+                    onCommit={(val) => updateSettings({ staleOfflineDays: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Trash Retention (d)
+                  </label>
+                  <DraftNumberInput
+                    min={1}
+                    max={365}
+                    fallback={45}
+                    value={data.settings.trashRetentionDays}
+                    onCommit={(val) => updateSettings({ trashRetentionDays: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+              </div>
+
+              {/* Per-Playlist Threshold Override Matrix */}
+              <div className="rounded-xl border border-white/[0.08] overflow-hidden bg-black/25">
+                <div className="grid grid-cols-12 gap-2 px-3 py-2 border-b border-white/[0.08] text-[10px] font-semibold uppercase tracking-wider text-slate-400 bg-white/[0.02]">
+                  <div className="col-span-4">Playlist (Hierarchy Order)</div>
+                  <div className="col-span-2 text-center text-emerald-300">+Promote At</div>
+                  <div className="col-span-2 text-center text-rose-300">−Demote At</div>
+                  <div className="col-span-4">Dynamic Flow Preview</div>
+                </div>
+                <div className="divide-y divide-white/[0.06]">
+                  {sortedTiers.map((tier, idx) => {
+                    const effective = resolveTierStrikeThresholds(
+                      tier.id,
+                      data.tiers,
+                      data.inbox,
+                      data.settings
+                    );
+                    const upTarget = getAdjacentTierTarget(
+                      tier.id,
+                      'promotion',
+                      data.tiers,
+                      data.inbox
+                    );
+                    const downTarget = getAdjacentTierTarget(
+                      tier.id,
+                      'demotion',
+                      data.tiers,
+                      data.inbox
+                    );
+                    const gPromo = data.settings.defaultPromoThreshold ?? STRIKE_THRESHOLD;
+                    const gDemo = data.settings.defaultDemoThreshold ?? STRIKE_THRESHOLD;
+                    return (
+                      <div
+                        key={tier.id}
+                        className="grid grid-cols-12 gap-2 px-3 py-2 items-center text-xs hover:bg-white/[0.02]"
+                      >
+                        <div className="col-span-4 flex items-center gap-2 min-w-0">
+                          <span className="text-[10px] font-mono text-slate-500 w-4">
+                            #{idx + 1}
+                          </span>
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: tier.color }}
+                          />
+                          <span className="font-medium text-white truncate">
+                            {tier.name}
+                          </span>
+                        </div>
+                        <div className="col-span-2 flex justify-center">
+                          <DraftOptionalThresholdInput
+                            value={tier.strikePromoThreshold}
+                            placeholder={`${gPromo}`}
+                            title={`+Promote strikes for ${tier.name} (blank = default ${gPromo})`}
+                            onCommit={(nextVal) =>
+                              updateTier(tier.id, { strikePromoThreshold: nextVal })
+                            }
+                          />
+                        </div>
+                        <div className="col-span-2 flex justify-center">
+                          <DraftOptionalThresholdInput
+                            value={tier.strikeDemoThreshold}
+                            placeholder={`${gDemo}`}
+                            title={`−Demote strikes for ${tier.name} (blank = default ${gDemo})`}
+                            onCommit={(nextVal) =>
+                              updateTier(tier.id, { strikeDemoThreshold: nextVal })
+                            }
+                          />
+                        </div>
+                        <div className="col-span-4 text-[11px] text-slate-400 truncate">
+                          <span className="text-emerald-300 font-mono">
+                            +{effective.promoThreshold}
+                          </span>{' '}
+                          {upTarget ? `→ ${upTarget.name}` : '· Top MVP'}{' '}
+                          <span className="text-slate-600 mx-1">|</span>
+                          <span className="text-rose-300 font-mono">
+                            −{effective.demoThreshold}
+                          </span>{' '}
+                          {downTarget ? `→ ${downTarget.name}` : ''}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {/* Unsorted / Inbox Row */}
+                  {(() => {
+                    const effectiveInbox = resolveTierStrikeThresholds(
+                      'inbox',
+                      data.tiers,
+                      data.inbox,
+                      data.settings
+                    );
+                    const upFromInbox = getAdjacentTierTarget(
+                      'inbox',
+                      'promotion',
+                      data.tiers,
+                      data.inbox
+                    );
+                    const gPromo = data.settings.defaultPromoThreshold ?? STRIKE_THRESHOLD;
+                    return (
+                      <div className="grid grid-cols-12 gap-2 px-3 py-2 items-center text-xs bg-white/[0.015]">
+                        <div className="col-span-4 flex items-center gap-2 min-w-0">
+                          <span className="text-[10px] font-mono text-slate-500 w-4">
+                            —
+                          </span>
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: data.inbox.color }}
+                          />
+                          <span className="font-medium text-slate-200 truncate">
+                            {data.inbox.name}
+                          </span>
+                        </div>
+                        <div className="col-span-2 flex justify-center">
+                          <DraftOptionalThresholdInput
+                            value={data.inbox.strikePromoThreshold}
+                            placeholder={`${gPromo}`}
+                            title={`+Promote strikes out of ${data.inbox.name} (blank = default ${gPromo})`}
+                            onCommit={(nextVal) =>
+                              updateInbox({ strikePromoThreshold: nextVal })
+                            }
+                          />
+                        </div>
+                        <div className="col-span-2 text-center text-[11px] text-slate-500 font-mono">
+                          N/A
+                        </div>
+                        <div className="col-span-4 text-[11px] text-slate-400 truncate">
+                          <span className="text-emerald-300 font-mono">
+                            +{effectiveInbox.promoThreshold}
+                          </span>{' '}
+                          {upFromInbox ? `→ ${upFromInbox.name}` : 'No tiers'}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+            </div>
+
+            {/* Case File Strike Reason Presets */}
+            <div className="space-y-3">
+              <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200 flex items-center gap-2">
+                    <Scale className="w-4 h-4 text-indigo-400" />
+                    <span>Case File Strike Reason Presets</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Customize the quick +1 / −1 strike chips shown in every Model Case File.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateSettings({
+                      strikePresets: {
+                        positive: [...DEFAULT_STRIKE_PRESETS.positive],
+                        negative: [...DEFAULT_STRIKE_PRESETS.negative],
+                      },
+                    });
+                    setEditingPreset(null);
+                    notify('Restored all default Positive & Negative strike presets.', 'info');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-amber-300" />
+                  Reset All Presets
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {(['positive', 'negative'] as const).map((kind) => {
+                  const isPos = kind === 'positive';
+                  const list = strikePresetsCfg[kind];
+                  return (
+                    <div
+                      key={kind}
+                      className={`p-4 rounded-xl border space-y-3 ${
+                        isPos
+                          ? 'bg-emerald-950/15 border-emerald-500/25'
+                          : 'bg-rose-950/15 border-rose-500/25'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`inline-flex items-center justify-center w-6 h-6 rounded-lg text-xs font-bold ${
+                              isPos
+                                ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                                : 'bg-rose-500/25 text-rose-200 border border-rose-400/40'
+                            }`}
+                          >
+                            {isPos ? <Plus className="w-3.5 h-3.5" /> : <Minus className="w-3.5 h-3.5" />}
+                          </span>
+                          <div>
+                            <div className="text-xs font-semibold text-white">
+                              {isPos ? '+1 Positive Strike Presets' : '−1 Negative Strike Presets'}
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              {list.length} preset{list.length === 1 ? '' : 's'} active
+                            </div>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            updateStrikePresets({
+                              [kind]: [...DEFAULT_STRIKE_PRESETS[kind]],
+                            });
+                            if (editingPreset?.kind === kind) setEditingPreset(null);
+                            notify(
+                              `Reset ${isPos ? 'Positive' : 'Negative'} presets to defaults.`,
+                              'info'
+                            );
+                          }}
+                          className="text-[11px] text-slate-400 hover:text-white underline"
+                        >
+                          Reset
+                        </button>
+                      </div>
+
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleAddPreset(kind);
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          value={newPresetDraft[kind]}
+                          onChange={(e) =>
+                            setNewPresetDraft((prev) => ({
+                              ...prev,
+                              [kind]: e.target.value,
+                            }))
+                          }
+                          maxLength={60}
+                          placeholder={
+                            isPos
+                              ? 'Add positive strike reason...'
+                              : 'Add negative strike reason...'
+                          }
+                          className="studio-input text-xs py-1.5 flex-1"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!newPresetDraft[kind].trim()}
+                          className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold text-white disabled:opacity-40 ${
+                            isPos
+                              ? 'bg-emerald-600 hover:bg-emerald-500'
+                              : 'bg-rose-600 hover:bg-rose-500'
+                          }`}
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Add
+                        </button>
+                      </form>
+
+                      {list.length === 0 ? (
+                        <div className="py-6 text-center text-xs text-slate-400 rounded-lg bg-black/25 border border-white/[0.06]">
+                          No presets configured. Add a custom preset above or click Reset.
+                        </div>
+                      ) : (
+                        <div className="space-y-1.5 max-h-[280px] overflow-y-auto pr-1">
+                          {list.map((preset, idx) => {
+                            const isEditing =
+                              editingPreset?.kind === kind && editingPreset.index === idx;
+                            return (
+                              <div
+                                key={`${kind}-${idx}-${preset}`}
+                                className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/35 border border-white/[0.08] hover:border-white/20 transition-colors"
+                              >
+                                {isEditing ? (
+                                  <div className="flex items-center gap-1.5 flex-1">
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      maxLength={60}
+                                      value={editingPreset.draft}
+                                      onChange={(e) =>
+                                        setEditingPreset({
+                                          kind,
+                                          index: idx,
+                                          draft: e.target.value,
+                                        })
+                                      }
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          handleSaveEditPreset();
+                                        } else if (e.key === 'Escape') {
+                                          e.preventDefault();
+                                          setEditingPreset(null);
+                                        }
+                                      }}
+                                      className="studio-input text-xs py-1 flex-1"
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={handleSaveEditPreset}
+                                      title="Save preset"
+                                      className="p-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/35"
+                                    >
+                                      <Check className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingPreset(null)}
+                                      title="Cancel"
+                                      className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300"
+                                    >
+                                      <X className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <span
+                                      className={`text-xs font-medium truncate flex-1 ${
+                                        isPos ? 'text-emerald-200' : 'text-rose-200'
+                                      }`}
+                                    >
+                                      {isPos ? '+ ' : '− '}
+                                      {preset}
+                                    </span>
+                                    <div className="flex items-center gap-0.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        disabled={idx === 0}
+                                        onClick={() => handleMovePreset(kind, idx, -1)}
+                                        title="Move up"
+                                        className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/10 disabled:opacity-25"
+                                      >
+                                        <ArrowUp className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={idx === list.length - 1}
+                                        onClick={() => handleMovePreset(kind, idx, 1)}
+                                        title="Move down"
+                                        className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/10 disabled:opacity-25"
+                                      >
+                                        <ArrowDown className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setEditingPreset({
+                                            kind,
+                                            index: idx,
+                                            draft: preset,
+                                          })
+                                        }
+                                        title="Edit preset"
+                                        className="p-1 rounded text-slate-400 hover:text-indigo-300 hover:bg-indigo-500/15"
+                                      >
+                                        <Pencil className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeletePreset(kind, idx)}
+                                        title="Remove preset"
+                                        className="p-1 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
+                                      >
+                                        <Trash2 className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  </>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         )}
 
         {/* Tab 1: General & Shortcuts */}
@@ -542,109 +1208,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
 
-        {/* Tab 2: Live Monitor & Periodic Re-Sort */}
+        {/* Tab 3: Live, DVR & Snapshots (Everyday Monitoring & Capture) */}
         {tab === 'live' && (
-          <div className="space-y-5">
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
+          <div className="space-y-4">
+            {/* Live Monitor Quick Controls */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Radio className="w-4 h-4 text-emerald-400" />
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Periodic Tier Re-Sort & Stale Thresholds
+                    Live Room Monitor &amp; Sync
                   </h3>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    Flag models whose tier hasn&apos;t been reviewed within N days, spreading re-sorts randomly across an additional window to prevent review spikes.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                    Default Review Cadence (Days, 0 = off)
-                  </label>
-                  <DraftNumberInput
-                    min={0}
-                    max={365}
-                    fallback={0}
-                    value={data.settings.defaultReviewCadenceDays}
-                    onCommit={(val) => updateSettings({ defaultReviewCadenceDays: val })}
-                    className="studio-input text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                    Cadence Random Spread (Days)
-                  </label>
-                  <DraftNumberInput
-                    min={0}
-                    max={60}
-                    fallback={0}
-                    value={data.settings.reviewSpreadDays ?? 7}
-                    onCommit={(val) => updateSettings({ reviewSpreadDays: val })}
-                    className="studio-input text-xs"
-                  />
-                  <p className="text-[10px] text-slate-500 mt-1">
-                    Spreads re-sorting evenly over +N days
-                  </p>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                    Stale Offline Threshold (Days)
-                  </label>
-                  <DraftNumberInput
-                    min={0}
-                    max={365}
-                    fallback={0}
-                    value={data.settings.staleOfflineDays}
-                    onCommit={(val) => updateSettings({ staleOfflineDays: val })}
-                    className="studio-input text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                    Recycling Bin Retention (Days)
-                  </label>
-                  <DraftNumberInput
-                    min={1}
-                    max={365}
-                    fallback={45}
-                    value={data.settings.trashRetentionDays}
-                    onCommit={(val) => updateSettings({ trashRetentionDays: val })}
-                    className="studio-input text-xs"
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Live Room Feed Poller (Zero-Config / Affiliate / Custom JSON)
-                  </h3>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    By default, WatchPulse polls Chaturbate&apos;s native live rooms API (zero-config, no affiliate campaign code required) plus direct watchlist fallback verification. You can also switch to a Chaturbate Affiliate <code className="text-indigo-300">wm</code> URL or custom JSON feed. Placeholders:{' '}
-                    <code className="text-indigo-300">{'{wm}'}</code>,{' '}
-                    <code className="text-indigo-300">{'{limit}'}</code>,{' '}
-                    <code className="text-indigo-300">{'{offset}'}</code>.
-                  </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() =>
-                    updateSettings({
-                      liveFeed: { ...DEFAULT_LIVE_FEED },
-                    })
-                  }
-                  className="text-[11px] text-slate-400 hover:text-white underline"
+                  onClick={() => void refreshLiveFeed(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white"
                 >
-                  Reset Feed Defaults
+                  Sync All Watchlist Now
                 </button>
               </div>
-
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white/[0.04] border border-white/10 text-xs text-slate-200 cursor-pointer">
                   <span>Enable Live Monitor Polling</span>
@@ -679,6 +1262,534 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="rounded border-white/20 bg-black/40 text-indigo-500"
                   />
                 </label>
+              </div>
+            </div>
+
+            {/* Auto-DVR Recording & Vault Folder */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Film className="w-4 h-4 text-rose-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    Auto-DVR Recording &amp; Local Vault
+                  </h3>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dvrCfg.enabled}
+                    onChange={(e) => updateDvr({ enabled: e.target.checked })}
+                    className="rounded border-white/20 bg-black/40 accent-rose-500"
+                  />
+                  <span>Enable Background Auto-DVR</span>
+                </label>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Records flagged models &amp; playlists silently into crash-safe .ts segments and finalizes them to .mp4 in your Vault.
+              </p>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                  Vault Destination Folder (Recordings .mp4 + Snapshots + Storyboards)
+                </label>
+                <div className="flex gap-2">
+                  <DraftTextInput
+                    value={dvrCfg.vaultFolder}
+                    onCommit={(val) => updateDvr({ vaultFolder: val })}
+                    placeholder={
+                      appInfo?.defaultVaultPath || 'Default: Videos\\WatchPulse Vault'
+                    }
+                    className="studio-input text-xs font-mono"
+                  />
+                  {desktopBridge.isElectron() && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await desktopBridge.pickVaultFolder();
+                          if (!res.canceled && res.folderPath) {
+                            updateDvr({ vaultFolder: res.folderPath });
+                            notify('Updated Vault folder.', 'success');
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl text-xs font-medium bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 whitespace-nowrap"
+                      >
+                        Browse Folder...
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void desktopBridge.openVaultFolder()}
+                        className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
+                      >
+                        Open
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Stream Quality Cap
+                  </label>
+                  <select
+                    value={dvrCfg.qualityCap}
+                    onChange={(e) =>
+                      updateDvr({ qualityCap: e.target.value as DvrQualityCap })
+                    }
+                    className="studio-input text-xs"
+                  >
+                    <option value="source">Source / Best Available</option>
+                    <option value="1080p">1080p Max (Recommended)</option>
+                    <option value="720p">720p Max (Space Saver)</option>
+                    <option value="480p">480p Max (Ultra Light)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Max Simultaneous Recordings
+                  </label>
+                  <DraftNumberInput
+                    min={1}
+                    max={10}
+                    fallback={3}
+                    value={dvrCfg.maxConcurrentRecordings}
+                    onCommit={(val) => updateDvr({ maxConcurrentRecordings: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Max Vault Storage Cap (GB, 0 = ∞)
+                  </label>
+                  <DraftNumberInput
+                    min={0}
+                    max={10000}
+                    fallback={0}
+                    value={dvrCfg.maxVaultSizeGb}
+                    onCommit={(val) => updateDvr({ maxVaultSizeGb: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dvrCfg.recordPublicOnly}
+                    onChange={(e) =>
+                      updateDvr({ recordPublicOnly: e.target.checked })
+                    }
+                    className="rounded border-white/20 bg-black/40 accent-indigo-500"
+                  />
+                  <span>Auto-record Public Live shows only</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-amber-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dvrCfg.backupReminderEnabled !== false}
+                    onChange={(e) =>
+                      updateDvr({ backupReminderEnabled: e.target.checked })
+                    }
+                    className="rounded border-white/20 bg-black/40 accent-amber-500"
+                  />
+                  <span>Low-Storage Cloud Backup Reminders</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Smart Auto-Thumbnailer */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <Camera className="w-4 h-4 text-emerald-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    Smart Auto-Thumbnailer
+                  </h3>
+                </div>
+                <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={snapCfg.enabled}
+                    onChange={(e) => updateSnapshots({ enabled: e.target.checked })}
+                    className="rounded border-white/20 bg-black/40 accent-emerald-500"
+                  />
+                  <span>Enabled</span>
+                </label>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Builds a clean snapshot gallery whenever models stream online and updates card thumbnails automatically unless pinned.
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Snapshot Capture Scope
+                  </label>
+                  <select
+                    value={snapCfg.scope}
+                    onChange={(e) =>
+                      updateSnapshots({ scope: e.target.value as SnapshotScope })
+                    }
+                    className="studio-input text-xs"
+                  >
+                    <option value="all">All Tracked Models</option>
+                    <option value="tiers">Selected Tiers Only</option>
+                    <option value="off">Manual Capture Only</option>
+                  </select>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pb-1.5">
+                  <input
+                    type="checkbox"
+                    checked={snapCfg.autoSelectPrimaryThumbnail}
+                    onChange={(e) =>
+                      updateSnapshots({ autoSelectPrimaryThumbnail: e.target.checked })
+                    }
+                    className="rounded border-white/20 bg-black/40 accent-emerald-500"
+                  />
+                  <span>Auto-update card thumbnail unless pinned</span>
+                </label>
+              </div>
+
+              {snapCfg.scope === 'tiers' && (
+                <div className="pt-1 flex flex-wrap gap-1.5">
+                  {data.tiers.map((tier) => {
+                    const selected = (snapCfg.targetTierIds || []).includes(tier.id);
+                    return (
+                      <button
+                        key={tier.id}
+                        type="button"
+                        onClick={() => {
+                          const current = new Set(snapCfg.targetTierIds || []);
+                          if (current.has(tier.id)) current.delete(tier.id);
+                          else current.add(tier.id);
+                          updateSnapshots({ targetTierIds: Array.from(current) });
+                        }}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border ${
+                          selected
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                            : 'bg-white/5 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        {tier.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Tab 4: Advanced Technical Settings */}
+        {tab === 'advanced' && (
+          <div className="space-y-4">
+            {/* FFmpeg & Low-Level DVR Engine */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-rose-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    FFmpeg Binary &amp; Low-Level DVR Engine
+                  </h3>
+                </div>
+                {effectiveFfmpeg?.available ? (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    <CheckCircle2 className="w-3 h-3" /> FFmpeg Ready ({effectiveFfmpeg.version?.slice(0, 14)})
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    FFmpeg Not Detected
+                  </span>
+                )}
+              </div>
+
+              {desktopBridge.isElectron() && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const status = await desktopBridge.detectFfmpeg(dvrCfg.ffmpegPath);
+                      setScannedFfmpeg(status);
+                      notify(
+                        status.available
+                          ? `Detected FFmpeg (${status.version})`
+                          : status.error || 'FFmpeg not found',
+                        status.available ? 'success' : 'error'
+                      );
+                    }}
+                    className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
+                  >
+                    Re-scan FFmpeg
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await desktopBridge.pickFfmpegBinary();
+                      if (!picked.canceled && picked.filePath) {
+                        const status = await desktopBridge.detectFfmpeg(picked.filePath);
+                        setScannedFfmpeg(status);
+                        if (status.available) {
+                          updateDvr({ ffmpegPath: picked.filePath });
+                          notify(`Configured FFmpeg: ${status.version}`, 'success');
+                        } else {
+                          notify('Selected file is not a working ffmpeg binary.', 'error');
+                        }
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
+                  >
+                    Locate ffmpeg.exe Manually...
+                  </button>
+                  {dvrCfg.ffmpegPath && (
+                    <span className="text-[10px] font-mono text-slate-400 truncate max-w-xs">
+                      {dvrCfg.ffmpegPath}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Split Long Streams (Minutes)
+                  </label>
+                  <select
+                    value={dvrCfg.splitSegmentMinutes}
+                    onChange={(e) =>
+                      updateDvr({
+                        splitSegmentMinutes: Number.parseInt(e.target.value, 10) || 0,
+                      })
+                    }
+                    className="studio-input text-xs"
+                  >
+                    <option value={0}>Single File (No Split)</option>
+                    <option value={30}>Every 30 Minutes</option>
+                    <option value={60}>Every 60 Minutes</option>
+                    <option value={120}>Every 2 Hours</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Discard Blips Shorter Than (Seconds)
+                  </label>
+                  <DraftNumberInput
+                    min={0}
+                    max={600}
+                    fallback={30}
+                    value={dvrCfg.minValidDurationSec}
+                    onCommit={(val) => updateDvr({ minValidDurationSec: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Away / Reconnect Grace Window (Seconds)
+                  </label>
+                  <DraftNumberInput
+                    min={15}
+                    max={600}
+                    fallback={90}
+                    value={dvrCfg.reconnectGraceSec}
+                    onCommit={(val) => updateDvr({ reconnectGraceSec: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Min Free Disk Safety Floor (GB)
+                  </label>
+                  <DraftNumberInput
+                    min={2}
+                    max={1000}
+                    fallback={15}
+                    value={dvrCfg.minFreeDiskSpaceGb}
+                    onCommit={(val) => updateDvr({ minFreeDiskSpaceGb: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    When Vault Size Cap Is Reached
+                  </label>
+                  <select
+                    value={dvrCfg.diskCapPolicy}
+                    onChange={(e) =>
+                      updateDvr({ diskCapPolicy: e.target.value as DvrDiskCapPolicy })
+                    }
+                    className="studio-input text-xs"
+                  >
+                    <option value="stop">Stop &amp; Alert (Never Auto-Delete)</option>
+                    <option value="prune_oldest">Auto-Prune Oldest Unstarred Files</option>
+                  </select>
+                </div>
+
+                {dvrCfg.backupReminderEnabled !== false && (
+                  <>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Low-Space Warning (% Left)
+                      </label>
+                      <DraftNumberInput
+                        min={1}
+                        max={50}
+                        fallback={10}
+                        value={dvrCfg.backupWarningPct ?? 10}
+                        onCommit={(val) =>
+                          updateDvr({
+                            backupWarningPct: val,
+                            backupCriticalPct: Math.min(dvrCfg.backupCriticalPct ?? 3, val),
+                          })
+                        }
+                        className="studio-input text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Critical Re-alert (% Left, 0 = Off)
+                      </label>
+                      <DraftNumberInput
+                        min={0}
+                        max={Math.min(25, dvrCfg.backupWarningPct ?? 10)}
+                        fallback={0}
+                        value={dvrCfg.backupCriticalPct ?? 3}
+                        onCommit={(val) =>
+                          updateDvr({
+                            backupCriticalPct: Math.min(val, dvrCfg.backupWarningPct ?? 10),
+                          })
+                        }
+                        className="studio-input text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">
+                        Backup Snooze Duration (Hours)
+                      </label>
+                      <DraftNumberInput
+                        min={1}
+                        max={168}
+                        fallback={24}
+                        value={dvrCfg.backupSnoozeHours ?? 24}
+                        onCommit={(val) => updateDvr({ backupSnoozeHours: val })}
+                        className="studio-input text-xs"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Snapshot Capture Timings & Storyboards */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex items-center gap-2">
+                <Camera className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  Snapshot Timings, Retention &amp; Storyboards
+                </h3>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Stream Settle Delay (90–240s): {snapCfg.initialDelaySec}s
+                  </label>
+                  <input
+                    type="range"
+                    min={90}
+                    max={240}
+                    step={15}
+                    value={snapCfg.initialDelaySec}
+                    onChange={(e) =>
+                      updateSnapshots({
+                        initialDelaySec: Number.parseInt(e.target.value, 10),
+                      })
+                    }
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Recurring Live Interval
+                  </label>
+                  <select
+                    value={snapCfg.intervalMin}
+                    onChange={(e) =>
+                      updateSnapshots({
+                        intervalMin: Number.parseInt(e.target.value, 10) || 30,
+                      })
+                    }
+                    className="studio-input text-xs"
+                  >
+                    <option value={30}>Every 30 Minutes</option>
+                    <option value={45}>Every 45 Minutes</option>
+                    <option value={60}>Every 60 Minutes</option>
+                    <option value={90}>Every 90 Minutes</option>
+                    <option value={120}>Every 2 Hours</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    Max Snapshots Kept / Model (0 = ∞)
+                  </label>
+                  <DraftNumberInput
+                    min={0}
+                    max={500}
+                    fallback={60}
+                    value={snapCfg.maxSnapshotsPerModel}
+                    onCommit={(val) => updateSnapshots({ maxSnapshotsPerModel: val })}
+                    className="studio-input text-xs"
+                  />
+                </div>
+              </div>
+              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={snapCfg.generateDvrStoryboards}
+                  onChange={(e) =>
+                    updateSnapshots({ generateDvrStoryboards: e.target.checked })
+                  }
+                  className="rounded border-white/20 bg-black/40 accent-indigo-500"
+                />
+                <span>
+                  Generate 6-frame hover-to-scrub storyboards for saved .mp4 videos
+                </span>
+              </label>
+            </div>
+
+            {/* Live Room Feed API Poller & Diagnostics */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200 flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-sky-400" />
+                    <span>Live Room Feed API Poller &amp; Diagnostics</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Configure polling cadence, affiliate <code className="text-indigo-300">wm</code> code, custom JSON endpoint placeholders (<code className="text-indigo-300">{'{wm}'}</code>, <code className="text-indigo-300">{'{limit}'}</code>, <code className="text-indigo-300">{'{offset}'}</code>), and auth headers.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSettings({
+                      liveFeed: { ...DEFAULT_LIVE_FEED },
+                    })
+                  }
+                  className="text-[11px] text-slate-400 hover:text-white underline"
+                >
+                  Reset Feed Defaults
+                </button>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -765,7 +1876,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         })
                       }
                       className="px-2 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/30 text-indigo-300 font-medium transition-colors"
-                      title="Direct Chaturbate API - Zero setup required"
                     >
                       Chaturbate Native
                     </button>
@@ -782,7 +1892,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         })
                       }
                       className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/10 border border-white/10 text-slate-300 transition-colors"
-                      title="Affiliate Program API - Requires wm code"
                     >
                       Affiliate API
                     </button>
@@ -832,14 +1941,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <Activity className="w-3.5 h-3.5 text-emerald-400" />
                   {testingFeed ? 'Testing...' : 'Test Feed Connection'}
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => void refreshLiveFeed(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 text-white"
-                >
-                  Sync All Watchlist Now
-                </button>
               </div>
 
               {feedTestResult && (
@@ -873,611 +1974,103 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
             </div>
-          </div>
-        )}
 
-        {/* Tab: Auto-DVR, Guardrails & Smart Snapshots */}
-        {tab === 'dvr' && (
-          <div className="space-y-4">
-            {/* Vault Folder & FFmpeg Status */}
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <HardDrive className="w-4 h-4 text-indigo-400" />
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Vault Storage Folder &amp; MP4 Engine
+            {/* Automated URL & Silent Preview Templates */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200 flex items-center gap-2">
+                    <Link2 className="w-4 h-4 text-indigo-400" />
+                    <span>Automated URL &amp; Silent Preview Templates</span>
                   </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Customize generated profile and embed URLs using{' '}
+                    <code className="text-indigo-300">{'{username}'}</code>.
+                  </p>
                 </div>
-                {effectiveFfmpeg?.available ? (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                    <CheckCircle2 className="w-3 h-3" /> FFmpeg Ready ({effectiveFfmpeg.version?.slice(0, 14)})
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                    FFmpeg Not Detected
-                  </span>
-                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateSettings({ urlTemplates: { ...DEFAULT_URL_TEMPLATES } })
+                  }
+                  className="text-xs text-slate-400 hover:text-white underline"
+                >
+                  Reset Defaults
+                </button>
               </div>
 
-              <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  Custom Vault Destination Folder (Recordings .mp4 + Snapshots + Storyboards)
-                </label>
-                <div className="flex gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    CBHours Tracker Template
+                  </label>
                   <DraftTextInput
-                    value={dvrCfg.vaultFolder}
-                    onCommit={(val) => updateDvr({ vaultFolder: val })}
-                    placeholder={
-                      appInfo?.defaultVaultPath || 'Default: Videos\\WatchPulse Vault'
+                    value={data.settings.urlTemplates.cbhours}
+                    onCommit={(val) =>
+                      updateSettings({
+                        urlTemplates: {
+                          ...data.settings.urlTemplates,
+                          cbhours: val,
+                        },
+                      })
                     }
                     className="studio-input text-xs font-mono"
                   />
-                  {desktopBridge.isElectron() && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const res = await desktopBridge.pickVaultFolder();
-                          if (!res.canceled && res.folderPath) {
-                            updateDvr({ vaultFolder: res.folderPath });
-                            notify('Updated Vault folder.', 'success');
-                          }
-                        }}
-                        className="px-3 py-1.5 rounded-xl text-xs font-medium bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-200 whitespace-nowrap"
-                      >
-                        Browse Folder...
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void desktopBridge.openVaultFolder()}
-                        className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
-                      >
-                        Open
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              {desktopBridge.isElectron() && (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const status = await desktopBridge.detectFfmpeg(dvrCfg.ffmpegPath);
-                      setScannedFfmpeg(status);
-                      notify(
-                        status.available
-                          ? `Detected FFmpeg (${status.version})`
-                          : status.error || 'FFmpeg not found',
-                        status.available ? 'success' : 'error'
-                      );
-                    }}
-                    className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
-                  >
-                    Re-scan FFmpeg
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const picked = await desktopBridge.pickFfmpegBinary();
-                      if (!picked.canceled && picked.filePath) {
-                        const status = await desktopBridge.detectFfmpeg(picked.filePath);
-                        setScannedFfmpeg(status);
-                        if (status.available) {
-                          updateDvr({ ffmpegPath: picked.filePath });
-                          notify(`Configured FFmpeg: ${status.version}`, 'success');
-                        } else {
-                          notify('Selected file is not a working ffmpeg binary.', 'error');
-                        }
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded-lg text-xs bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200"
-                  >
-                    Locate ffmpeg.exe Manually...
-                  </button>
-                  {dvrCfg.ffmpegPath && (
-                    <span className="text-[10px] font-mono text-slate-400 truncate max-w-xs">
-                      {dvrCfg.ffmpegPath}
-                    </span>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* Auto-DVR Guardrails */}
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-rose-400" />
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Auto-DVR Watchlist Rules &amp; Guardrails
-                  </h3>
-                </div>
-                <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={dvrCfg.enabled}
-                    onChange={(e) => updateDvr({ enabled: e.target.checked })}
-                    className="rounded border-white/20 bg-black/40 accent-rose-500"
-                  />
-                  <span>Enable Background Auto-DVR</span>
-                </label>
-              </div>
-              <p className="text-[11px] text-slate-400">
-                Records flagged models &amp; tiers silently off-screen with full Audio + Video into crash-safe .ts segments and finalizes every capture to .mp4 (including automatic recovery after power loss).
-              </p>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Stream Quality Cap
-                  </label>
-                  <select
-                    value={dvrCfg.qualityCap}
-                    onChange={(e) =>
-                      updateDvr({ qualityCap: e.target.value as DvrQualityCap })
-                    }
-                    className="studio-input text-xs"
-                  >
-                    <option value="source">Source / Best Available</option>
-                    <option value="1080p">1080p Max (Recommended)</option>
-                    <option value="720p">720p Max (Space Saver)</option>
-                    <option value="480p">480p Max (Ultra Light)</option>
-                  </select>
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Max Simultaneous Recordings
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    CBExplorer Watchlist Template
                   </label>
-                  <DraftNumberInput
-                    min={1}
-                    max={10}
-                    fallback={3}
-                    value={dvrCfg.maxConcurrentRecordings}
-                    onCommit={(val) => updateDvr({ maxConcurrentRecordings: val })}
-                    className="studio-input text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Split Long Streams (Minutes, 0 = Off)
-                  </label>
-                  <select
-                    value={dvrCfg.splitSegmentMinutes}
-                    onChange={(e) =>
-                      updateDvr({
-                        splitSegmentMinutes: Number.parseInt(e.target.value, 10) || 0,
+                  <DraftTextInput
+                    value={data.settings.urlTemplates.cbexplorer}
+                    onCommit={(val) =>
+                      updateSettings({
+                        urlTemplates: {
+                          ...data.settings.urlTemplates,
+                          cbexplorer: val,
+                        },
                       })
                     }
-                    className="studio-input text-xs"
-                  >
-                    <option value={0}>Single File (No Split)</option>
-                    <option value={30}>Every 30 Minutes</option>
-                    <option value={60}>Every 60 Minutes</option>
-                    <option value={120}>Every 2 Hours</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Max Vault Storage Cap (GB, 0 = Unlimited)
-                  </label>
-                  <DraftNumberInput
-                    min={0}
-                    max={10000}
-                    fallback={0}
-                    value={dvrCfg.maxVaultSizeGb}
-                    onCommit={(val) => updateDvr({ maxVaultSizeGb: val })}
-                    className="studio-input text-xs"
+                    className="studio-input text-xs font-mono"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Min Free Disk Space Safety Floor (GB)
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    ArchiveBate Recordings Template
                   </label>
-                  <DraftNumberInput
-                    min={2}
-                    max={1000}
-                    fallback={15}
-                    value={dvrCfg.minFreeDiskSpaceGb}
-                    onCommit={(val) => updateDvr({ minFreeDiskSpaceGb: val })}
-                    className="studio-input text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    When Vault Size Cap Is Reached
-                  </label>
-                  <select
-                    value={dvrCfg.diskCapPolicy}
-                    onChange={(e) =>
-                      updateDvr({ diskCapPolicy: e.target.value as DvrDiskCapPolicy })
-                    }
-                    className="studio-input text-xs"
-                  >
-                    <option value="stop">Stop &amp; Alert (Never Auto-Delete)</option>
-                    <option value="prune_oldest">
-                      Auto-Prune Oldest Unstarred Files
-                    </option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Discard Blips Shorter Than (Seconds)
-                  </label>
-                  <DraftNumberInput
-                    min={0}
-                    max={600}
-                    fallback={30}
-                    value={dvrCfg.minValidDurationSec}
-                    onCommit={(val) => updateDvr({ minValidDurationSec: val })}
-                    className="studio-input text-xs"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Away / Reconnect Grace Window (Seconds)
-                  </label>
-                  <DraftNumberInput
-                    min={15}
-                    max={600}
-                    fallback={90}
-                    value={dvrCfg.reconnectGraceSec}
-                    onCommit={(val) => updateDvr({ reconnectGraceSec: val })}
-                    className="studio-input text-xs"
-                  />
-                </div>
-
-                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-5">
-                  <input
-                    type="checkbox"
-                    checked={dvrCfg.recordPublicOnly}
-                    onChange={(e) =>
-                      updateDvr({ recordPublicOnly: e.target.checked })
-                    }
-                    className="rounded border-white/20 bg-black/40 accent-indigo-500"
-                  />
-                  <span>Auto-record Public Live shows only</span>
-                </label>
-              </div>
-
-              {/* Low-Storage Cloud Backup Reminder Controls */}
-              <div className="pt-3 border-t border-white/10 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-semibold text-amber-200">
-                      Low-Storage Cloud Backup Reminder
-                    </div>
-                    <p className="text-[11px] text-slate-400">
-                      Shows a Vault banner + once-per-crossing Windows alert when Vault cap or drive headroom drops low so you can back up oldest unstarred videos to cloud.
-                    </p>
-                  </div>
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer shrink-0">
-                    <input
-                      type="checkbox"
-                      checked={dvrCfg.backupReminderEnabled !== false}
-                      onChange={(e) =>
-                        updateDvr({ backupReminderEnabled: e.target.checked })
-                      }
-                      className="rounded border-white/20 bg-black/40 accent-amber-500"
-                    />
-                    <span>Enabled</span>
-                  </label>
-                </div>
-
-                {dvrCfg.backupReminderEnabled !== false && (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Warning Threshold (% Left)
-                      </label>
-                      <DraftNumberInput
-                        min={1}
-                        max={50}
-                        fallback={10}
-                        value={dvrCfg.backupWarningPct ?? 10}
-                        onCommit={(val) =>
-                          updateDvr({
-                            backupWarningPct: val,
-                            backupCriticalPct: Math.min(dvrCfg.backupCriticalPct ?? 3, val),
-                          })
-                        }
-                        className="studio-input text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Critical Re-alert (% Left, 0 = Off)
-                      </label>
-                      <DraftNumberInput
-                        min={0}
-                        max={Math.min(25, dvrCfg.backupWarningPct ?? 10)}
-                        fallback={0}
-                        value={dvrCfg.backupCriticalPct ?? 3}
-                        onCommit={(val) =>
-                          updateDvr({
-                            backupCriticalPct: Math.min(val, dvrCfg.backupWarningPct ?? 10),
-                          })
-                        }
-                        className="studio-input text-xs"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">
-                        Snooze Duration (Hours)
-                      </label>
-                      <DraftNumberInput
-                        min={1}
-                        max={168}
-                        fallback={24}
-                        value={dvrCfg.backupSnoozeHours ?? 24}
-                        onCommit={(val) => updateDvr({ backupSnoozeHours: val })}
-                        className="studio-input text-xs"
-                      />
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Smart Auto-Thumbnailer */}
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <Camera className="w-4 h-4 text-emerald-400" />
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Smart Auto-Thumbnailer (Hands-Free Snapshot Library)
-                  </h3>
-                </div>
-                <label className="inline-flex items-center gap-2 text-xs font-semibold text-white cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={snapCfg.enabled}
-                    onChange={(e) => updateSnapshots({ enabled: e.target.checked })}
-                    className="rounded border-white/20 bg-black/40 accent-emerald-500"
-                  />
-                  <span>Enabled</span>
-                </label>
-              </div>
-              <p className="text-[11px] text-slate-400">
-                Builds a crisp snapshot library inside the Vault whenever models stream online — even if Auto-DVR recording is off. Automatically selects an updated primary thumbnail unless you pin a specific snapshot.
-              </p>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Snapshot Scope
-                  </label>
-                  <select
-                    value={snapCfg.scope}
-                    onChange={(e) =>
-                      updateSnapshots({ scope: e.target.value as SnapshotScope })
-                    }
-                    className="studio-input text-xs"
-                  >
-                    <option value="all">All Tracked Models</option>
-                    <option value="tiers">Selected Tiers Only</option>
-                    <option value="off">Manual Capture Only</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Stream Settle Delay (90–240s): {snapCfg.initialDelaySec}s
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="range"
-                      min={90}
-                      max={240}
-                      step={15}
-                      value={snapCfg.initialDelaySec}
-                      onChange={(e) =>
-                        updateSnapshots({
-                          initialDelaySec: Number.parseInt(e.target.value, 10),
-                        })
-                      }
-                      className="flex-1 accent-emerald-400"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Recurring Live Interval
-                  </label>
-                  <select
-                    value={snapCfg.intervalMin}
-                    onChange={(e) =>
-                      updateSnapshots({
-                        intervalMin: Number.parseInt(e.target.value, 10) || 30,
+                  <DraftTextInput
+                    value={data.settings.urlTemplates.archivebate}
+                    onCommit={(val) =>
+                      updateSettings({
+                        urlTemplates: {
+                          ...data.settings.urlTemplates,
+                          archivebate: val,
+                        },
                       })
                     }
-                    className="studio-input text-xs"
-                  >
-                    <option value={30}>Every 30 Minutes</option>
-                    <option value={45}>Every 45 Minutes</option>
-                    <option value={60}>Every 60 Minutes</option>
-                    <option value={90}>Every 90 Minutes</option>
-                    <option value={120}>Every 2 Hours</option>
-                  </select>
+                    className="studio-input text-xs font-mono"
+                  />
                 </div>
 
                 <div>
-                  <label className="block text-[11px] text-slate-400 mb-1">
-                    Max Snapshots Kept Per Model (0 = Unlimited)
+                  <label className="block text-[11px] font-medium text-slate-400 mb-1">
+                    Silent Live View Embed Template (Muted Webview)
                   </label>
-                  <DraftNumberInput
-                    min={0}
-                    max={500}
-                    fallback={60}
-                    value={snapCfg.maxSnapshotsPerModel}
-                    onCommit={(val) => updateSnapshots({ maxSnapshotsPerModel: val })}
-                    className="studio-input text-xs"
-                  />
-                </div>
-
-                <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer sm:col-span-2 pt-4">
-                  <input
-                    type="checkbox"
-                    checked={snapCfg.autoSelectPrimaryThumbnail}
-                    onChange={(e) =>
-                      updateSnapshots({ autoSelectPrimaryThumbnail: e.target.checked })
+                  <DraftTextInput
+                    value={data.settings.urlTemplates.livePreview}
+                    onCommit={(val) =>
+                      updateSettings({
+                        urlTemplates: {
+                          ...data.settings.urlTemplates,
+                          livePreview: val,
+                        },
+                      })
                     }
-                    className="rounded border-white/20 bg-black/40 accent-emerald-500"
+                    className="studio-input text-xs font-mono"
                   />
-                  <span>
-                    Auto-update card thumbnail unless I pin a favorite snapshot
-                  </span>
-                </label>
-              </div>
-
-              {snapCfg.scope === 'tiers' && (
-                <div className="pt-1 flex flex-wrap gap-1.5">
-                  {data.tiers.map((tier) => {
-                    const selected = (snapCfg.targetTierIds || []).includes(tier.id);
-                    return (
-                      <button
-                        key={tier.id}
-                        type="button"
-                        onClick={() => {
-                          const current = new Set(snapCfg.targetTierIds || []);
-                          if (current.has(tier.id)) current.delete(tier.id);
-                          else current.add(tier.id);
-                          updateSnapshots({ targetTierIds: Array.from(current) });
-                        }}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border ${
-                          selected
-                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
-                            : 'bg-white/5 border-white/10 text-slate-400'
-                        }`}
-                      >
-                        {tier.name}
-                      </button>
-                    );
-                  })}
                 </div>
-              )}
-
-              <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-1">
-                <input
-                  type="checkbox"
-                  checked={snapCfg.generateDvrStoryboards}
-                  onChange={(e) =>
-                    updateSnapshots({ generateDvrStoryboards: e.target.checked })
-                  }
-                  className="rounded border-white/20 bg-black/40 accent-indigo-500"
-                />
-                <span>
-                  Generate 6-frame hover-to-scrub storyboards for saved .mp4 videos
-                </span>
-              </label>
-            </div>
-          </div>
-        )}
-
-        {/* Tab 3: URL Templates */}
-        {tab === 'templates' && (
-          <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                  Automated URL & Silent Preview Templates
-                </h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Customize every dynamically generated URL. Use{' '}
-                  <code className="text-indigo-300">{'{username}'}</code> where the sanitized handle belongs.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  updateSettings({ urlTemplates: { ...DEFAULT_URL_TEMPLATES } })
-                }
-                className="text-xs text-slate-400 hover:text-white underline"
-              >
-                Reset Defaults
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  CBHours Tracker Template
-                </label>
-                <DraftTextInput
-                  value={data.settings.urlTemplates.cbhours}
-                  onCommit={(val) =>
-                    updateSettings({
-                      urlTemplates: {
-                        ...data.settings.urlTemplates,
-                        cbhours: val,
-                      },
-                    })
-                  }
-                  className="studio-input text-xs font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  CBExplorer Watchlist Template
-                </label>
-                <DraftTextInput
-                  value={data.settings.urlTemplates.cbexplorer}
-                  onCommit={(val) =>
-                    updateSettings({
-                      urlTemplates: {
-                        ...data.settings.urlTemplates,
-                        cbexplorer: val,
-                      },
-                    })
-                  }
-                  className="studio-input text-xs font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  ArchiveBate Recordings Template
-                </label>
-                <DraftTextInput
-                  value={data.settings.urlTemplates.archivebate}
-                  onCommit={(val) =>
-                    updateSettings({
-                      urlTemplates: {
-                        ...data.settings.urlTemplates,
-                        archivebate: val,
-                      },
-                    })
-                  }
-                  className="studio-input text-xs font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                  Silent Live View Embed Template (Muted Webview)
-                </label>
-                <DraftTextInput
-                  value={data.settings.urlTemplates.livePreview}
-                  onCommit={(val) =>
-                    updateSettings({
-                      urlTemplates: {
-                        ...data.settings.urlTemplates,
-                        livePreview: val,
-                      },
-                    })
-                  }
-                  className="studio-input text-xs font-mono"
-                />
               </div>
             </div>
           </div>

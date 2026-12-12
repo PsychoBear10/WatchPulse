@@ -7,6 +7,138 @@
   },
   "releases": [
     {
+      "displayVersion": "v4.1.0",
+      "semver": "4.1.0",
+      "date": "2026-12-12",
+      "releaseType": "Strict Offline Auto-Demotion, 1-Click Unsorted Restore, Persisted View State, Batch Vault Ops & Card Hover Scrubbing",
+      "summary": "Enforces immediate auto-demotion whenever any non-live custom-tier model earns an Offline 1mo+ badge, adds 1-click Restore to <Playlist> across Case File/Home/Triage after returning from hiatus, persists filters/sorts/sidebar state across tab switches, repositions Live Grid quick-action overlays to the bottom-right, introduces chunked IntersectionObserver lazy rendering + Regular/Compact density toggles, adds Vault batch selection & cleanup, and brings hover storyboard/snapshot frame scrubbing to Home & Triage cards.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.0.9 — preserves all models, custom tiers, auto-demotion origin tags, strike ledgers, chapters, External VODs, and recordings cleanly.",
+      "changes": [
+        {
+          "category": "Strict 1mo+ Offline Auto-Demotion & 1-Click Return Restore",
+          "items": [
+            "Removed the lastReviewedAt grace bypass in autoDemoteStaleOfflineModels so any non-live model earning the red Offline 1mo+ badge (daysOffline >= staleOfflineDays) automatically moves to Unsorted (inbox) with zero manual-rescue override.",
+            "Kept models returning online inside Unsorted with their Prev: <Playlist> / Previously: <Playlist> origin badge intact while adding 1-click Restore to <Playlist> buttons across ModelEditorModal, HomeView, and RapidSorterView (using full Undo support in Triage)."
+          ]
+        },
+        {
+          "category": "Persisted Workspace State & Live Grid Overlay Fix",
+          "items": [
+            "Added shared usePersistedState helpers (src/utils/viewState.ts) to persist searches, filters, sort dropdowns, sub-tabs, Grid column counts, and collapsed Live Monitor sidebar tiers cleanly across tab switches.",
+            "Moved the Live Monitor Grid tile hover/pinned quick-action overlay (Stage, Wall, Rec, PiP, Hide) from top-right to bottom-right and expanded the top-left badge strip width so status badges never cramp or overlap across multi-column views."
+          ]
+        },
+        {
+          "category": "Vault Batch Operations, Lazy Rendering, Density Toggle & Card Scrubbing",
+          "items": [
+            "Added incremental IntersectionObserver chunked lazy rendering (useChunkedRenderLimit) and persisted Regular/Compact density toggles across HomeView and LocalVaultView (Directory, Recordings, Clips, and Snapshots).",
+            "Added Select / Batch Mode inside Vault model Recordings, Clips, and Snapshots tabs for multi-item Select All, Star/Unstar, Delete Selected, and Delete Unstarred cleanup.",
+            "Added shared StoryboardHoverOverlay scrubbing on Home cards and Rapid Triage cards to sweep through 6-frame .strip.jpg storyboards or sampled Vault snapshots directly on hover."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.09",
+      "semver": "4.0.9",
+      "date": "2026-12-10",
+      "releaseType": "Stage Back Navigation, Vault Index Optimization, Underscore Vault Fix, Silent Tray Boot, Demotion Playlist Badges & Unified Triage Queue",
+      "summary": "Adds a Back button alongside Next in Live Monitor Stage, reworks Vault indexing into a single-pass concurrent scan with debounced refreshes, fixes empty Vault views for underscore-prefixed usernames and loose root snapshots, repairs silent System Tray startup on Windows boot, tracks and displays previous playlist origin tags after 1mo+ offline auto-demotion, and merges Rapid Triage's Due for Re-sort and Strike Reviews into one default Review Queue.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.08 — preserves all models, custom playlist tiers, strike logs, chapters, External VODs, and recordings. Existing Triage deck selection automatically migrates once from legacy Unsorted defaults to the new unified Review Queue (explicitly selecting Unsorted afterward persists normally).",
+      "changes": [
+        {
+          "category": "Live Monitor Stage Navigation",
+          "items": [
+            "Added a Back button (SkipBack icon) alongside Next in the Live Monitor Stage header, cycling cleanly backward through the exact same visible Grid/Wall navigation order."
+          ]
+        },
+        {
+          "category": "Local Vault Indexing Speed & Empty Snapshot Bug Fix",
+          "items": [
+            "Eliminated the duplicate directory tree walk inside Vault scanning by combining vaultBytesUsed summation and media indexing into a single bounded-concurrency pass with single-flight coalescing, parallel stat calls, async storyboard Set lookups, and 750ms debounced background updates in LocalVaultView.",
+            "Fixed the root cause where models whose usernames start with an underscore (e.g. _username) had their Vault folders skipped by listVaultOverview despite snapshots existing on disk; Vault indexing now only skips dot-folders (.staging, .storyboards) and Windows OS folders, normalizes sanitized username matching, and indexes loose root snapshot images."
+          ]
+        },
+        {
+          "category": "System Tray Silent Startup Fix",
+          "items": [
+            "Fixed 'Start silently inside System Tray on PC boot' still popping open the main window on Windows login by resolving PORTABLE_EXECUTABLE_FILE || exe cleanly, replacing legacy non-silent Windows Run entries, setting openAsHidden + '--tray-boot' args, evaluating wasOpenedAtLogin / wasOpenedAsHidden / boot-window state inside app.whenReady(), and setting skipTaskbar during silent tray boot."
+          ]
+        },
+        {
+          "category": "Offline Auto-Demotion Origin Playlist Tag",
+          "items": [
+            "Recorded autoDemotedFromTierId, autoDemotedFromTierName, and autoDemotedAt inside ModelRecord whenever autoDemoteStaleOfflineModels demotes a 1mo+ offline model to Unsorted, and cleared those fields once sorted back into a custom playlist.",
+            "Displayed a color-tinted 'Previously: <Playlist>' origin pill in Model Case File headers and Lifecycle & Retention panels, on Home cards, and on Rapid Triage cards."
+          ]
+        },
+        {
+          "category": "DVR & Smart Snapshot Live Edge Compatibility Fix",
+          "items": [
+            "Added a localhost Chromium net.fetch loopback HLS relay (liveHlsRelay.ts & hlsRelayHelpers.ts) for DVR capture and HLS snapshots so Chaturbate CDN edge nodes (e.g. *.live.mmcdn.com) that reject FFmpeg's native GnuTLS requests with 403 Forbidden stream cleanly at 200 OK.",
+            "Added SSRF-safe sliding URL allowlisting with pinned #EXT-X-MAP init segments and .m3u8 child playlists, LL-HLS query param forwarding, and runtime-checked permissive HLS segment flags (-allowed_extensions ALL, -allowed_segment_extensions ALL, -extension_picky 0)."
+          ]
+        },
+        {
+          "category": "Rapid Triage Unified Default Review Queue",
+          "items": [
+            "Merged 'Due for Re-sort' and 'Strike Reviews' into a single deduplicated 'Review Queue (Due + Strikes)' deck prioritizing pending Strike Reviews ahead of periodic due-for-resort cards.",
+            "Set the unified Review Queue as the default Rapid Triage deck across client/main defaults, normalized legacy '__reviews__' and 'due' values, migrated legacy 'inbox' defaults cleanly once, and allowed '__due__' through sanitizeClientAppData & sanitizeData validation."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.08",
+      "semver": "4.0.8",
+      "date": "2026-12-07",
+      "releaseType": "Dynamic Strike Review System, Merged 4-Tab Settings, Cloud VOD Chapters, Schedule Matrix Rework & Sortings",
+      "summary": "Introduces the Model Case File Strike & Tier Review Workflow with configurable per-playlist Promotion/Demotion strike thresholds, a merged 4-tab Settings panel (with an Advanced tab for technical engine/API/URL controls), Cloud VOD chapter backups & portable chapter datafile linking, Schedule Matrix consistency math/heatmap modes/current-window default focus, and expanded sorting across Home & Vault.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.07 — preserves all models, custom playlist tiers, strike/verdict fields, chapters, External VOD entries, recordings, and settings automatically.",
+      "changes": [
+        {
+          "category": "Model Case File Strike System & Dynamic Per-Playlist Review Workflow",
+          "items": [
+            "Added an opposite-canceling net strike system inside every Model Case File (+1 cancels -1), backed by a timestamped strike & verdict ledger, expanded default +1/-1 preset reasons, and an integrated Strike Reason Presets manager (add, edit, reorder, remove, and reset).",
+            "Replaced fixed thresholds with dynamic per-playlist +Promote At and -Demote At thresholds (1-10) plus global fallback defaults and Unsorted/Inbox overrides, dynamically adapting Case File strike meters, probation scaling, and live toast notices.",
+            "Triggered automatic Promotion Review and Demotion Review alerts resolving dynamically from the user's sorted data.tiers hierarchy (demoting from the bottom custom tier to Unsorted/Inbox, never Trash) without changing tiers until confirmed via human Verdict controls."
+          ]
+        },
+        {
+          "category": "Merged 4-Tab Settings Panel with Dedicated Advanced Tab",
+          "items": [
+            "Consolidated Settings into 4 focused panels: General & Tray, Playlists, Strikes & Review, Live, DVR & Snapshots, and Advanced.",
+            "Merged Playlist management, dynamic per-playlist strike threshold matrix, periodic re-sort/stale/trash rules, and strike reason presets into one unified curation workspace.",
+            "Moved technical engine and API internals (FFmpeg path/scan, segment split, blip/grace timers, disk cap policy, backup percentage alerts, snapshot timing sliders, storyboard generation, feed endpoint/auth diagnostics, and URL Templates) cleanly into Advanced."
+          ]
+        },
+        {
+          "category": "Cloud VOD Chapter Backup & Portable Chapter Datafiles",
+          "items": [
+            "Extended External VOD entries (CustomLink) in watchpulse-data.json to persist backed-up Video Chapters directly alongside cloud links.",
+            "Auto-copied video chapters when linking recordings via Link Cloud VOD, synced live edits/additions on backed-up videos, and added a pre-delete safety sync before purging local .mp4 files.",
+            "Added Export Chapter Datafile (.chapters.json) and Link Chapter Datafile (.json / .meta.json) actions plus interactive chapter search, badges, <video> seek controls, and manual timestamp reference chapters for mega.nz embedded VOD players."
+          ]
+        },
+        {
+          "category": "Schedule Matrix Rework & Consistency Intelligence",
+          "items": [
+            "Updated Schedule Matrix to open focused on the current local day & hour slot (Expected Right Now) while retaining Peak Window [P] and Jump to Now [T] controls.",
+            "Aligned computeWatchlistScheduleMatrix math with real consistency: tracks distinct weekday occurrences normalized by actual 4-or-5 weekday counts in the 30-day rolling window, suppresses <=10m logoff tails after >=25m prior hours, and weights recent 14-day presence higher.",
+            "Added Consistent (2+ wks) vs All 30d toggle and Avg / Wk, Pool, Volume, and Tier Priority heatmap modes plus per-model occurrences/week and average session duration in the inspector."
+          ]
+        },
+        {
+          "category": "Additional Sortings in Home & Local Media Vault",
+          "items": [
+            "Home Page: Added Offline Longest and Newly Added sort options.",
+            "Vault Model Directory: Added DVR sort prioritizing actively recording and Auto-DVR models (model override or playlist inheritance).",
+            "Vault In-Model Tabs: Added per-tab sorting for Recordings & Clips (Newest, Oldest, Longest, Shortest, Largest, Smallest, Most Chapters, Unbacked First), External VOD (Recently Added, Source Type, Most Chapters, A-Z), and Snapshots (Pinned & Starred First, Newest, Oldest)."
+          ]
+        }
+      ]
+    },
+    {
       "displayVersion": "v4.07",
       "semver": "4.0.7",
       "date": "2026-12-04",

@@ -22,6 +22,7 @@ import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
 import {
   computeWatchlistScheduleMatrix,
+  ScheduleConsistencyMode,
   ScheduleMatrixCell,
 } from '../../utils/activityStats';
 import { ModelAvatar } from '../common/ModelAvatar';
@@ -32,7 +33,7 @@ interface ScheduleMatrixModalProps {
   onSelectModel?: (modelId: string) => void;
 }
 
-type MetricMode = 'density' | 'volume';
+type MetricMode = 'avg_concurrent' | 'density' | 'volume' | 'tier_weighted';
 type TimeFilter = 'all' | 'night' | 'morning' | 'afternoon' | 'prime';
 
 const TIME_FILTER_CONFIGS: Record<
@@ -84,7 +85,9 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
 }) => {
   const { data, liveRoomsByUsername } = useAppStore();
   const [selectedTierId, setSelectedTierId] = useState<string>('all');
-  const [metricMode, setMetricMode] = useState<MetricMode>('density');
+  const [consistencyMode, setConsistencyMode] =
+    useState<ScheduleConsistencyMode>('consistent');
+  const [metricMode, setMetricMode] = useState<MetricMode>('avg_concurrent');
   const [timeFilter, setTimeFilter] = useState<TimeFilter>('all');
   const [inspectorSearch, setInspectorSearch] = useState<string>('');
   const [selectedCellCoord, setSelectedCellCoord] = useState<{
@@ -108,25 +111,20 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
   const matrixResult = useMemo(() => {
     return computeWatchlistScheduleMatrix(data.models, {
       tierId: selectedTierId,
+      tiers: data.tiers,
+      consistencyMode,
       now,
     });
-  }, [data.models, selectedTierId, now]);
+  }, [data.models, data.tiers, selectedTierId, consistencyMode, now]);
 
-  // Default selected cell to peak hour on initial open
+  // Default selected cell to current local day & hour on open / filter change
   useEffect(() => {
     if (!open) return;
-    if (matrixResult.peakWindow && matrixResult.peakWindow.modelCount > 0) {
-      setSelectedCellCoord({
-        dayIndex: matrixResult.peakWindow.dayIndex,
-        hour: matrixResult.peakWindow.startHour,
-      });
-    } else {
-      const curDay = (now.getDay() + 6) % 7;
-      setSelectedCellCoord({
-        dayIndex: curDay,
-        hour: now.getHours(),
-      });
-    }
+    const currentNow = new Date();
+    setSelectedCellCoord({
+      dayIndex: (currentNow.getDay() + 6) % 7,
+      hour: currentNow.getHours(),
+    });
   }, [open, selectedTierId]);
 
   // Keyboard navigation: Escape to close, Arrows to navigate cells, P for peak, T for today/now
@@ -240,15 +238,24 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
     }
   };
 
-  // Filtered inspector models
-  const inspectorModels = (selectedCell?.models || []).filter((item) => {
-    if (!inspectorSearch.trim()) return true;
-    const q = inspectorSearch.toLowerCase();
-    return (
-      item.username.toLowerCase().includes(q) ||
-      item.displayName.toLowerCase().includes(q)
-    );
-  });
+  // Filtered inspector models (live models first, then schedule reliability & duration)
+  const inspectorModels = (selectedCell?.models || [])
+    .filter((item) => {
+      if (!inspectorSearch.trim()) return true;
+      const q = inspectorSearch.toLowerCase();
+      return (
+        item.username.toLowerCase().includes(q) ||
+        item.displayName.toLowerCase().includes(q)
+      );
+    })
+    .sort((a, b) => {
+      const aLive = liveRoomsByUsername[a.username.toLowerCase()] ? 1 : 0;
+      const bLive = liveRoomsByUsername[b.username.toLowerCase()] ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+      if (b.occurrences30d !== a.occurrences30d) return b.occurrences30d - a.occurrences30d;
+      if (b.recencyScore !== a.recencyScore) return b.recencyScore - a.recencyScore;
+      return b.minutes - a.minutes;
+    });
 
   return (
     <div
@@ -353,7 +360,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                   : 'Accumulating'}
               </div>
               <div className="text-[10px] text-amber-400 font-medium">
-                {matrixResult.peakWindow.modelCount} concurrent models ({matrixResult.peakWindow.totalHours}h)
+                ~{matrixResult.peakWindow.avgConcurrent} avg / wk ({matrixResult.peakWindow.modelCount} pool • {matrixResult.peakWindow.totalHours}h)
               </div>
             </div>
             <span className="text-[10px] text-slate-500 group-hover:text-slate-300 transition-colors font-mono hidden sm:inline">
@@ -372,7 +379,10 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                 <span>Expected Right Now</span>
               </div>
               <div className="text-sm font-bold text-white font-mono mt-0.5 group-hover:text-emerald-200 transition-colors">
-                {matrixResult.currentSlot.activeModelCount} models
+                {matrixResult.currentSlot.avgConcurrent} avg{' '}
+                <span className="text-xs text-slate-400 font-normal">
+                  ({matrixResult.currentSlot.activeModelCount} pool)
+                </span>
               </div>
               <div className="text-[10px] text-emerald-400 font-medium truncate">
                 {curHour}:00 slot • {matrixResult.upcoming2Hours.expectedModelCount} more in next 2h
@@ -499,23 +509,66 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
               })}
             </div>
 
-            {/* Metric Mode (Density vs Volume) */}
+            {/* Consistency Mode Switcher */}
             <div className="flex items-center p-0.5 rounded-xl liquid-segmented text-xs">
               <button
                 type="button"
-                onClick={() => setMetricMode('density')}
+                onClick={() => setConsistencyMode('consistent')}
+                title="Require 2+ distinct weekday appearances in 30d (or 45m+ within 14d), filtering out stray/logoff tails"
+                className={`px-2.5 py-1 rounded-lg font-medium transition-all ${
+                  consistencyMode === 'consistent'
+                    ? 'bg-cyan-500/25 text-cyan-200 font-semibold shadow-sm border border-cyan-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Consistent (2+ wks)
+              </button>
+              <button
+                type="button"
+                onClick={() => setConsistencyMode('all')}
+                title="Include all models seen even once in the last 30 days"
+                className={`px-2.5 py-1 rounded-lg font-medium transition-all ${
+                  consistencyMode === 'all'
+                    ? 'bg-amber-500/25 text-amber-200 font-semibold shadow-sm border border-amber-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                All 30d
+              </button>
+            </div>
+
+            {/* Metric Mode (Avg Concurrent vs Pool Density vs Volume vs Tier Priority) */}
+            <div className="flex items-center p-0.5 rounded-xl liquid-segmented text-xs">
+              <button
+                type="button"
+                onClick={() => setMetricMode('avg_concurrent')}
+                title="Expected weekly concurrent models (occurrences ÷ 4 or 5 weekdays in 30d)"
                 className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-all ${
-                  metricMode === 'density'
+                  metricMode === 'avg_concurrent'
                     ? 'bg-emerald-500/30 text-emerald-200 font-semibold shadow-sm border border-emerald-400/40'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <Users className="w-3 h-3 text-emerald-400" />
-                <span>Density</span>
+                <span>Avg / Wk</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMetricMode('density')}
+                title="Unique model pool active in this slot"
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-all ${
+                  metricMode === 'density'
+                    ? 'bg-teal-500/30 text-teal-200 font-semibold shadow-sm border border-teal-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Users className="w-3 h-3 text-teal-400" />
+                <span>Pool</span>
               </button>
               <button
                 type="button"
                 onClick={() => setMetricMode('volume')}
+                title="Total broadcast hours over 30 days"
                 className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-all ${
                   metricMode === 'volume'
                     ? 'bg-purple-500/30 text-purple-200 font-semibold shadow-sm border border-purple-400/40'
@@ -524,6 +577,19 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
               >
                 <Activity className="w-3 h-3 text-purple-400" />
                 <span>Volume</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMetricMode('tier_weighted')}
+                title="Tier-weighted weekly concurrency favoring your top playlists"
+                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-all ${
+                  metricMode === 'tier_weighted'
+                    ? 'bg-amber-500/30 text-amber-200 font-semibold shadow-sm border border-amber-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Flame className="w-3 h-3 text-amber-400" />
+                <span>Tier</span>
               </button>
             </div>
           </div>
@@ -623,14 +689,29 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                         let bgStyle = 'bg-white/[0.02] border-white/[0.04] text-slate-600';
                         let displayVal = '';
 
-                        if (metricMode === 'density') {
-                          const count = cell.activeModelCount;
-                          if (count > 0) {
-                            displayVal = String(count);
-                            const ratio =
-                              matrixResult.maxModelCount > 0
-                                ? count / matrixResult.maxModelCount
-                                : 0;
+                        if (metricMode === 'avg_concurrent' || metricMode === 'density' || metricMode === 'tier_weighted') {
+                          const metricVal =
+                            metricMode === 'avg_concurrent'
+                              ? cell.avgConcurrent
+                              : metricMode === 'tier_weighted'
+                                ? cell.tierWeightedScore
+                                : cell.activeModelCount;
+                          const maxMetric =
+                            metricMode === 'avg_concurrent'
+                              ? matrixResult.maxAvgConcurrent
+                              : metricMode === 'tier_weighted'
+                                ? matrixResult.maxTierWeightedScore
+                                : matrixResult.maxModelCount;
+                          if (metricVal > 0) {
+                            displayVal =
+                              metricMode === 'density'
+                                ? String(metricVal)
+                                : metricVal >= 10 && visibleHours.length > 12
+                                  ? String(Math.round(metricVal))
+                                  : metricVal < 1
+                                    ? metricVal.toFixed(1).replace(/^0/, '')
+                                    : String(metricVal);
+                            const ratio = maxMetric > 0 ? metricVal / maxMetric : 0;
                             if (ratio >= 0.8) {
                               bgStyle =
                                 'bg-gradient-to-br from-emerald-400 to-teal-400 border-white/60 text-slate-950 font-black shadow-[0_0_12px_rgba(52,211,153,0.45)]';
@@ -695,7 +776,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                             }
                             title={`${cell.dayName} ${cell.timeWindowLabel} (${formatHour12(
                               cell.hour
-                            )}): ${cell.activeModelCount} models, ${cell.totalHours}h volume`}
+                            )}): ~${cell.avgConcurrent} avg/wk · ${cell.activeModelCount} ${consistencyMode === 'consistent' ? 'consistent' : 'active'} (${cell.totalPoolCount} in 30d pool, ${cell.totalHours}h)`}
                             className={`h-9 sm:h-10 rounded-lg border flex items-center justify-center font-mono text-[11px] overflow-hidden min-w-0 transition-all relative group cursor-pointer ${bgStyle} ${
                               isSelected
                                 ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0B0D14] scale-105 z-20 shadow-xl'
@@ -738,22 +819,22 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                     <span className="w-4 h-4 rounded bg-white/[0.03] border border-white/10" />
                     <span
                       className={`w-4 h-4 rounded ${
-                        metricMode === 'density' ? 'bg-indigo-950/70 border border-indigo-500/30' : 'bg-purple-950/70 border border-purple-500/30'
+                        metricMode !== 'volume' ? 'bg-indigo-950/70 border border-indigo-500/30' : 'bg-purple-950/70 border border-purple-500/30'
                       }`}
                     />
                     <span
                       className={`w-4 h-4 rounded ${
-                        metricMode === 'density' ? 'bg-indigo-600/40 border border-indigo-400/40' : 'bg-purple-600/40 border border-purple-400/40'
+                        metricMode !== 'volume' ? 'bg-indigo-600/40 border border-indigo-400/40' : 'bg-purple-600/40 border border-purple-400/40'
                       }`}
                     />
                     <span
                       className={`w-4 h-4 rounded ${
-                        metricMode === 'density' ? 'bg-teal-500/50 border border-teal-400/50' : 'bg-fuchsia-500/50 border border-fuchsia-400/50'
+                        metricMode !== 'volume' ? 'bg-teal-500/50 border border-teal-400/50' : 'bg-fuchsia-500/50 border border-fuchsia-400/50'
                       }`}
                     />
                     <span
                       className={`w-4 h-4 rounded ${
-                        metricMode === 'density' ? 'bg-emerald-400' : 'bg-purple-400'
+                        metricMode !== 'volume' ? 'bg-emerald-400' : 'bg-purple-400'
                       }`}
                     />
                     <span className="text-slate-300 font-semibold">Peak</span>
@@ -807,11 +888,18 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                     <div className="flex items-center gap-1.5">
                       <Users className="w-3.5 h-3.5 text-indigo-400" />
                       <span className="font-bold text-white">
-                        {selectedCell.activeModelCount} active model(s)
+                        ~{selectedCell.avgConcurrent} avg/wk
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        ({selectedCell.activeModelCount}
+                        {consistencyMode === 'consistent' &&
+                        selectedCell.totalPoolCount > selectedCell.activeModelCount
+                          ? ` consistent / ${selectedCell.totalPoolCount} total`
+                          : ' in pool'})
                       </span>
                     </div>
                     <div className="font-mono text-emerald-400 font-medium">
-                      {selectedCell.totalHours}h cumulative broadcast
+                      {selectedCell.totalHours}h total
                     </div>
                   </div>
 
@@ -880,8 +968,15 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                                   </span>
                                 )}
                                 <span className="text-slate-400">•</span>
+                                <span
+                                  className="font-mono text-[10px] text-cyan-300 font-semibold"
+                                  title={`${item.occurrences30d} of ${item.weeksInWindow} ${selectedCell.dayName}s in 30d · avg ${item.avgMinutesPerAppearance}m/session`}
+                                >
+                                  {item.occurrences30d}/{item.weeksInWindow} wks
+                                </span>
+                                <span className="text-slate-500">·</span>
                                 <span className="font-mono text-[10px] text-emerald-400 font-medium">
-                                  {item.hours}h ({item.minutes}m)
+                                  ~{item.avgMinutesPerAppearance}m ({item.hours}h)
                                 </span>
                               </div>
                             </div>

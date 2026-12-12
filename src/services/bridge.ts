@@ -28,6 +28,7 @@ import {
   VaultOverviewData,
   VaultRecordingItem,
 } from '../types/models';
+import { DEFAULT_STRIKE_PRESETS } from '../utils/strikes';
 
 const LOCAL_STORAGE_KEY = 'watchpulse_fallback_v1';
 const LEGACY_LOCAL_STORAGE_KEY = 'modelsort_studio_fallback_v1';
@@ -148,12 +149,15 @@ export function createDefaultAppData(): AppData {
     trashedModels: [],
     settings: {
       confirmDelete: true,
-      deckSourceFilter: 'inbox',
+      deckSourceFilter: '__due__',
+      triageDefaultMigrated: true,
       showKeyboardHints: true,
       defaultReviewCadenceDays: 14,
       reviewSpreadDays: 7,
       staleOfflineDays: 30,
       trashRetentionDays: 45,
+      defaultPromoThreshold: 3,
+      defaultDemoThreshold: 3,
       autoDropOfflineStreams: false,
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
@@ -161,6 +165,10 @@ export function createDefaultAppData(): AppData {
       tray: { ...DEFAULT_TRAY_SETTINGS },
       dvr: { ...DEFAULT_DVR_SETTINGS },
       snapshots: { ...DEFAULT_SNAPSHOT_SETTINGS, targetTierIds: [] },
+      strikePresets: {
+        positive: [...DEFAULT_STRIKE_PRESETS.positive],
+        negative: [...DEFAULT_STRIKE_PRESETS.negative],
+      },
     },
   };
 }
@@ -814,6 +822,62 @@ export const desktopBridge = {
       return window.electronAPI.revealExternalFile(filePath);
     }
     return false;
+  },
+
+  async exportVodChaptersJson(params: {
+    defaultFileName: string;
+    jsonText: string;
+  }): Promise<{ canceled: boolean; filePath?: string; error?: string }> {
+    if (window.electronAPI?.exportVodChaptersJson) {
+      return window.electronAPI.exportVodChaptersJson(params);
+    }
+    try {
+      const blob = new Blob([params.jsonText], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = params.defaultFileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      return { canceled: false, filePath: params.defaultFileName };
+    } catch (err) {
+      return { canceled: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  },
+
+  async pickChapterDatafile(): Promise<{
+    canceled: boolean;
+    fileName?: string;
+    content?: string;
+    error?: string;
+  }> {
+    if (window.electronAPI?.pickChapterDatafile) {
+      return window.electronAPI.pickChapterDatafile();
+    }
+    return new Promise((resolve) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.json,application/json';
+      input.onchange = () => {
+        const file = input.files?.[0];
+        if (!file) {
+          resolve({ canceled: true });
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () =>
+          resolve({
+            canceled: false,
+            fileName: file.name,
+            content: typeof reader.result === 'string' ? reader.result : '',
+          });
+        reader.onerror = () => resolve({ canceled: false, error: 'Failed to read file.' });
+        reader.readAsText(file);
+      };
+      input.click();
+    });
   },
 
   onDvrStatusChanged(callback: (status: DvrStatusSnapshot) => void): (() => void) {

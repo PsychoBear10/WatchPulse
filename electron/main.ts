@@ -14,11 +14,13 @@ import {
 import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DvrManager } from './dvrManager';
 import { detectFfmpeg } from './ffmpegUtils';
+import { liveHlsRelay } from './liveHlsRelay';
 import { SnapshotManager } from './snapshotManager';
 import { JsonStorageService } from './storage';
 import { TrayManager } from './trayManager';
@@ -168,7 +170,51 @@ if (process.platform === 'win32') {
 // Allow unmuted Stage HLS/embed playback triggered asynchronously after IPC stream resolution.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
-const STARTED_IN_TRAY = process.argv.includes('--tray-boot');
+let startedSilentlyInTray = false;
+
+function computeStartedSilentlyInTray(initialData: AppData | null): boolean {
+  const argvLower = process.argv.map((arg) => arg.toLowerCase());
+  if (
+    argvLower.some(
+      (arg) =>
+        arg === '--tray-boot' ||
+        arg === '--hidden' ||
+        arg === '--startup' ||
+        arg === '--minimized'
+    )
+  ) {
+    return true;
+  }
+
+  const trayCfg = initialData?.settings?.tray;
+  const wantsSilentBoot = Boolean(trayCfg?.launchOnStartup && trayCfg?.startMinimizedInTray);
+  if (!wantsSilentBoot) {
+    return false;
+  }
+
+  try {
+    const exePath = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
+    const loginDefault = app.getLoginItemSettings();
+    const loginTrayArgs = app.getLoginItemSettings({ path: exePath, args: ['--tray-boot'] });
+    if (
+      loginDefault.wasOpenedAsHidden ||
+      loginTrayArgs.wasOpenedAsHidden ||
+      loginDefault.wasOpenedAtLogin ||
+      loginTrayArgs.wasOpenedAtLogin
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore unsupported platform login-item queries
+  }
+
+  // Fallback for Windows Run/Startup-folder entries launched right after OS boot without --tray-boot
+  if (process.platform === 'win32' && os.uptime() < 120 && !argvLower.includes('--show-window')) {
+    return true;
+  }
+
+  return false;
+}
 
 function isSafeExternalUrl(rawUrl: string): boolean {
   try {
@@ -589,6 +635,7 @@ function createWindow(): void {
     backgroundColor: '#090B10',
     frame: false,
     show: false,
+    skipTaskbar: startedSilentlyInTray,
     icon: getBuildIconPath(),
     autoHideMenuBar: true,
     webPreferences: {
@@ -633,7 +680,7 @@ function createWindow(): void {
   }
 
   mainWindow.once('ready-to-show', () => {
-    if (STARTED_IN_TRAY && trayManager) {
+    if (startedSilentlyInTray && trayManager) {
       trayManager.hideToTray();
       return;
     }
@@ -2078,6 +2125,73 @@ function registerIpcHandlers(): void {
     shell.showItemInFolder(resolved);
     return true;
   });
+
+  ipcMain.handle(
+    'vod:exportChaptersJson',
+    async (
+      _event,
+      params: { defaultFileName: string; jsonText: string }
+    ) => {
+      try {
+        const win = mainWindow ?? BrowserWindow.getFocusedWindow();
+        const safeBase =
+          String(params.defaultFileName || 'chapters.chapters.json')
+            .replace(/[<>:"/\\|?*]+/g, '_')
+            .trim() || 'chapters.chapters.json';
+        const opts: Electron.SaveDialogOptions = {
+          title: 'Save VOD Chapter Datafile',
+          defaultPath: path.join(app.getPath('documents'), safeBase),
+          filters: [{ name: 'WatchPulse Chapter Datafile', extensions: ['json'] }],
+        };
+        const result = win
+          ? await dialog.showSaveDialog(win, opts)
+          : await dialog.showSaveDialog(opts);
+        if (result.canceled || !result.filePath) {
+          return { canceled: true };
+        }
+        await fs.writeFile(result.filePath, String(params.jsonText || '{}'), 'utf8');
+        return { canceled: false, filePath: result.filePath };
+      } catch (err) {
+        return {
+          canceled: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+  );
+
+  ipcMain.handle('vod:pickChapterDatafile', async () => {
+    try {
+      const win = mainWindow ?? BrowserWindow.getFocusedWindow();
+      const opts: Electron.OpenDialogOptions = {
+        title: 'Link Chapter Datafile (.chapters.json or .meta.json)',
+        properties: ['openFile'],
+        filters: [{ name: 'Chapter Datafiles', extensions: ['json'] }],
+      };
+      const result = win
+        ? await dialog.showOpenDialog(win, opts)
+        : await dialog.showOpenDialog(opts);
+      if (result.canceled || result.filePaths.length === 0) {
+        return { canceled: true };
+      }
+      const pickedPath = result.filePaths[0];
+      const st = await fs.stat(pickedPath);
+      if (st.size > 5 * 1024 * 1024) {
+        return { canceled: false, error: 'Chapter datafile exceeds 5 MB limit.' };
+      }
+      const content = await fs.readFile(pickedPath, 'utf8');
+      return {
+        canceled: false,
+        fileName: path.basename(pickedPath),
+        content,
+      };
+    } catch (err) {
+      return {
+        canceled: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
 }
 
 app.on('web-contents-created', (_event, contents) => {
@@ -2113,6 +2227,7 @@ if (!gotSingleInstanceLock) {
     registerMediaProtocol();
     registerIpcHandlers();
     const initialData = storageService ? await storageService.load() : null;
+    startedSilentlyInTray = computeStartedSilentlyInTray(initialData);
     if (initialData) {
       await initBackgroundManagers(initialData);
     }
@@ -2139,11 +2254,13 @@ app.on('before-quit', (event) => {
     isFinalizingQuit = true;
     trayManager?.setQuitting(true);
     void dvrManager.stopAllAndFinalize(15_000).finally(() => {
+      liveHlsRelay.dispose();
       trayManager?.destroy();
       app.quit();
     });
     return;
   }
+  liveHlsRelay.dispose();
   trayManager?.setQuitting(true);
   trayManager?.destroy();
 });

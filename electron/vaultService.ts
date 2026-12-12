@@ -27,6 +27,11 @@ import {
   normalizeMegaEmbedUrlMain,
   resolveExternalVodStream,
 } from './vodResolver';
+import {
+  isSystemOrHiddenVaultDir,
+  sanitizeVaultSegment,
+} from './snapshotRetention';
+export { sanitizeVaultSegment };
 
 export const STORYBOARD_FORMAT_VERSION = 2;
 
@@ -132,15 +137,6 @@ export function resolveVaultRoot(configuredFolder?: string): string {
   return path.resolve(trimmed || getDefaultVaultFolder());
 }
 
-export function sanitizeVaultSegment(username: string): string {
-  const clean = String(username || '')
-    .trim()
-    .toLowerCase()
-    .replace(/^@+/, '')
-    .replace(/[^a-z0-9._-]/g, '_');
-  return clean || 'unknown_model';
-}
-
 export function buildVaultMediaUrl(filePath: string): string {
   return `local-media://vault?path=${encodeURIComponent(path.resolve(filePath))}`;
 }
@@ -193,47 +189,74 @@ export function getModelVaultDirs(vaultRoot: string, username: string) {
   };
 }
 
+async function runBoundedPool<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, idx: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+
+  const runWorker = async () => {
+    while (nextIdx < items.length) {
+      const idx = nextIdx++;
+      results[idx] = await worker(items[idx], idx);
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
+const inFlightVaultScans = new Map<string, Promise<VaultOverviewData>>();
+
+async function sumDirectoryBytes(dir: string, depth = 0): Promise<number> {
+  if (depth > 5) return 0;
+  let entries: fsSync.Dirent[] = [];
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const sizes = await runBoundedPool(entries, 12, async (entry) => {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      return sumDirectoryBytes(fullPath, depth + 1);
+    }
+    if (entry.isFile()) {
+      try {
+        const st = await fs.stat(fullPath);
+        return st.size;
+      } catch {
+        return 0;
+      }
+    }
+    return 0;
+  });
+  let total = 0;
+  for (const s of sizes) total += s;
+  return total;
+}
+
 export async function getVaultDiskStats(
   vaultRoot: string
 ): Promise<{ vaultBytesUsed: number; freeDiskBytes: number; totalDiskBytes: number }> {
   await fs.mkdir(vaultRoot, { recursive: true });
 
+  const [statFsResult, vaultBytesUsed] = await Promise.all([
+    fs.statfs(vaultRoot).catch(() => null),
+    sumDirectoryBytes(vaultRoot, 0),
+  ]);
+
   let freeDiskBytes = 0;
   let totalDiskBytes = 0;
-  try {
-    const statFs = await fs.statfs(vaultRoot);
-    const bsize = Number(statFs.bsize);
-    freeDiskBytes = Number(statFs.bavail) * bsize;
-    totalDiskBytes = Number(statFs.blocks) * bsize;
-  } catch {
-    freeDiskBytes = 0;
-    totalDiskBytes = 0;
+  if (statFsResult) {
+    const bsize = Number(statFsResult.bsize);
+    freeDiskBytes = Number(statFsResult.bavail) * bsize;
+    totalDiskBytes = Number(statFsResult.blocks) * bsize;
   }
-
-  let vaultBytesUsed = 0;
-  const walk = async (dir: string, depth = 0): Promise<void> => {
-    if (depth > 5) return;
-    let entries: fsSync.Dirent[] = [];
-    try {
-      entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walk(fullPath, depth + 1);
-      } else if (entry.isFile()) {
-        try {
-          const st = await fs.stat(fullPath);
-          vaultBytesUsed += st.size;
-        } catch {
-          // ignore race condition
-        }
-      }
-    }
-  };
-  await walk(vaultRoot, 0);
 
   return { vaultBytesUsed, freeDiskBytes, totalDiskBytes };
 }
@@ -330,136 +353,242 @@ export async function listVaultOverview(
   primaryThumbnailByUsername: Map<string, string>,
   filterUsername?: string
 ): Promise<VaultOverviewData> {
-  const { vaultBytesUsed, freeDiskBytes, totalDiskBytes } =
-    await getVaultDiskStats(vaultRoot);
-  const recordings: VaultRecordingItem[] = [];
-  const snapshots: VaultSnapshotItem[] = [];
-
-  let userFolders: fsSync.Dirent[] = [];
-  try {
-    userFolders = await fs.readdir(vaultRoot, { withFileTypes: true });
-  } catch {
-    userFolders = [];
+  const coalescedKey = `${path.resolve(vaultRoot)}::${filterUsername ? sanitizeVaultSegment(filterUsername) : '*'}`;
+  const existingScan = inFlightVaultScans.get(coalescedKey);
+  if (existingScan) {
+    return existingScan;
   }
 
-  const targetSafe = filterUsername ? sanitizeVaultSegment(filterUsername) : null;
+  const runScan = async (): Promise<VaultOverviewData> => {
+    await fs.mkdir(vaultRoot, { recursive: true });
 
-  for (const folder of userFolders) {
-    if (!folder.isDirectory()) continue;
-    if (folder.name.startsWith('_') || folder.name.startsWith('.')) continue;
-    if (targetSafe && folder.name !== targetSafe) continue;
+    const [statFsResult, rootEntries] = await Promise.all([
+      fs.statfs(vaultRoot).catch(() => null),
+      fs.readdir(vaultRoot, { withFileTypes: true }).catch(() => [] as fsSync.Dirent[]),
+    ]);
 
-    const username = folder.name;
-    const dirs = getModelVaultDirs(vaultRoot, username);
+    let freeDiskBytes = 0;
+    let totalDiskBytes = 0;
+    if (statFsResult) {
+      const bsize = Number(statFsResult.bsize);
+      freeDiskBytes = Number(statFsResult.bavail) * bsize;
+      totalDiskBytes = Number(statFsResult.blocks) * bsize;
+    }
 
-    const scanVideos = async (dir: string, defaultClip: boolean) => {
-      let files: fsSync.Dirent[] = [];
-      try {
-        files = await fs.readdir(dir, { withFileTypes: true });
-      } catch {
-        return;
+    const recordings: VaultRecordingItem[] = [];
+    const snapshots: VaultSnapshotItem[] = [];
+    const targetSafe = filterUsername ? sanitizeVaultSegment(filterUsername) : null;
+
+    const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.webm']);
+    const SNAP_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp']);
+
+    const folderByteTotals = await runBoundedPool(rootEntries, 10, async (entry) => {
+      const entryPath = path.join(vaultRoot, entry.name);
+      if (entry.isFile()) {
+        const st = await fs.stat(entryPath).catch(() => null);
+        return st ? st.size : 0;
       }
-      for (const file of files) {
-        if (!file.isFile()) continue;
-        const ext = path.extname(file.name).toLowerCase();
-        if (ext !== '.mp4' && ext !== '.mkv' && ext !== '.webm') continue;
+      if (!entry.isDirectory()) return 0;
 
-        const fullPath = path.join(dir, file.name);
-        let st: fsSync.Stats;
-        try {
-          st = await fs.stat(fullPath);
-        } catch {
-          continue;
+      // Skip indexing internal dot folders (.staging, .storyboards) and Windows OS system folders,
+      // while NEVER skipping underscore-prefixed model usernames (e.g. `_username`).
+      if (isSystemOrHiddenVaultDir(entry.name)) {
+        return targetSafe ? 0 : sumDirectoryBytes(entryPath, 1);
+      }
+
+      const safeFolderName = sanitizeVaultSegment(entry.name);
+      if (targetSafe && safeFolderName !== targetSafe && entry.name.toLowerCase() !== targetSafe) {
+        return 0;
+      }
+
+      const username = safeFolderName;
+      const baseDir = entryPath;
+      const recordingsDir = path.join(baseDir, 'recordings');
+      const clipsDir = path.join(baseDir, 'clips');
+      const snapshotsDir = path.join(baseDir, 'snapshots');
+      const stagingDir = path.join(baseDir, '.staging');
+      const storyboardsDir = path.join(baseDir, '.storyboards');
+
+      const [baseEntries, recEntries, clipEntries, snapEntries, storyboardEntries, stagingBytes] =
+        await Promise.all([
+          fs.readdir(baseDir, { withFileTypes: true }).catch(() => [] as fsSync.Dirent[]),
+          fs.readdir(recordingsDir, { withFileTypes: true }).catch(() => [] as fsSync.Dirent[]),
+          fs.readdir(clipsDir, { withFileTypes: true }).catch(() => [] as fsSync.Dirent[]),
+          fs.readdir(snapshotsDir, { withFileTypes: true }).catch(() => [] as fsSync.Dirent[]),
+          fs.readdir(storyboardsDir, { withFileTypes: true }).catch(() => [] as fsSync.Dirent[]),
+          targetSafe ? Promise.resolve(0) : sumDirectoryBytes(stagingDir, 2),
+        ]);
+
+      const storyboardSet = new Set(storyboardEntries.map((f) => f.name));
+      let modelBytes = stagingBytes;
+
+      // Measure storyboard & sidecar/misc files without separate walk
+      const extraStatTargets: string[] = [];
+      for (const f of storyboardEntries) {
+        if (f.isFile()) extraStatTargets.push(path.join(storyboardsDir, f.name));
+      }
+      const looseSnapCandidates: fsSync.Dirent[] = [];
+      for (const f of baseEntries) {
+        if (f.isFile()) {
+          const ext = path.extname(f.name).toLowerCase();
+          if (SNAP_EXTS.has(ext) && !f.name.endsWith('.strip.jpg')) {
+            looseSnapCandidates.push(f);
+          } else {
+            extraStatTargets.push(path.join(baseDir, f.name));
+          }
+        } else if (
+          f.isDirectory() &&
+          !['recordings', 'clips', 'snapshots', '.staging', '.storyboards'].includes(f.name)
+        ) {
+          modelBytes += await sumDirectoryBytes(path.join(baseDir, f.name), 2);
         }
-        const meta = await readSidecarMeta<RecordingSidecarMeta>(fullPath);
-        const storyboardPath = meta?.storyboardFileName
-          ? path.join(dirs.storyboardsDir, meta.storyboardFileName)
-          : undefined;
-        const storyboardUrl =
-          storyboardPath && fsSync.existsSync(storyboardPath)
-            ? buildVaultMediaUrl(storyboardPath)
-            : undefined;
+      }
 
-        recordings.push({
-          id: meta?.id || `rec_${crypto.createHash('md5').update(fullPath).digest('hex').slice(0, 12)}`,
-          username,
-          fileName: file.name,
-          filePath: fullPath,
-          mediaUrl: buildVaultMediaUrl(fullPath),
-          createdAt: meta?.createdAt || st.birthtime.toISOString(),
-          durationSec: meta?.durationSec ?? 0,
-          sizeBytes: meta?.sizeBytes ?? st.size,
-          width: meta?.width,
-          height: meta?.height,
-          hasAudio: meta?.hasAudio ?? true,
-          isClip: meta?.isClip ?? defaultClip,
-          isRecovered: meta?.isRecovered ?? file.name.includes('_recovered'),
-          isStarred: Boolean(meta?.isStarred),
-          backedUpToCloud: Boolean(meta?.backedUpToCloud),
-          backedUpUrl: meta?.backedUpUrl,
-          backedUpAt: meta?.backedUpAt,
-          storyboardUrl,
-          markers: Array.isArray(meta?.markers) ? meta!.markers : [],
-          viewerPeak: meta?.viewerPeak,
-          viewerTimeline: meta?.viewerTimeline,
-          sourceShowType: meta?.sourceShowType,
+      const scanVideoGroup = async (dir: string, entries: fsSync.Dirent[], defaultClip: boolean) => {
+        const videoFiles: fsSync.Dirent[] = [];
+        for (const file of entries) {
+          if (!file.isFile()) continue;
+          const fullPath = path.join(dir, file.name);
+          const ext = path.extname(file.name).toLowerCase();
+          if (VIDEO_EXTS.has(ext)) {
+            videoFiles.push(file);
+          } else {
+            extraStatTargets.push(fullPath);
+          }
+        }
+
+        await runBoundedPool(videoFiles, 12, async (file) => {
+          const fullPath = path.join(dir, file.name);
+          const [st, meta] = await Promise.all([
+            fs.stat(fullPath).catch(() => null),
+            readSidecarMeta<RecordingSidecarMeta>(fullPath),
+          ]);
+          if (!st) return;
+          modelBytes += st.size;
+
+          const storyboardUrl =
+            meta?.storyboardFileName && storyboardSet.has(meta.storyboardFileName)
+              ? buildVaultMediaUrl(path.join(storyboardsDir, meta.storyboardFileName))
+              : undefined;
+
+          recordings.push({
+            id:
+              meta?.id ||
+              `rec_${crypto.createHash('md5').update(fullPath).digest('hex').slice(0, 12)}`,
+            username,
+            fileName: file.name,
+            filePath: fullPath,
+            mediaUrl: buildVaultMediaUrl(fullPath),
+            createdAt: meta?.createdAt || st.birthtime.toISOString(),
+            durationSec: meta?.durationSec ?? 0,
+            sizeBytes: meta?.sizeBytes ?? st.size,
+            width: meta?.width,
+            height: meta?.height,
+            hasAudio: meta?.hasAudio ?? true,
+            isClip: meta?.isClip ?? defaultClip,
+            isRecovered: meta?.isRecovered ?? file.name.includes('_recovered'),
+            isStarred: Boolean(meta?.isStarred),
+            backedUpToCloud: Boolean(meta?.backedUpToCloud),
+            backedUpUrl: meta?.backedUpUrl,
+            backedUpAt: meta?.backedUpAt,
+            storyboardUrl,
+            markers: Array.isArray(meta?.markers) ? meta!.markers : [],
+            viewerPeak: meta?.viewerPeak,
+            viewerTimeline: meta?.viewerTimeline,
+            sourceShowType: meta?.sourceShowType,
+          });
         });
+      };
+
+      const scanSnapshotGroup = async (dir: string, entries: fsSync.Dirent[]) => {
+        const snapFiles: fsSync.Dirent[] = [];
+        for (const file of entries) {
+          if (!file.isFile()) continue;
+          const fullPath = path.join(dir, file.name);
+          const ext = path.extname(file.name).toLowerCase();
+          if (SNAP_EXTS.has(ext) && !file.name.endsWith('.strip.jpg')) {
+            snapFiles.push(file);
+          } else {
+            extraStatTargets.push(fullPath);
+          }
+        }
+
+        const currentPrimary =
+          primaryThumbnailByUsername.get(username) ||
+          primaryThumbnailByUsername.get(entry.name.toLowerCase()) ||
+          primaryThumbnailByUsername.get(entry.name) ||
+          '';
+
+        await runBoundedPool(snapFiles, 12, async (file) => {
+          const fullPath = path.join(dir, file.name);
+          const [st, meta] = await Promise.all([
+            fs.stat(fullPath).catch(() => null),
+            readSidecarMeta<SnapshotSidecarMeta>(fullPath),
+          ]);
+          if (!st) return;
+          modelBytes += st.size;
+          const mediaUrl = buildVaultMediaUrl(fullPath);
+
+          snapshots.push({
+            id:
+              meta?.id ||
+              `snap_${crypto.createHash('md5').update(fullPath).digest('hex').slice(0, 12)}`,
+            username,
+            fileName: file.name,
+            filePath: fullPath,
+            mediaUrl,
+            createdAt: meta?.createdAt || st.birthtime.toISOString(),
+            sizeBytes: st.size,
+            isStarred: Boolean(meta?.isStarred),
+            isPrimary: matchesVaultMediaPath(currentPrimary, fullPath, mediaUrl),
+            source: meta?.source || 'auto',
+          });
+        });
+      };
+
+      await Promise.all([
+        scanVideoGroup(recordingsDir, recEntries, false),
+        scanVideoGroup(clipsDir, clipEntries, true),
+        scanSnapshotGroup(snapshotsDir, snapEntries),
+        looseSnapCandidates.length > 0
+          ? scanSnapshotGroup(baseDir, looseSnapCandidates)
+          : Promise.resolve(),
+      ]);
+
+      if (!targetSafe && extraStatTargets.length > 0) {
+        const extraSizes = await runBoundedPool(extraStatTargets, 16, async (fp) => {
+          const st = await fs.stat(fp).catch(() => null);
+          return st ? st.size : 0;
+        });
+        for (const s of extraSizes) modelBytes += s;
       }
+
+      return modelBytes;
+    });
+
+    let vaultBytesUsed = 0;
+    for (const bytes of folderByteTotals) vaultBytesUsed += bytes;
+
+    recordings.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    snapshots.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+    return {
+      vaultFolder: vaultRoot,
+      vaultBytesUsed,
+      freeDiskBytes,
+      totalDiskBytes,
+      recordings,
+      snapshots,
     };
-
-    await scanVideos(dirs.recordingsDir, false);
-    await scanVideos(dirs.clipsDir, true);
-
-    // Scan snapshots
-    let snapFiles: fsSync.Dirent[] = [];
-    try {
-      snapFiles = await fs.readdir(dirs.snapshotsDir, { withFileTypes: true });
-    } catch {
-      snapFiles = [];
-    }
-
-    const currentPrimary = primaryThumbnailByUsername.get(username) || '';
-    for (const file of snapFiles) {
-      if (!file.isFile()) continue;
-      const ext = path.extname(file.name).toLowerCase();
-      if (!['.jpg', '.jpeg', '.png', '.webp'].includes(ext)) continue;
-
-      const fullPath = path.join(dirs.snapshotsDir, file.name);
-      let st: fsSync.Stats;
-      try {
-        st = await fs.stat(fullPath);
-      } catch {
-        continue;
-      }
-      const meta = await readSidecarMeta<SnapshotSidecarMeta>(fullPath);
-      const mediaUrl = buildVaultMediaUrl(fullPath);
-
-      snapshots.push({
-        id: meta?.id || `snap_${crypto.createHash('md5').update(fullPath).digest('hex').slice(0, 12)}`,
-        username,
-        fileName: file.name,
-        filePath: fullPath,
-        mediaUrl,
-        createdAt: meta?.createdAt || st.birthtime.toISOString(),
-        sizeBytes: st.size,
-        isStarred: Boolean(meta?.isStarred),
-        isPrimary: matchesVaultMediaPath(currentPrimary, fullPath, mediaUrl),
-        source: meta?.source || 'auto',
-      });
-    }
-  }
-
-  recordings.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-  snapshots.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-
-  return {
-    vaultFolder: vaultRoot,
-    vaultBytesUsed,
-    freeDiskBytes,
-    totalDiskBytes,
-    recordings,
-    snapshots,
   };
+
+  const scanPromise = runScan().finally(() => {
+    if (inFlightVaultScans.get(coalescedKey) === scanPromise) {
+      inFlightVaultScans.delete(coalescedKey);
+    }
+  });
+  inFlightVaultScans.set(coalescedKey, scanPromise);
+  return scanPromise;
 }
 
 export async function toggleVaultItemStar(

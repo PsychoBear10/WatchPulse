@@ -10,6 +10,21 @@ function buildVaultMediaUrlLocal(filePath: string): string {
   return `local-media://vault?path=${encodeURIComponent(path.resolve(filePath))}`;
 }
 
+export function sanitizeVaultSegment(username: string): string {
+  const clean = String(username || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/[^a-z0-9._-]/g, '_');
+  return clean || 'unknown_model';
+}
+
+export function isSystemOrHiddenVaultDir(dirName: string): boolean {
+  if (dirName.startsWith('.')) return true;
+  const upper = dirName.toUpperCase();
+  return upper === 'SYSTEM VOLUME INFORMATION' || upper === '$RECYCLE.BIN';
+}
+
 function normalizeComparablePath(p: string): string {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;

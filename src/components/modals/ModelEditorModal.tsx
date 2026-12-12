@@ -12,6 +12,7 @@ import {
   Lock,
   Plus,
   Radio,
+  RotateCcw,
   ShieldAlert,
   Sparkles,
   Trash2,
@@ -39,6 +40,7 @@ import { LinkPillGroup } from '../common/LinkPillGroup';
 import { ModalShell } from '../common/ModalShell';
 import { ModelAvatar } from '../common/ModelAvatar';
 import { TagInput } from '../common/TagInput';
+import { TierReviewVerdictPanel } from '../common/TierReviewVerdictPanel';
 
 function formatCaseBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B';
@@ -66,6 +68,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     liveRoomsByUsername,
     activeRecordingsByUsername,
     updateModel,
+    moveModelToTier,
     toggleModelAutoDvr,
     notify,
   } = useAppStore();
@@ -134,7 +137,19 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
         .then(setVaultStats)
         .catch(() => setVaultStats(null));
     }
-  }, [model]);
+  }, [model?.id]);
+
+  useEffect(() => {
+    if (model) {
+      setTierId(model.tierId);
+    }
+  }, [model?.tierId]);
+
+  useEffect(() => {
+    if (model) {
+      setAutoDvr(Boolean(model.autoDvr));
+    }
+  }, [model?.autoDvr]);
 
   const sortedTiers = useMemo(
     () => [...data.tiers].sort((a, b) => a.order - b.order),
@@ -436,6 +451,50 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                     {caseTelemetry.currentTier.name}
                   </span>
                 )}
+                {tierId === 'inbox' &&
+                  (model.autoDemotedFromTierName || model.autoDemotedFromTierId) &&
+                  (() => {
+                    const prevTier = model.autoDemotedFromTierId
+                      ? data.tiers.find((t) => t.id === model.autoDemotedFromTierId)
+                      : undefined;
+                    const prevName = prevTier?.name || model.autoDemotedFromTierName;
+                    if (!prevName) return null;
+                    return (
+                      <span className="inline-flex items-center gap-1.5 flex-wrap">
+                        <span
+                          title={
+                            model.autoDemotedAt
+                              ? `Auto-demoted to Unsorted from ${prevName} on ${new Date(model.autoDemotedAt).toLocaleDateString()} after 1mo+ offline`
+                              : `Previously belonged to ${prevName} before 1mo+ offline demotion`
+                          }
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold border bg-amber-500/15 text-amber-200 border-amber-400/40"
+                        >
+                          {prevTier?.color && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full"
+                              style={{ backgroundColor: prevTier.color }}
+                            />
+                          )}
+                          Prev: {prevName}
+                        </span>
+                        {prevTier && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              moveModelToTier(model.id, prevTier.id);
+                              setTierId(prevTier.id);
+                              notify(`Restored @${cleanPreviewUsername} to ${prevTier.name}`, 'success');
+                            }}
+                            title={`Restore @${cleanPreviewUsername} back to ${prevTier.name}`}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/45 transition-colors cursor-pointer"
+                          >
+                            <RotateCcw className="w-2.5 h-2.5" />
+                            Restore to {prevTier.name}
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })()}
                 {caseTelemetry?.reviewStatus.offlineBadgeLabel && (
                   <span
                     className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
@@ -607,6 +666,45 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                     )}
                   </span>
                 </div>
+                {tierId === 'inbox' &&
+                  (model.autoDemotedFromTierName || model.autoDemotedFromTierId) &&
+                  (() => {
+                    const prevTier = model.autoDemotedFromTierId
+                      ? data.tiers.find((t) => t.id === model.autoDemotedFromTierId)
+                      : undefined;
+                    const prevName = prevTier?.name || model.autoDemotedFromTierName;
+                    if (!prevName) return null;
+                    return (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Previously From:</span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="inline-flex items-center gap-1 font-medium text-amber-200 truncate">
+                            {prevTier?.color && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={{ backgroundColor: prevTier.color }}
+                              />
+                            )}
+                            {prevName}
+                          </span>
+                          {prevTier && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                moveModelToTier(model.id, prevTier.id);
+                                setTierId(prevTier.id);
+                                notify(`Restored @${cleanPreviewUsername} to ${prevTier.name}`, 'success');
+                              }}
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/40 shrink-0 transition-colors"
+                            >
+                              <RotateCcw className="w-2.5 h-2.5" />
+                              Restore
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 <div className="flex justify-between gap-2">
                   <span className="text-slate-400">Review Cycle:</span>
                   <span className="font-mono text-slate-200">
@@ -871,6 +969,9 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Standing, Strikes & Promotion/Demotion Review */}
+        <TierReviewVerdictPanel model={model} />
 
         {/* Activity Notes */}
         <div>

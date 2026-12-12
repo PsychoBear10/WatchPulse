@@ -261,7 +261,8 @@ export function autoDemoteStaleOfflineModels(
   models: ModelRecord[],
   staleDays = 30,
   nowMs = Date.now(),
-  liveRooms?: Record<string, unknown> | Set<string>
+  liveRooms?: Record<string, unknown> | Set<string>,
+  tiers?: TierDefinition[]
 ): StaleOfflineDemotionResult {
   if (typeof staleDays === 'number' && Number.isFinite(staleDays) && staleDays <= 0) {
     return {
@@ -291,14 +292,6 @@ export function autoDemoteStaleOfflineModels(
     }
     if (isLive) return m;
 
-    // Respect recent manual review/sort so triaged offline models aren't immediately snapped back to Inbox
-    if (m.lastReviewedAt) {
-      const daysSinceReview = getDaysSince(m.lastReviewedAt, nowMs);
-      if (daysSinceReview !== null && daysSinceReview < thresholdDays) {
-        return m;
-      }
-    }
-
     const offlineAnchor = m.lastSeenLiveAt || m.createdAt;
     const daysOffline = getDaysSince(offlineAnchor, nowMs);
 
@@ -306,9 +299,13 @@ export function autoDemoteStaleOfflineModels(
       hasChanges = true;
       affectedTiers.add(m.tierId);
       demotedUsernames.push(m.username);
+      const originTier = tiers?.find((t) => t.id === m.tierId);
       return {
         ...m,
         tierId: 'inbox',
+        autoDemotedFromTierId: m.tierId,
+        ...(originTier?.name ? { autoDemotedFromTierName: originTier.name } : {}),
+        autoDemotedAt: nowIso,
         updatedAt: nowIso,
       };
     }

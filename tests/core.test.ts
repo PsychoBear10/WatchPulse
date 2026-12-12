@@ -64,11 +64,37 @@ import {
 } from '../electron/pathSafety';
 import {
   enforceSnapshotPerModelCap,
+  isSystemOrHiddenVaultDir,
   matchesVaultMediaUrl,
+  sanitizeVaultSegment,
 } from '../electron/snapshotRetention';
+import {
+  SlidingUrlAllowlist,
+  isSafeHttpOrHttpsUrl,
+  mergeLlHlsQueryParams,
+  rewriteHlsPlaylistForRelay,
+} from '../electron/hlsRelayHelpers';
+import {
+  readPersistedViewState,
+  writePersistedViewState,
+} from '../src/utils/viewState';
 import { evaluateVaultStorageHealth } from '../src/utils/vaultStorageHealth';
-import { ModelRecord } from '../src/types/models';
+import { ModelRecord, TierDefinition } from '../src/types/models';
 import { resequenceTierOrders } from '../src/store/useAppStore';
+import {
+  DEFAULT_STRIKE_PRESETS,
+  STRIKE_THRESHOLD,
+  applyModelStrike,
+  rebalanceModelsForStrikeThresholds,
+  removeModelStrikeEntry,
+  resolveModelTierReview,
+  resolveTierStrikeThresholds,
+} from '../src/utils/strikes';
+import {
+  buildChapterDatafilePayload,
+  parseChapterDatafileJson,
+  sanitizeVodChaptersList,
+} from '../src/utils/vodChapters';
 
 test('sanitizeUsername extracts clean handle from URLs, handles, and extensions', () => {
   assert.equal(sanitizeUsername('https://chaturbate.com/seduza_hyun/'), 'seduza_hyun');
@@ -2429,7 +2455,7 @@ test('v4.0.7 critical & high stability regression fixes', async () => {
   assert.equal(jsonSubset.trashedModels.length, 0);
   assert.equal(jsonSubset.settings.liveFeed.authHeader, '');
 
-  // 4. autoDemoteStaleOfflineModels disables on <=0 and honors recent manual review grace
+  // 4. autoDemoteStaleOfflineModels disables on <=0 and strictly demotes any non-live model earning Offline 1mo+
   const nowMs = Date.now();
   const oldIso = new Date(nowMs - 45 * 86400_000).toISOString();
   const recentReviewIso = new Date(nowMs - 2 * 86400_000).toISOString();
@@ -2456,11 +2482,11 @@ test('v4.0.7 critical & high stability regression fixes', async () => {
     30,
     nowMs
   );
-  assert.equal(demoted.demotedCount, 1);
-  assert.equal(demoted.demotedUsernames[0], 'real_handle_99');
+  assert.equal(demoted.demotedCount, 2);
+  assert.deepEqual(demoted.demotedUsernames, ['real_handle_99', 'recent_sorted']);
   assert.equal(
     demoted.models.find((m) => m.id === 'mdl_recent_review')?.tierId,
-    defaults.tiers[0].id
+    'inbox'
   );
 
   // 5. extractRoomsFromPayload exposes rawCount and normalizeExternalUrl rejects unsafe schemes
@@ -2598,7 +2624,7 @@ test('v4.0.7 mega.nz embed normalization & medium/low stability hardening', () =
       },
     },
   });
-  assert.equal(sanitized.settings.deckSourceFilter, 'inbox');
+  assert.equal(sanitized.settings.deckSourceFilter, '__due__');
   assert.ok(sanitized.settings.urlTemplates.cbhours.startsWith('https://'));
   assert.deepEqual(sanitized.settings.snapshots?.targetTierIds, ['tier_priority_1']);
 
@@ -2606,4 +2632,574 @@ test('v4.0.7 mega.nz embed normalization & medium/low stability hardening', () =
   const rootDir = path.join(os.tmpdir(), 'wp_root_check');
   assert.equal(isPathInsideRoot(path.join(rootDir, '..valid_folder', 'clip.mp4'), rootDir), true);
   assert.equal(isPathInsideRoot(path.join(rootDir, '..', 'escape.mp4'), rootDir), false);
+});
+
+test('v4.0.8 strike engine: opposite cancellation, dynamic custom hierarchy, bottom demotion to inbox, and verdicts', () => {
+  const customTiers: TierDefinition[] = [
+    { id: 't_gold', name: 'Gold Roster', color: '#10b981', order: 0 },
+    { id: 't_silver', name: 'Silver Deck', color: '#38bdf8', order: 1 },
+    { id: 't_bench', name: 'Rookie Bench', color: '#f59e0b', order: 2 },
+  ];
+
+  const baseModel: ModelRecord = {
+    id: 'm_strike_1',
+    username: 'strike_test',
+    displayName: 'Strike Test',
+    originalLink: 'https://chaturbate.com/strike_test/',
+    tierId: 't_silver',
+    order: 0,
+    cbexplorerAdded: false,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: '2026-11-01T00:00:00.000Z',
+    updatedAt: '2026-11-01T00:00:00.000Z',
+  };
+
+  // Opposite strikes cancel out (+1 +1 -1 => +1)
+  let next = applyModelStrike(baseModel, { delta: 1, reason: 'Great show' }, customTiers);
+  next = applyModelStrike(next, { delta: 1, reason: 'Interactive' }, customTiers);
+  next = applyModelStrike(next, { delta: -1, reason: 'Mute stream' }, customTiers);
+  assert.equal(next.strikeScore, 1);
+  assert.equal(next.pendingTierReview, undefined);
+
+  // Two more +1s hit STRIKE_THRESHOLD (3) => Promotion review to t_gold (dynamic hierarchy)
+  next = applyModelStrike(next, { delta: 1 }, customTiers);
+  next = applyModelStrike(next, { delta: 1 }, customTiers);
+  assert.equal(next.strikeScore, STRIKE_THRESHOLD);
+  assert.equal(next.pendingTierReview?.kind, 'promotion');
+  assert.equal(next.pendingTierReview?.suggestedTierId, 't_gold');
+
+  // Probation verdict sets +2 and clears pendingTierReview without changing tier
+  const probation = resolveModelTierReview(
+    next,
+    { action: 'retain_probation' },
+    customTiers
+  );
+  assert.equal(probation.strikeScore, 2);
+  assert.equal(probation.pendingTierReview, undefined);
+  assert.equal(probation.tierId, 't_silver');
+
+  // Removing a strike entry replays remaining strikes accurately
+  const afterUndo = removeModelStrikeEntry(
+    next,
+    next.strikeHistory![next.strikeHistory!.length - 1].id,
+    customTiers
+  );
+  assert.equal(afterUndo.strikeScore, 2);
+  assert.equal(afterUndo.pendingTierReview, undefined);
+
+  // Bottom custom tier hitting -3 suggests 'inbox' (Unsorted)
+  let bottomModel: ModelRecord = { ...baseModel, tierId: 't_bench', strikeScore: 0, strikeHistory: [] };
+  for (let i = 0; i < STRIKE_THRESHOLD; i += 1) {
+    bottomModel = applyModelStrike(bottomModel, { delta: -1, reason: 'Low quality' }, customTiers);
+  }
+  assert.equal(bottomModel.strikeScore, -STRIKE_THRESHOLD);
+  assert.equal(bottomModel.pendingTierReview?.kind, 'demotion');
+  assert.equal(bottomModel.pendingTierReview?.suggestedTierId, 'inbox');
+
+  const approvedDemotion = resolveModelTierReview(
+    bottomModel,
+    { action: 'approve' },
+    customTiers
+  );
+  assert.equal(approvedDemotion.tierId, 'inbox');
+  assert.equal(approvedDemotion.strikeScore, 0);
+  assert.equal(approvedDemotion.pendingTierReview, undefined);
+});
+
+test('v4.0.8 VOD chapter datafile roundtrip and sanitizer preservation', () => {
+  const sanitized = sanitizeVodChaptersList([
+    { id: 'c2', offsetSec: 320, label: 'Scene 2', description: 'Finale' },
+    { id: 'c1', offsetSec: 45, endSec: 120, label: 'Intro', description: '' },
+    { id: 'bad', offsetSec: Number.NaN, label: 'Invalid' },
+  ]);
+  assert.equal(sanitized.length, 2);
+  assert.equal(sanitized[0].offsetSec, 45);
+  assert.equal(sanitized[0].endSec, 120);
+  assert.equal(sanitized[1].label, 'Scene 2');
+
+  const payload = buildChapterDatafilePayload({
+    username: 'seduza_hyun',
+    title: 'Mega Backup VOD',
+    vodUrl: 'https://mega.nz/file/abc#xyz',
+    markers: sanitized,
+  });
+  assert.equal(payload.format, 'watchpulse-vod-chapters');
+  assert.equal(payload.version, 1);
+  assert.equal(payload.markers.length, 2);
+
+  const importedFromExport = parseChapterDatafileJson(payload);
+  assert.equal(importedFromExport.markers.length, 2);
+  assert.equal(importedFromExport.markers[1].description, 'Finale');
+
+  const importedFromMeta = parseChapterDatafileJson({
+    markers: [{ id: 'm1', offsetSec: 90, label: 'From Sidecar' }],
+  });
+  assert.equal(importedFromMeta.markers.length, 1);
+  assert.equal(importedFromMeta.markers[0].label, 'From Sidecar');
+
+  const defaults = createDefaultAppData();
+  const clientClean = sanitizeClientAppData({
+    ...defaults,
+    models: [
+      {
+        id: 'm1',
+        username: 'ch_test',
+        displayName: 'CH Test',
+        originalLink: 'https://chaturbate.com/ch_test/',
+        tierId: 'inbox',
+        order: 0,
+        cbexplorerAdded: false,
+        thumbnail: '',
+        notes: '',
+        tags: [],
+        strikeScore: 2,
+        strikeHistory: [
+          {
+            id: 'st1',
+            delta: 1,
+            source: 'manual',
+            createdAt: '2026-12-01T10:00:00.000Z',
+          },
+        ],
+        customLinks: [
+          {
+            id: 'lnk_vod',
+            label: 'Cloud VOD',
+            url: 'https://mega.nz/file/test',
+            sourceType: 'online',
+            linkedFromFile: 'rec_01.mp4',
+            chapters: sanitized,
+          },
+        ],
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+  });
+  assert.equal(clientClean.models[0].strikeScore, 2);
+  assert.equal(clientClean.models[0].customLinks[0].chapters?.length, 2);
+  assert.equal(clientClean.models[0].customLinks[0].linkedFromFile, 'rec_01.mp4');
+
+  const electronClean = sanitizeAppData(clientClean);
+  assert.equal(electronClean.models[0].strikeScore, 2);
+  assert.equal(electronClean.models[0].customLinks[0].chapters?.length, 2);
+});
+
+test('v4.0.8 schedule matrix consistency filter, weekday normalization, and logoff-tail suppression', () => {
+  // Friday 2026-11-20T18:00:00 local time
+  const refNow = new Date(2026, 10, 20, 18, 0, 0, 0);
+  const pad = (n: number) => (n < 10 ? `0${n}` : `${n}`);
+  const toKey = (dt: Date, hour: number) =>
+    `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(hour)}`;
+
+  const fri0 = new Date(2026, 10, 20, 12, 0, 0, 0); // Friday today
+  const fri1 = new Date(2026, 10, 13, 12, 0, 0, 0); // Previous Friday
+  const fri2 = new Date(2026, 10, 6, 12, 0, 0, 0); // 2 Fridays ago
+
+  const tiers: TierDefinition[] = [
+    { id: 't_top', name: 'Top VIP', color: '#10b981', order: 0 },
+    { id: 't_low', name: 'Casual', color: '#64748b', order: 1 },
+  ];
+
+  // Consistent Top model: streamed Fridays at 14:00 across 3 weeks, with a 5m logoff tail at 15:00
+  const consistentModel: ModelRecord = {
+    id: 'm_cons',
+    username: 'consistent_vip',
+    displayName: 'Consistent VIP',
+    originalLink: '',
+    tierId: 't_top',
+    order: 0,
+    cbexplorerAdded: false,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: refNow.toISOString(),
+    updatedAt: refNow.toISOString(),
+    presenceHours: {
+      [toKey(fri0, 14)]: 55,
+      [toKey(fri0, 15)]: 5, // Logoff tail after 55m at 14:00 -> suppressed!
+      [toKey(fri1, 14)]: 50,
+      [toKey(fri2, 14)]: 45,
+    },
+  };
+
+  // Stray one-off model: streamed only once 20 days ago for 20m at Friday 14:00
+  const threeWeeksAgoFri = new Date(2026, 9, 30, 12, 0, 0, 0);
+  const strayModel: ModelRecord = {
+    id: 'm_stray',
+    username: 'stray_once',
+    displayName: 'Stray Once',
+    originalLink: '',
+    tierId: 't_low',
+    order: 1,
+    cbexplorerAdded: false,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: refNow.toISOString(),
+    updatedAt: refNow.toISOString(),
+    presenceHours: {
+      [toKey(threeWeeksAgoFri, 14)]: 20,
+    },
+  };
+
+  const resConsistent = computeWatchlistScheduleMatrix([consistentModel, strayModel], {
+    now: refNow,
+    tiers,
+    consistencyMode: 'consistent',
+  });
+
+  // Friday = index 4
+  const fri14 = resConsistent.matrix[4][14];
+  const fri15 = resConsistent.matrix[4][15];
+
+  assert.equal(fri14.activeModelCount, 1); // Stray excluded
+  assert.equal(fri14.totalPoolCount, 2); // Both tracked in raw pool count
+  assert.ok(fri14.avgConcurrent > 0 && fri14.avgConcurrent <= 1);
+  assert.equal(fri14.models[0].occurrences30d, 3);
+  assert.equal(fri15.activeModelCount, 0); // 5m logoff tail was suppressed
+  assert.equal(fri15.totalPoolCount, 0);
+});
+
+test('v4.0.8 custom strike preset settings persist, deduplicate, and preserve intentional empty lists', () => {
+  assert.ok(DEFAULT_STRIKE_PRESETS.positive.length >= 13);
+  assert.ok(DEFAULT_STRIKE_PRESETS.negative.length >= 15);
+  assert.ok(DEFAULT_STRIKE_PRESETS.positive.includes('Filthy / Uninhibited'));
+  assert.ok(DEFAULT_STRIKE_PRESETS.negative.includes('Tip-Bait / Blueballing'));
+
+  const defaults = createDefaultAppData();
+  const customClient = sanitizeClientAppData({
+    ...defaults,
+    settings: {
+      ...defaults.settings,
+      strikePresets: {
+        positive: ['  Filthy / Uninhibited ', 'filthy / uninhibited', 'Custom Hit'],
+        negative: [],
+      },
+    },
+  });
+  assert.deepEqual(customClient.settings.strikePresets?.positive, [
+    'Filthy / Uninhibited',
+    'Custom Hit',
+  ]);
+  assert.deepEqual(customClient.settings.strikePresets?.negative, []);
+
+  const customElectron = sanitizeAppData(customClient);
+  assert.deepEqual(customElectron.settings.strikePresets?.positive, [
+    'Filthy / Uninhibited',
+    'Custom Hit',
+  ]);
+  assert.deepEqual(customElectron.settings.strikePresets?.negative, []);
+});
+
+test('v4.0.8 dynamic per-playlist asymmetric strike thresholds, probation scaling, and Settings sanitization', () => {
+  const tiers: TierDefinition[] = [
+    {
+      id: 't_vip',
+      name: 'VIP',
+      color: '#10b981',
+      hotkey: '1',
+      order: 0,
+      strikePromoThreshold: 4,
+      strikeDemoThreshold: 5,
+    },
+    {
+      id: 't_trial',
+      name: 'Trial',
+      color: '#ec4899',
+      hotkey: 'T',
+      order: 1,
+      strikePromoThreshold: 2,
+      strikeDemoThreshold: 2,
+    },
+  ];
+  const inbox = {
+    id: 'inbox' as const,
+    name: 'Unsorted',
+    color: '#64748b',
+    hotkey: '0',
+    strikePromoThreshold: 2,
+  };
+  const globalSettings = { defaultPromoThreshold: 3, defaultDemoThreshold: 3 };
+
+  assert.deepEqual(resolveTierStrikeThresholds('t_vip', tiers, inbox, globalSettings), {
+    promoThreshold: 4,
+    demoThreshold: 5,
+  });
+  assert.deepEqual(resolveTierStrikeThresholds('t_trial', tiers, inbox, globalSettings), {
+    promoThreshold: 2,
+    demoThreshold: 2,
+  });
+  assert.deepEqual(resolveTierStrikeThresholds('inbox', tiers, inbox, globalSettings), {
+    promoThreshold: 2,
+    demoThreshold: 3,
+  });
+
+  // Trial model reaches +2 => Promotion Review to VIP; Probation => +1
+  let trialModel: ModelRecord = {
+    id: 'm_dyn',
+    username: 'dyn_trial',
+    displayName: 'Dyn Trial',
+    originalLink: 'https://chaturbate.com/dyn_trial/',
+    tierId: 't_trial',
+    order: 0,
+    cbexplorerAdded: false,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-01T00:00:00.000Z',
+  };
+  trialModel = applyModelStrike(trialModel, { delta: 1 }, tiers, inbox, globalSettings);
+  assert.equal(trialModel.pendingTierReview, undefined);
+  trialModel = applyModelStrike(trialModel, { delta: 1 }, tiers, inbox, globalSettings);
+  assert.equal(trialModel.strikeScore, 2);
+  assert.equal(trialModel.pendingTierReview?.kind, 'promotion');
+  assert.equal(trialModel.pendingTierReview?.suggestedTierId, 't_vip');
+
+  const prob = resolveModelTierReview(
+    trialModel,
+    { action: 'retain_probation' },
+    tiers,
+    inbox,
+    globalSettings
+  );
+  assert.equal(prob.strikeScore, 1);
+
+  // Rebalance clamps VIP model from +6 to +4 and flags or preserves safely
+  const vipModel: ModelRecord = {
+    ...trialModel,
+    id: 'm_vip_clamp',
+    tierId: 't_vip',
+    strikeScore: 6,
+    pendingTierReview: undefined,
+  };
+  const rebalanced = rebalanceModelsForStrikeThresholds([vipModel], tiers, inbox, globalSettings);
+  assert.equal(rebalanced[0].strikeScore, 4);
+
+  // Sanitizers preserve per-playlist and global strike thresholds cleanly
+  const defaults = createDefaultAppData();
+  const clientData = sanitizeClientAppData({
+    ...defaults,
+    inbox,
+    tiers,
+    settings: {
+      ...defaults.settings,
+      defaultPromoThreshold: 4,
+      defaultDemoThreshold: 5,
+    },
+  });
+  assert.equal(clientData.settings.defaultPromoThreshold, 4);
+  assert.equal(clientData.settings.defaultDemoThreshold, 5);
+  assert.equal(clientData.inbox.strikePromoThreshold, 2);
+  assert.equal(clientData.tiers[0].strikeDemoThreshold, 5);
+  assert.equal(clientData.tiers[1].strikePromoThreshold, 2);
+
+  const electronData = sanitizeAppData(clientData);
+  assert.equal(electronData.settings.defaultPromoThreshold, 4);
+  assert.equal(electronData.settings.defaultDemoThreshold, 5);
+  assert.equal(electronData.inbox.strikePromoThreshold, 2);
+  assert.equal(electronData.tiers[0].strikeDemoThreshold, 5);
+  assert.equal(electronData.tiers[1].strikePromoThreshold, 2);
+});
+
+test('v4.0.9: offline auto-demotion playlist origin tag, unified triage default deck, and underscore vault folders', () => {
+  const defaults = createDefaultAppData();
+  assert.equal(defaults.settings.deckSourceFilter, '__due__');
+  assert.equal(defaults.settings.triageDefaultMigrated, true);
+
+  // 1. Auto-demote records origin tier ID, tier name, and demotion timestamp
+  const tiers: TierDefinition[] = [
+    { id: 't_p1', name: 'Priority 1', color: '#10b981', hotkey: '1', order: 0 },
+    { id: 't_p2', name: 'Priority 2', color: '#06b6d4', hotkey: '2', order: 1 },
+  ];
+  const nowMs = Date.parse('2026-12-10T12:00:00.000Z');
+  const staleModel: ModelRecord = {
+    id: 'm_stale',
+    username: '_offline_queen',
+    displayName: 'Offline Queen',
+    originalLink: 'https://chaturbate.com/_offline_queen/',
+    tierId: 't_p2',
+    order: 0,
+    cbexplorerAdded: true,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: '2026-10-01T00:00:00.000Z',
+    updatedAt: '2026-10-01T00:00:00.000Z',
+    lastSeenLiveAt: '2026-10-20T00:00:00.000Z',
+  };
+
+  const demoted = autoDemoteStaleOfflineModels([staleModel], 30, nowMs, undefined, tiers);
+  assert.equal(demoted.demotedCount, 1);
+  assert.equal(demoted.models[0].tierId, 'inbox');
+  assert.equal(demoted.models[0].autoDemotedFromTierId, 't_p2');
+  assert.equal(demoted.models[0].autoDemotedFromTierName, 'Priority 2');
+  assert.equal(demoted.models[0].autoDemotedAt, '2026-12-10T12:00:00.000Z');
+
+  // Client & Electron sanitizers preserve origin tag while in inbox and drop it if sorted out
+  const clientWithDemoted = sanitizeClientAppData({
+    ...defaults,
+    tiers,
+    models: demoted.models,
+  });
+  assert.equal(clientWithDemoted.models[0].autoDemotedFromTierId, 't_p2');
+  assert.equal(clientWithDemoted.models[0].autoDemotedFromTierName, 'Priority 2');
+
+  const electronWithDemoted = sanitizeAppData(clientWithDemoted);
+  assert.equal(electronWithDemoted.models[0].autoDemotedFromTierId, 't_p2');
+  assert.equal(electronWithDemoted.models[0].autoDemotedFromTierName, 'Priority 2');
+
+  const promotedBack = resolveModelTierReview(
+    demoted.models[0],
+    { action: 'custom_tier', targetTierId: 't_p1' },
+    tiers
+  );
+  assert.equal(promotedBack.tierId, 't_p1');
+  assert.equal(promotedBack.autoDemotedFromTierId, undefined);
+  assert.equal(promotedBack.autoDemotedFromTierName, undefined);
+  assert.equal(promotedBack.autoDemotedAt, undefined);
+
+  // 2. Unified triage default deck migration & legacy alias normalization
+  const migratedFromLegacyInbox = sanitizeClientAppData({
+    ...defaults,
+    settings: {
+      ...defaults.settings,
+      deckSourceFilter: 'inbox',
+      triageDefaultMigrated: undefined,
+    },
+  });
+  assert.equal(migratedFromLegacyInbox.settings.deckSourceFilter, '__due__');
+  assert.equal(migratedFromLegacyInbox.settings.triageDefaultMigrated, true);
+
+  // Explicit selection of 'inbox' AFTER migration is preserved
+  const explicitInbox = sanitizeClientAppData({
+    ...defaults,
+    settings: {
+      ...defaults.settings,
+      deckSourceFilter: 'inbox',
+      triageDefaultMigrated: true,
+    },
+  });
+  assert.equal(explicitInbox.settings.deckSourceFilter, 'inbox');
+
+  const normalizedReviews = sanitizeAppData({
+    ...defaults,
+    settings: {
+      ...defaults.settings,
+      deckSourceFilter: '__reviews__',
+      triageDefaultMigrated: true,
+    },
+  });
+  assert.equal(normalizedReviews.settings.deckSourceFilter, '__due__');
+
+  // 3. Vault directory indexing never skips '_' prefixed model usernames
+  assert.equal(isSystemOrHiddenVaultDir('_model_with_underscore'), false);
+  assert.equal(isSystemOrHiddenVaultDir('.staging'), true);
+  assert.equal(isSystemOrHiddenVaultDir('.storyboards'), true);
+  assert.equal(isSystemOrHiddenVaultDir('System Volume Information'), true);
+  assert.equal(sanitizeVaultSegment('_Test_Model'), '_test_model');
+});
+
+test('v4.0.9 DVR hotfix: live HLS relay SSRF allowlist, sliding window eviction, and LL-HLS playlist rewriting', () => {
+  assert.equal(isSafeHttpOrHttpsUrl('https://edge29-sin.live.mmcdn.com/v1/stream.m3u8'), true);
+  assert.equal(isSafeHttpOrHttpsUrl('file:///etc/passwd'), false);
+  assert.equal(isSafeHttpOrHttpsUrl('javascript:alert(1)'), false);
+
+  const allowlist = new SlidingUrlAllowlist(32);
+  const initUrl = 'https://edge29-sin.live.mmcdn.com/v1/init_0.m4s?session=abc';
+  const manifestUrl = 'https://edge29-sin.live.mmcdn.com/v1/chunklist_0.m3u8?session=abc';
+  assert.equal(allowlist.allow(initUrl, true), true);
+  assert.equal(allowlist.allow(manifestUrl, false), true); // .m3u8 auto-pinned
+  assert.equal(allowlist.allow('file:///c:/secret.txt', false), false);
+
+  for (let i = 0; i < 40; i += 1) {
+    allowlist.allow(`https://edge29-sin.live.mmcdn.com/v1/seg_${i}.m4s?session=abc`, false);
+  }
+  assert.equal(allowlist.has(initUrl), true);
+  assert.equal(allowlist.has(manifestUrl), true);
+  assert.equal(allowlist.has('https://edge29-sin.live.mmcdn.com/v1/seg_0.m4s?session=abc'), false);
+  assert.equal(allowlist.has('https://edge29-sin.live.mmcdn.com/v1/seg_39.m4s?session=abc'), true);
+
+  const recordedPins = new Map<string, boolean>();
+  const sampleManifest = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:6',
+    '#EXT-X-MAP:URI="/v1/edge/init_0.m4s?session=s1"',
+    '#EXT-X-PART:DURATION=0.8,URI="/v1/edge/part_0.m4s?session=s1",INDEPENDENT=YES',
+    '#EXTINF:1.665,',
+    '/v1/edge/seg_100.m4s?session=s1',
+  ].join('\n');
+
+  const rewritten = rewriteHlsPlaylistForRelay(
+    sampleManifest,
+    'https://edge29-sin.live.mmcdn.com/v1/edge/chunklist.m3u8?session=s1',
+    (abs, pin) => {
+      recordedPins.set(abs, pin);
+      return `http://127.0.0.1:9999/stream?token=t1&u=${encodeURIComponent(abs)}`;
+    }
+  );
+  assert.ok(rewritten.includes('http://127.0.0.1:9999/stream?token=t1&u=https%3A%2F%2Fedge29-sin.live.mmcdn.com%2Fv1%2Fedge%2Finit_0.m4s%3Fsession%3Ds1'));
+  assert.equal(recordedPins.get('https://edge29-sin.live.mmcdn.com/v1/edge/init_0.m4s?session=s1'), true);
+  assert.equal(recordedPins.get('https://edge29-sin.live.mmcdn.com/v1/edge/part_0.m4s?session=s1'), false);
+  assert.equal(recordedPins.get('https://edge29-sin.live.mmcdn.com/v1/edge/seg_100.m4s?session=s1'), false);
+
+  const merged = mergeLlHlsQueryParams(
+    'https://edge29-sin.live.mmcdn.com/v1/chunklist.m3u8?session=s1',
+    new URLSearchParams('_HLS_msn=500&_HLS_part=1&evil=override')
+  );
+  assert.equal(
+    merged,
+    'https://edge29-sin.live.mmcdn.com/v1/chunklist.m3u8?session=s1&_HLS_msn=500&_HLS_part=1'
+  );
+});
+
+test('v4.1.0: persisted viewState helpers validate and survive SSR/corrupt JSON', () => {
+  // Without window, fallback returns safely
+  assert.equal(readPersistedViewState('home.sortMode', 'live'), 'live');
+  writePersistedViewState('home.sortMode', 'hours');
+
+  const store = new Map<string, string>();
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+    },
+  };
+  try {
+    writePersistedViewState('live.collapsedTierIds', ['t_1', 't_2']);
+    assert.deepEqual(
+      readPersistedViewState(
+        'live.collapsedTierIds',
+        [] as string[],
+        (v): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string')
+      ),
+      ['t_1', 't_2']
+    );
+
+    store.set('watchpulse_ui_state_v1:live.gridCols', '{corrupt_json');
+    assert.equal(readPersistedViewState<'auto' | 2 | 3>('live.gridCols', 'auto'), 'auto');
+
+    store.set('watchpulse_ui_state_v1:home.density', JSON.stringify('invalid_density'));
+    assert.equal(
+      readPersistedViewState<'regular' | 'compact'>(
+        'home.density',
+        'regular',
+        (v): v is 'regular' | 'compact' => v === 'regular' || v === 'compact'
+      ),
+      'regular'
+    );
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
 });

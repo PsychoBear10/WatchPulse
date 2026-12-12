@@ -293,7 +293,7 @@ const StudioShell: React.FC = () => {
           <LocalVaultView
             initialModelUsername={vaultModelFilter}
             onClearInitialModel={() => setVaultModelFilter(null)}
-            onOpenDvrSettings={() => openSettings('dvr')}
+            onOpenDvrSettings={() => openSettings('live')}
             onOpenModelCaseFile={(username) => {
               const target = data.models.find(
                 (m) => m.username.toLowerCase() === username.toLowerCase()

@@ -211,6 +211,17 @@ const electronAPI = {
   }): Promise<ExternalVodThumbnailResult> => ipcRenderer.invoke('vod:pullThumbnail', params),
   revealExternalFile: (filePath: string): Promise<boolean> =>
     ipcRenderer.invoke('shell:revealExternalFile', filePath),
+  exportVodChaptersJson: (params: {
+    defaultFileName: string;
+    jsonText: string;
+  }): Promise<{ canceled: boolean; filePath?: string; error?: string }> =>
+    ipcRenderer.invoke('vod:exportChaptersJson', params),
+  pickChapterDatafile: (): Promise<{
+    canceled: boolean;
+    fileName?: string;
+    content?: string;
+    error?: string;
+  }> => ipcRenderer.invoke('vod:pickChapterDatafile'),
   onDvrStatusChanged: (callback: (status: DvrStatusSnapshot) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, status: DvrStatusSnapshot) =>
       callback(status);

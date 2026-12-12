@@ -1,0 +1,122 @@
+import React, { useEffect, useState } from 'react';
+
+const stripMultiFrameCache = new Map<string, boolean>();
+
+/**
+ * Probes once (with module-level caching) whether a storyboard image is a
+ * multi-frame horizontal strip (aspect ratio >= 4.5, e.g., 6x 16:9 tiles = 10.67:1).
+ */
+export function useStoryboardStripProbe(storyboardUrl?: string): boolean {
+  const [isMulti, setIsMulti] = useState<boolean>(() =>
+    storyboardUrl ? Boolean(stripMultiFrameCache.get(storyboardUrl)) : false
+  );
+
+  useEffect(() => {
+    if (!storyboardUrl) {
+      setIsMulti(false);
+      return;
+    }
+    const cached = stripMultiFrameCache.get(storyboardUrl);
+    if (cached !== undefined) {
+      setIsMulti(cached);
+      return;
+    }
+    let cancelled = false;
+    const probeImg = new Image();
+    probeImg.onload = () => {
+      if (cancelled || probeImg.naturalHeight <= 0) return;
+      const ratio = probeImg.naturalWidth / probeImg.naturalHeight;
+      const multi = ratio >= 4.5;
+      stripMultiFrameCache.set(storyboardUrl, multi);
+      setIsMulti(multi);
+    };
+    probeImg.onerror = () => {
+      if (!cancelled) {
+        stripMultiFrameCache.set(storyboardUrl, false);
+        setIsMulti(false);
+      }
+    };
+    probeImg.src = storyboardUrl;
+    return () => {
+      cancelled = true;
+      probeImg.onload = null;
+      probeImg.onerror = null;
+    };
+  }, [storyboardUrl]);
+
+  return isMulti;
+}
+
+interface StoryboardHoverOverlayProps {
+  storyboardUrl?: string;
+  snapshotUrls?: string[];
+  hoverRatio: number | null;
+  label?: string;
+}
+
+/**
+ * Renders scrubbed preview frames over a 16:9 media container while hovering,
+ * preferring a 6-frame storyboard strip when present and falling back to
+ * sampled Vault snapshots when multiple snapshots exist.
+ */
+export const StoryboardHoverOverlay: React.FC<StoryboardHoverOverlayProps> = ({
+  storyboardUrl,
+  snapshotUrls = [],
+  hoverRatio,
+  label,
+}) => {
+  const stripIsMulti = useStoryboardStripProbe(storyboardUrl);
+  const sampledSnapshots = snapshotUrls.length > 1 ? snapshotUrls.slice(0, 8) : [];
+  const hasScrubSource =
+    (Boolean(storyboardUrl) && stripIsMulti) || sampledSnapshots.length > 1;
+
+  if (hoverRatio === null || !hasScrubSource) return null;
+
+  const pct = Math.round(hoverRatio * 100);
+
+  if (storyboardUrl && stripIsMulti) {
+    const frameIdx = Math.min(5, Math.floor(hoverRatio * 6));
+    const bgPosX = `${(frameIdx / 5) * 100}%`;
+    return (
+      <>
+        <div
+          className="absolute inset-0 bg-no-repeat bg-black pointer-events-none transition-[background-position] duration-75"
+          style={{
+            backgroundImage: `url("${storyboardUrl}")`,
+            backgroundSize: '600% 100%',
+            backgroundPosition: `${bgPosX} center`,
+          }}
+        />
+        <div className="absolute inset-x-0 bottom-0 h-1 bg-black/60 pointer-events-none">
+          <div className="h-full bg-indigo-400" style={{ width: `${pct}%` }} />
+        </div>
+        {label && (
+          <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-mono text-indigo-200 border border-indigo-400/35 pointer-events-none">
+            {label}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  const snapIdx = Math.min(
+    sampledSnapshots.length - 1,
+    Math.floor(hoverRatio * sampledSnapshots.length)
+  );
+  const activeSnap = sampledSnapshots[snapIdx];
+  return (
+    <>
+      <img
+        src={activeSnap}
+        alt="Vault frame preview"
+        className="absolute inset-0 w-full h-full object-cover bg-black pointer-events-none"
+      />
+      <div className="absolute inset-x-0 bottom-0 h-1 bg-black/60 pointer-events-none">
+        <div className="h-full bg-emerald-400" style={{ width: `${pct}%` }} />
+      </div>
+      <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-mono text-emerald-200 border border-emerald-400/35 pointer-events-none">
+        {label || `Snap ${snapIdx + 1}/${sampledSnapshots.length}`}
+      </div>
+    </>
+  );
+};

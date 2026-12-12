@@ -3,13 +3,13 @@ import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {
-  STREAM_BROWSER_UA,
-  STREAM_FFMPEG_HEADERS,
   generateStoryboardStrip,
+  getPermissiveHlsFfmpegArgs,
   probeMediaFile,
   remuxTsToMp4,
   selectHlsStreamArgs,
 } from './ffmpegUtils';
+import { liveHlsRelay } from './liveHlsRelay';
 import {
   ActiveRecordingStatus,
   DvrSettings,
@@ -59,6 +59,7 @@ interface ActiveSession {
   lastSpikeAtSec: number;
   stderrTail: string;
   hasAudio: boolean;
+  relayToken?: string;
   audioProbed?: boolean;
   stopRequested?: boolean;
   stopPromise?: Promise<void>;
@@ -603,15 +604,24 @@ export class DvrManager {
       );
       const targetMp4Path = resolveUniqueMp4Path(dirs.recordingsDir, localBaseName);
 
-      // Capture resolved video + audio chunklists using browser headers and large input thread queues
-      // to eliminate 403 rejections and audio/video LL-HLS queue stuttering
+      // Relay both video and audio chunklists through Chromium's net.fetch loopback proxy
+      // (avoids edge CDN 403 rejections against FFmpeg's GnuTLS stack) and pass permissive
+      // HLS segment flags so LL-HLS .m4s segments and relay URLs are accepted cleanly.
+      const permissiveArgs = await getPermissiveHlsFfmpegArgs(this.ffmpegStatus.ffmpegPath);
+      const relayHandle = await liveHlsRelay.registerStream([
+        resolved.hlsUrl,
+        selected.videoUrl,
+        ...(selected.audioUrl ? [selected.audioUrl] : []),
+      ]);
+      const relayedVideoUrl = relayHandle.mapUrl(selected.videoUrl, true);
+      const relayedAudioUrl = selected.audioUrl
+        ? relayHandle.mapUrl(selected.audioUrl, true)
+        : undefined;
+
       const inputHeadArgs = (url: string): string[] => [
         '-thread_queue_size',
         '1024',
-        '-user_agent',
-        STREAM_BROWSER_UA,
-        '-headers',
-        STREAM_FFMPEG_HEADERS,
+        ...permissiveArgs,
         '-rw_timeout',
         '15000000',
         '-i',
@@ -628,11 +638,11 @@ export class DvrManager {
         '-copyts',
         '-fflags',
         '+discardcorrupt',
-        ...inputHeadArgs(selected.videoUrl),
-        ...(selected.audioUrl ? inputHeadArgs(selected.audioUrl) : []),
+        ...inputHeadArgs(relayedVideoUrl),
+        ...(relayedAudioUrl ? inputHeadArgs(relayedAudioUrl) : []),
         '-map',
         '0:v:0?',
-        ...(selected.audioUrl ? ['-map', '1:a:0?'] : ['-map', '0:a:0?']),
+        ...(relayedAudioUrl ? ['-map', '1:a:0?'] : ['-map', '0:a:0?']),
         '-c',
         'copy',
         '-muxdelay',
@@ -646,10 +656,16 @@ export class DvrManager {
         stagingTsPath,
       ];
 
-      const proc = spawn(this.ffmpegStatus.ffmpegPath, args, {
-        windowsHide: true,
-        stdio: ['pipe', 'ignore', 'pipe'],
-      });
+      let proc: ChildProcess;
+      try {
+        proc = spawn(this.ffmpegStatus.ffmpegPath, args, {
+          windowsHide: true,
+          stdio: ['pipe', 'ignore', 'pipe'],
+        });
+      } catch (spawnErr) {
+        relayHandle.unregister();
+        throw spawnErr;
+      }
 
       const startedAtMs = Date.now();
       const session: ActiveSession = {
@@ -680,6 +696,7 @@ export class DvrManager {
         lastSpikeAtSec: -999,
         stderrTail: '',
         hasAudio: true,
+        relayToken: relayHandle.token,
       };
 
       this.sessions.set(username, session);
@@ -793,6 +810,7 @@ export class DvrManager {
     exitCode: number | null
   ): Promise<void> {
     if (!this.sessions.has(session.username)) return;
+    liveHlsRelay.unregister(session.relayToken);
     const resolvedStaging = path.resolve(session.stagingTsPath);
     this.finalizingPaths.add(resolvedStaging);
     this.sessions.delete(session.username);

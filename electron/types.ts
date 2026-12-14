@@ -1,3 +1,10 @@
+import {
+  ActivitySyncSourceId,
+  MultiSourceModelTelemetry,
+} from './multiSourceActivityHelpers';
+
+export type { ActivitySyncSourceId, MultiSourceModelTelemetry };
+
 export interface TierDefinition {
   id: string;
   name: string;
@@ -94,6 +101,8 @@ export interface ModelRecord {
   lastSeenLiveAt?: string;
   presenceHours?: Record<string, number>;
   activitySyncedAt?: string;
+  activityVerifiedSources?: ActivitySyncSourceId[];
+  activitySyncSummary?: string;
   manualActivityStats?: ManualActivityStats;
   autoDvr?: boolean;
   dvrQualityCap?: DvrQualityCap;
@@ -240,6 +249,7 @@ export interface LiveFetchResult {
   latencyMs: number;
   contentType: string;
   data?: unknown;
+  cfChallenge?: boolean;
   error?: string;
   rawSnippet?: string;
 }

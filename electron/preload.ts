@@ -16,6 +16,7 @@ import {
   LiveFetchResult,
   LiveRoomInfo,
   LiveStreamResolveResult,
+  MultiSourceModelTelemetry,
   OpenFileResult,
   OpenImageResult,
   PipParams,
@@ -266,6 +267,10 @@ const electronAPI = {
     ipcRenderer.on('app:updateStatusChanged', handler);
     return () => ipcRenderer.removeListener('app:updateStatusChanged', handler);
   },
+  fetchModelActivitySources: (params: {
+    username: string;
+    mode?: 'full' | 'fast';
+  }): Promise<MultiSourceModelTelemetry> => ipcRenderer.invoke('activity:fetchModelSources', params),
 };
 
 contextBridge.exposeInMainWorld('electronAPI', electronAPI);

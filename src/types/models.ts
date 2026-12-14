@@ -1,3 +1,10 @@
+import type {
+  ActivitySyncSourceId,
+  MultiSourceModelTelemetry,
+} from '../../electron/multiSourceActivityHelpers';
+
+export type { ActivitySyncSourceId, MultiSourceModelTelemetry };
+
 export interface TierDefinition {
   id: string;
   name: string;
@@ -131,6 +138,8 @@ export interface ModelRecord {
   lastSeenLiveAt?: string;
   presenceHours?: Record<string, number>;
   activitySyncedAt?: string;
+  activityVerifiedSources?: ActivitySyncSourceId[];
+  activitySyncSummary?: string;
   manualActivityStats?: ManualActivityStats;
   autoDvr?: boolean;
   dvrQualityCap?: DvrQualityCap;
@@ -316,6 +325,7 @@ export interface LiveFetchResult {
   latencyMs: number;
   contentType: string;
   data?: unknown;
+  cfChallenge?: boolean;
   error?: string;
   rawSnippet?: string;
 }
@@ -680,6 +690,10 @@ export interface ElectronBridgeAPI {
   runVaultHygieneSweep?: () => Promise<HygieneSweepResult>;
   checkForUpdates?: (manual?: boolean) => Promise<GitHubUpdateCheckResult>;
   onUpdateStatusChanged?: (callback: (info: GitHubUpdateCheckResult) => void) => () => void;
+  fetchModelActivitySources?: (params: {
+    username: string;
+    mode?: 'full' | 'fast';
+  }) => Promise<MultiSourceModelTelemetry>;
 }
 
 declare global {

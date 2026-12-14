@@ -2012,6 +2012,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             }
                             setGridMenuOpen(false);
                           }}
+                          title="Sync 30-day schedules using Chaturfier (primary), WebCamStats, Statbate & opportunistic CBExplorer"
                           className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 hover:bg-sky-500/25 text-sky-200 border border-sky-500/30 transition-colors"
                         >
                           <span className="inline-flex items-center gap-1.5">

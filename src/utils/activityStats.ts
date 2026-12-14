@@ -1,4 +1,9 @@
-import { ModelRecord, TierDefinition } from '../types/models';
+import {
+  ActivitySyncSourceId,
+  ModelRecord,
+  MultiSourceModelTelemetry,
+  TierDefinition,
+} from '../types/models';
 
 export interface ActivitySummary {
   tracked30DayHours: number;
@@ -164,6 +169,86 @@ export function buildPresenceHoursFromCbexplorerStreams(
     presenceHours: next,
     streamsCount,
     latestStreamEndAt: latestEndMs > 0 ? new Date(latestEndMs).toISOString() : undefined,
+  };
+}
+
+/**
+ * Unified 4-source merger: uses timestamped stream segments (Chaturfier + opportunistic CBExplorer)
+ * when available, or synthesizes local hourly buckets from WebCamStats CAL daily totals + 7x24 UTC grid
+ * when session logs are unavailable, preserving max timestamps across Chaturfier/WebCamStats/Statbate/CBExplorer.
+ */
+export function buildPresenceHoursFromMultiSource(
+  telemetry: MultiSourceModelTelemetry,
+  existing?: Record<string, number>,
+  now = new Date()
+): {
+  presenceHours: Record<string, number>;
+  streamsCount: number;
+  latestActivityAt?: string;
+  verifiedSources: ActivitySyncSourceId[];
+  summary: string;
+} {
+  const base = buildPresenceHoursFromCbexplorerStreams(telemetry.sessions, existing, now);
+  const next = { ...base.presenceHours };
+
+  const nowMs = now.getTime();
+  const cutoffMs = nowMs - RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+  // Fallback synthesis from WebCamStats CAL daily minutes + 7x24 UTC heatmap when no segments exist
+  if (telemetry.sessions.length === 0 && telemetry.calendarDailyMinutes) {
+    const utcGrid = telemetry.utcHeatmapCounts;
+    for (const [dateStr, rawMins] of Object.entries(telemetry.calendarDailyMinutes)) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr) || rawMins <= 0) continue;
+      const dayMidnightUtcMs = Date.parse(`${dateStr}T00:00:00.000Z`);
+      if (!Number.isFinite(dayMidnightUtcMs) || dayMidnightUtcMs < cutoffMs || dayMidnightUtcMs > nowMs) {
+        continue;
+      }
+
+      const utcDow = new Date(dayMidnightUtcMs).getUTCDay(); // 0=Sun..6=Sat
+      const dayRow = utcGrid?.[utcDow];
+      const rowTotal = dayRow ? dayRow.reduce((a, b) => a + b, 0) : 0;
+
+      if (dayRow && rowTotal > 0) {
+        for (let h = 0; h < 24; h += 1) {
+          const weight = dayRow[h];
+          if (weight <= 0) continue;
+          const slotMs = dayMidnightUtcMs + h * 3_600_000;
+          if (slotMs > nowMs) continue;
+          const mins = Math.min(60, Number(((rawMins * weight) / rowTotal).toFixed(2)));
+          if (mins > 0) {
+            const key = getHourBucketKey(new Date(slotMs));
+            next[key] = Math.max(next[key] ?? 0, mins);
+          }
+        }
+      } else {
+        // Without hourly weights, attribute a balanced 1h bucket around typicalStatbate hour or 12:00 UTC
+        const targetHour = telemetry.usualHours?.start ?? 12;
+        const slotMs = dayMidnightUtcMs + targetHour * 3_600_000;
+        if (slotMs <= nowMs) {
+          const key = getHourBucketKey(new Date(slotMs));
+          next[key] = Math.max(next[key] ?? 0, Math.min(60, Math.round(rawMins)));
+        }
+      }
+    }
+  }
+
+  let latestMs = base.latestStreamEndAt ? Date.parse(base.latestStreamEndAt) : 0;
+  if (telemetry.latestSeenAt) {
+    const tMs = Date.parse(telemetry.latestSeenAt);
+    if (Number.isFinite(tMs) && tMs > latestMs) {
+      latestMs = tMs;
+    }
+  }
+
+  return {
+    presenceHours: next,
+    streamsCount:
+      base.streamsCount > 0
+        ? base.streamsCount
+        : Object.keys(telemetry.calendarDailyMinutes ?? {}).length,
+    latestActivityAt: latestMs > 0 ? new Date(latestMs).toISOString() : undefined,
+    verifiedSources: telemetry.sourcesSucceeded,
+    summary: telemetry.crossVerification.summary,
   };
 }
 

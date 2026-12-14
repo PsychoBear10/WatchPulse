@@ -550,6 +550,17 @@ function sanitizeModelRecord(
     activitySyncedAt: isValidIsoTimestamp(m.activitySyncedAt)
       ? m.activitySyncedAt
       : undefined,
+    ...(Array.isArray(m.activityVerifiedSources) && m.activityVerifiedSources.length > 0
+      ? {
+          activityVerifiedSources: m.activityVerifiedSources.filter(
+            (s): s is 'chaturfier' | 'webcamstats' | 'statbate' | 'cbexplorer' =>
+              s === 'chaturfier' || s === 'webcamstats' || s === 'statbate' || s === 'cbexplorer'
+          ),
+        }
+      : {}),
+    ...(typeof m.activitySyncSummary === 'string' && m.activitySyncSummary.trim()
+      ? { activitySyncSummary: m.activitySyncSummary.trim().slice(0, 180) }
+      : {}),
     manualActivityStats,
     autoDvr: Boolean(m.autoDvr),
     ...(m.dvrQualityCap === 'source' ||

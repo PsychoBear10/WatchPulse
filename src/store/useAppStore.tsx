@@ -27,6 +27,7 @@ import {
   InboxConfig,
   LiveRoomInfo,
   ModelRecord,
+  MultiSourceModelTelemetry,
   ReviewVerdictAction,
   SnapshotCapturedEvent,
   StrikeSource,
@@ -36,8 +37,7 @@ import {
   UndoEntry,
 } from '../types/models';
 import {
-  buildPresenceHoursFromCbexplorerStreams,
-  CbexplorerStreamSession,
+  buildPresenceHoursFromMultiSource,
   computeActivitySummary,
   recordPresenceTick,
 } from '../utils/activityStats';
@@ -97,27 +97,33 @@ export interface BatchActivitySyncState {
   updatedCount: number;
 }
 
-function applyCbexplorerStreamsToModel(
+function applyMultiSourceTelemetryToModel(
   model: ModelRecord,
-  streams: CbexplorerStreamSession[],
+  telemetry: MultiSourceModelTelemetry,
   nowDate: Date,
   nowIso: string
-): { model: ModelRecord; streamsCount: number; tracked30dHours: number } {
-  const merged = buildPresenceHoursFromCbexplorerStreams(
-    streams,
+): {
+  model: ModelRecord;
+  streamsCount: number;
+  tracked30dHours: number;
+  verifiedSourcesCount: number;
+  summary: string;
+} {
+  const merged = buildPresenceHoursFromMultiSource(
+    telemetry,
     model.presenceHours,
     nowDate
   );
   const existingLiveMs = model.lastSeenLiveAt
     ? Date.parse(model.lastSeenLiveAt)
     : 0;
-  const fetchedLiveMs = merged.latestStreamEndAt
-    ? Date.parse(merged.latestStreamEndAt)
+  const fetchedLiveMs = merged.latestActivityAt
+    ? Date.parse(merged.latestActivityAt)
     : 0;
   const nextLastSeenLiveAt =
     Number.isFinite(fetchedLiveMs) &&
     fetchedLiveMs > (Number.isFinite(existingLiveMs) ? existingLiveMs : 0)
-      ? merged.latestStreamEndAt
+      ? merged.latestActivityAt
       : model.lastSeenLiveAt;
 
   const updatedModel: ModelRecord = {
@@ -125,12 +131,22 @@ function applyCbexplorerStreamsToModel(
     presenceHours: merged.presenceHours,
     activitySyncedAt: nowIso,
     lastSeenLiveAt: nextLastSeenLiveAt,
+    ...(merged.verifiedSources.length > 0
+      ? {
+          activityVerifiedSources: merged.verifiedSources,
+          activitySyncSummary: merged.summary,
+        }
+      : model.activityVerifiedSources
+        ? {}
+        : { activitySyncSummary: merged.summary }),
   };
 
   return {
     model: updatedModel,
     streamsCount: merged.streamsCount,
     tracked30dHours: computeActivitySummary(updatedModel, nowDate).tracked30DayHours,
+    verifiedSourcesCount: merged.verifiedSources.length,
+    summary: merged.summary,
   };
 }
 
@@ -2023,27 +2039,25 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
       const task = (async () => {
         try {
-          const url = `https://cbexplorer.com/api/internal/livestats/streams?modelName=${encodeURIComponent(
-            cleanUser
-          )}`;
-          const res = await desktopBridge.fetchLiveJson(url);
-          if (!res.ok || !Array.isArray(res.data)) {
-            const errMsg =
-              res.error || 'Could not load broadcast history from CBExplorer.';
+          const telemetry = await desktopBridge.fetchModelActivitySources({
+            username: cleanUser,
+            mode: 'full',
+          });
+          if (telemetry.sourcesSucceeded.length === 0) {
+            const errMsg = telemetry.crossVerification.summary || 'No recent activity data returned.';
             if (!options?.silent) {
-              notify(`CBExplorer history sync failed: ${errMsg}`, 'warning');
+              notify(`Schedule sync (@${cleanUser}): ${errMsg}`, 'warning');
             }
             return { ok: false, streamsCount: 0, error: errMsg };
           }
 
-          const streams = res.data as CbexplorerStreamSession[];
           const nowDate = new Date();
           const nowIso = nowDate.toISOString();
           const previewBase =
             latestDataRef.current.models.find((m) => m.id === modelId) ?? target;
-          const previewMerged = applyCbexplorerStreamsToModel(
+          const previewMerged = applyMultiSourceTelemetryToModel(
             previewBase,
-            streams,
+            telemetry,
             nowDate,
             nowIso
           );
@@ -2052,17 +2066,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             ...prev,
             models: prev.models.map((m) =>
               m.id === modelId
-                ? applyCbexplorerStreamsToModel(m, streams, nowDate, nowIso).model
+                ? applyMultiSourceTelemetryToModel(m, telemetry, nowDate, nowIso).model
                 : m
             ),
           }));
 
           if (!options?.silent) {
             notify(
-              previewMerged.streamsCount > 0
-                ? `Synced ${previewMerged.streamsCount} stream(s) from CBExplorer for @${cleanUser} (${previewMerged.tracked30dHours}h in last 30d).`
-                : `No recent CBExplorer stream history found for @${cleanUser}.`,
-              'info'
+              `@${cleanUser}: ${previewMerged.summary} (${previewMerged.tracked30dHours}h tracked in last 30d).`,
+              previewMerged.verifiedSourcesCount >= 2 ? 'success' : 'info'
             );
           }
 
@@ -2071,9 +2083,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           const errMsg =
             err instanceof Error
               ? err.message
-              : 'CBExplorer activity request failed.';
+              : 'Multi-source activity request failed.';
           if (!options?.silent) {
-            notify(`CBExplorer history sync failed: ${errMsg}`, 'warning');
+            notify(`Schedule sync failed: ${errMsg}`, 'warning');
           }
           return { ok: false, streamsCount: 0, error: errMsg };
         } finally {
@@ -2109,7 +2121,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       });
 
       if (targets.length === 0) {
-        notify('All model CBExplorer schedules are already up to date.', 'info');
+        notify('All model activity schedules are already up to date.', 'info');
         return;
       }
 
@@ -2125,7 +2137,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       let cursor = 0;
       let completed = 0;
       let updatedCount = 0;
-      const pendingPatches = new Map<string, CbexplorerStreamSession[]>();
+      const pendingPatches = new Map<string, MultiSourceModelTelemetry>();
 
       const flushPending = (persistToDisk: boolean) => {
         if (pendingPatches.size === 0) return;
@@ -2137,9 +2149,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           (prev) => ({
             ...prev,
             models: prev.models.map((m) => {
-              const streams = snapshotMap.get(m.id);
-              if (!streams) return m;
-              return applyCbexplorerStreamsToModel(m, streams, nowDate, nowIso).model;
+              const telemetry = snapshotMap.get(m.id);
+              if (!telemetry) return m;
+              return applyMultiSourceTelemetryToModel(m, telemetry, nowDate, nowIso).model;
             }),
           }),
           undefined,
@@ -2158,16 +2170,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             sanitizeUsername(model.username) || model.username.trim().toLowerCase();
           if (cleanUser) {
             try {
-              const url = `https://cbexplorer.com/api/internal/livestats/streams?modelName=${encodeURIComponent(
-                cleanUser
-              )}`;
-              const res = await desktopBridge.fetchLiveJson(url);
-              if (res.ok && Array.isArray(res.data)) {
-                pendingPatches.set(model.id, res.data as CbexplorerStreamSession[]);
+              const telemetry = await desktopBridge.fetchModelActivitySources({
+                username: cleanUser,
+                mode: 'fast',
+              });
+              if (telemetry.sourcesSucceeded.length > 0) {
+                pendingPatches.set(model.id, telemetry);
                 updatedCount += 1;
               }
             } catch {
-              // skip individual failure safely and continue queue
+              // skip transient error safely and continue queue
             }
           }
 
@@ -2181,6 +2193,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             total: targets.length,
             updatedCount,
           });
+
+          if (cursor < targets.length && !batchSyncCancelRef.current) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+          }
         }
       };
 
@@ -2190,8 +2206,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         flushPending(true);
         notify(
           batchSyncCancelRef.current
-            ? `Stopped CBExplorer schedule sync (${updatedCount} updated).`
-            : `Synced CBExplorer 90d schedules for ${updatedCount} of ${targets.length} model(s).`,
+            ? `Stopped schedule sync (${updatedCount} updated).`
+            : `Synced 30d schedules (Chaturfier + WebCamStats/Statbate) for ${updatedCount} of ${targets.length} model(s).`,
           batchSyncCancelRef.current ? 'info' : 'success'
         );
       } finally {

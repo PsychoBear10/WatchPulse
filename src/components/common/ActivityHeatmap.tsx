@@ -118,27 +118,34 @@ export const ActivityHeatmap: React.FC<ActivityHeatmapProps> = ({
         compact ? 'p-3' : 'p-3.5'
       } rounded-xl bg-black/30 border border-white/[0.08] space-y-3`}
     >
-      {/* Source Status & Manual CBExplorer Refresh */}
+      {/* Source Status & Multi-Source Activity Refresh */}
       <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
-        <span className="text-slate-400">
-          {syncing
-            ? 'Pulling 90d schedule from CBExplorer...'
-            : model.activitySyncedAt
-              ? `CBExplorer history · Synced ${formatRelativeAge(
-                  model.activitySyncedAt
-                )}`
-              : 'CBExplorer history · Waiting to sync'}
-        </span>
+        <div className="flex flex-col gap-0.5 min-w-0">
+          <span className="text-slate-400">
+            {syncing
+              ? 'Verifying schedule across Chaturfier, WebCamStats & Statbate...'
+              : model.activitySyncedAt
+                ? `Schedule history · Synced ${formatRelativeAge(
+                    model.activitySyncedAt
+                  )}`
+                : 'Schedule history · Waiting to sync'}
+          </span>
+          {model.activitySyncSummary && !syncing && (
+            <span className="text-[9px] text-emerald-300/80 truncate max-w-[340px]">
+              {model.activitySyncSummary}
+            </span>
+          )}
+        </div>
 
         <button
           type="button"
           onClick={handleManualSync}
           disabled={syncing}
-          title="Pull recent stream sessions directly from CBExplorer (works even when WatchPulse was closed)"
+          title="Pull and cross-verify recent stream history across Chaturfier, WebCamStats, Statbate & CBExplorer"
           className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-medium bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/30 disabled:opacity-50 transition-colors"
         >
           <RefreshCw className={`w-2.5 h-2.5 ${syncing ? 'animate-spin' : ''}`} />
-          {syncing ? 'Syncing...' : 'Sync CBExplorer'}
+          {syncing ? 'Syncing...' : 'Sync Schedule'}
         </button>
       </div>
 

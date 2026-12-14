@@ -44,6 +44,7 @@ import {
 } from '../src/utils/appDataSanitizer';
 import {
   buildPresenceHoursFromCbexplorerStreams,
+  buildPresenceHoursFromMultiSource,
   computeActivitySummary,
   computeWatchlistScheduleMatrix,
   getUsuallyLiveNowMeta,
@@ -119,6 +120,19 @@ import {
   runVaultHygieneSweep,
   sortAutoPruneCandidates,
 } from '../electron/vaultPruneHelpers';
+import {
+  buildCleanChromiumUserAgent,
+  isCbexplorerHost,
+  isCloudflareChallengeResponse,
+  shouldHaltBatchOnCbexplorerError,
+} from '../electron/cbexplorerHelpers';
+import {
+  mergeMultiSourceTelemetry,
+  parseCbexplorerStreamsJson,
+  parseChaturfierOverviewJson,
+  parseStatbateRoomHtml,
+  parseWebCamStatsHtml,
+} from '../electron/multiSourceActivityHelpers';
 
 test('sanitizeUsername extracts clean handle from URLs, handles, and extensions', () => {
   assert.equal(sanitizeUsername('https://chaturbate.com/seduza_hyun/'), 'seduza_hyun');
@@ -3454,4 +3468,156 @@ test('v4.1.1 smart auto-prune priority order, vault hygiene sweep, and DVR quali
   assert.equal(mainSan.settings.autoCheckUpdates, false);
   assert.equal(mainSan.models[0].dvrQualityCap, '480p');
   assert.equal(mainSan.models[1].dvrQualityCap, undefined);
+});
+
+test('v4.1.1 CBExplorer host matching, clean Chromium UA, and Cloudflare challenge fail-fast helpers', () => {
+  assert.equal(isCbexplorerHost('https://cbexplorer.com/api/internal/livestats/streams?modelName=a'), true);
+  assert.equal(isCbexplorerHost('https://www.cbexplorer.com/model'), true);
+  assert.equal(isCbexplorerHost('https://chaturbate.com/api/ts/roomlist/'), false);
+  assert.equal(isCbexplorerHost('not-a-url'), false);
+
+  const ua = buildCleanChromiumUserAgent('132.0.6834.210');
+  assert.ok(ua.includes('Chrome/132.0.6834.210'));
+  assert.ok(!ua.includes('WatchPulse'));
+
+  assert.equal(
+    isCloudflareChallengeResponse(403, { 'cf-mitigated': 'challenge' }, ''),
+    true
+  );
+  assert.equal(
+    isCloudflareChallengeResponse(403, { get: () => null }, '<html><title>Just a moment...</title></html>'),
+    true
+  );
+  assert.equal(
+    isCloudflareChallengeResponse(200, { 'cf-mitigated': 'challenge' }, ''),
+    false
+  );
+
+  assert.equal(shouldHaltBatchOnCbexplorerError(403, false), true);
+  assert.equal(shouldHaltBatchOnCbexplorerError(429, false), true);
+  assert.equal(shouldHaltBatchOnCbexplorerError(503, true), true);
+  assert.equal(shouldHaltBatchOnCbexplorerError(404, false), false);
+});
+
+test('v4.1.2 4-source activity parsers, cross-verification merge, WebCamStats heatmap fallback & sanitizers', () => {
+  const fixedNow = Date.UTC(2026, 11, 14, 20, 0, 0);
+
+  // 1. Chaturfier overview JSON parser
+  const chParsed = parseChaturfierOverviewJson(
+    {
+      ok: true,
+      sessions: [
+        {
+          id: 1,
+          viewers_avg: 12000,
+          viewers_max: 24000,
+          segments: [
+            {
+              start: '2026-12-10T04:00:00.000Z',
+              end: '2026-12-10T08:00:00.000Z',
+              status: 'public',
+            },
+            {
+              start: '2026-12-10T08:00:00.000Z',
+              end: '2026-12-10T08:30:00.000Z',
+              status: 'away',
+            },
+          ],
+        },
+      ],
+    },
+    fixedNow
+  );
+  assert.equal(chParsed.sessions.length, 1);
+  assert.equal(chParsed.latestEndAt, '2026-12-10T08:00:00.000Z');
+
+  // 2. WebCamStats HTML parser (`CAL`, `Last seen`, 30d table, and `#heatmap`)
+  const mockWcsHtml = `
+    <div>Last seen: 13.12.26 (1 days ago)</div>
+    <table class="heatmap-table"><tbody>
+      <tr><td class='day-label'>Sun</td><td title='10'></td><td title='20'></td><td title='0'></td></tr>
+      <tr><td class='day-label'>Thu</td><td title='0'></td><td title='5'></td><td title='15'></td></tr>
+    </tbody></table>
+    <tr><td>Time Online (hours)</td><td>10.5h</td><td>4.5h</td><td>200h</td></tr>
+    <script>const CAL = {"2026-12-13":{"online":240,"viewers":15000}};</script>
+  `;
+  const wcsParsed = parseWebCamStatsHtml(mockWcsHtml, fixedNow);
+  assert.equal(wcsParsed.hours30d, 4.5);
+  assert.equal(wcsParsed.calendarDailyMinutes?.['2026-12-13'], 240);
+  assert.equal(wcsParsed.utcHeatmapCounts?.[0][1], 20); // Sun 01 UTC
+  assert.equal(wcsParsed.utcHeatmapCounts?.[4][2], 15); // Thu 02 UTC
+  assert.equal(wcsParsed.lastSeenAt, '2026-12-13T12:00:00.000Z');
+
+  // 3. Statbate room HTML parser
+  const statbatePayload = JSON.stringify({
+    props: {
+      teaser: {
+        hasData: true,
+        activity: {
+          online: false,
+          lastSeenAt: '2026-12-14T10:30:00.000Z',
+          daysPerWeek: 5,
+          usualHours: { start: 3, end: 8 },
+        },
+      },
+    },
+  }).replace(/"/g, '&quot;');
+  const sbParsed = parseStatbateRoomHtml(`<div id="app" data-page="${statbatePayload}"></div>`, fixedNow);
+  assert.equal(sbParsed.lastSeenAt, '2026-12-14T10:30:00.000Z');
+  assert.equal(sbParsed.daysPerWeek, 5);
+  assert.deepEqual(sbParsed.usualHours, { start: 3, end: 8 });
+
+  // 4. Multi-source cross-verification picks newest lastSeenAt across sources & ignores blocked CBExplorer
+  const merged = mergeMultiSourceTelemetry({
+    username: 'seduza_hyun',
+    nowMs: fixedNow,
+    sourcesChecked: ['chaturfier', 'webcamstats', 'statbate', 'cbexplorer'],
+    sourcesSucceeded: ['chaturfier', 'webcamstats', 'statbate'],
+    blockedSources: ['cbexplorer'],
+    chaturfier: chParsed,
+    cbexplorer: parseCbexplorerStreamsJson(null, fixedNow),
+    webcamstats: wcsParsed,
+    statbate: sbParsed,
+  });
+  assert.equal(merged.latestSeenAt, '2026-12-14T10:30:00.000Z');
+  assert.equal(merged.crossVerification.confidence, 'high');
+  assert.ok(merged.crossVerification.summary.includes('Chaturfier'));
+  assert.ok(merged.crossVerification.summary.includes('WebCamStats'));
+  assert.ok(merged.crossVerification.summary.includes('Statbate'));
+
+  // 5. Fallback local bucket synthesis when Chaturfier has no sessions but WebCamStats CAL + heatmap exist
+  const fallbackOnly = mergeMultiSourceTelemetry({
+    username: 'fallback_cam',
+    nowMs: fixedNow,
+    sourcesChecked: ['chaturfier', 'webcamstats'],
+    sourcesSucceeded: ['webcamstats'],
+    blockedSources: [],
+    chaturfier: { sessions: [] },
+    webcamstats: wcsParsed,
+  });
+  const synthesized = buildPresenceHoursFromMultiSource(
+    fallbackOnly,
+    undefined,
+    new Date(fixedNow)
+  );
+  const totalSynthesizedMins = Object.values(synthesized.presenceHours).reduce((a, b) => a + b, 0);
+  assert.ok(totalSynthesizedMins >= 60); // 240 mins spread across weighted Sun UTC hours (capped <=60 per hour slot)
+  assert.equal(synthesized.latestActivityAt, '2026-12-13T12:00:00.000Z');
+
+  // 6. Sanitizers preserve activityVerifiedSources & activitySyncSummary
+  const clientSan = sanitizeClientAppData({
+    models: [
+      {
+        id: 'm1',
+        username: 'alpha',
+        activityVerifiedSources: ['chaturfier', 'statbate', 'bogus_source'],
+        activitySyncSummary: 'Verified: Chaturfier (12 segs) + Statbate',
+      },
+    ],
+  });
+  assert.deepEqual(clientSan.models[0].activityVerifiedSources, ['chaturfier', 'statbate']);
+  assert.equal(
+    clientSan.models[0].activitySyncSummary,
+    'Verified: Chaturfier (12 segs) + Statbate'
+  );
 });

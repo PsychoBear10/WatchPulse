@@ -17,6 +17,7 @@ import {
   LiveFeedConfig,
   LiveRoomInfo,
   LiveStreamResolveResult,
+  MultiSourceModelTelemetry,
   OpenFileResult,
   OpenImageResult,
   PipParams,
@@ -959,5 +960,27 @@ export const desktopBridge = {
       return window.electronAPI.onUpdateStatusChanged(callback);
     }
     return () => {};
+  },
+
+  async fetchModelActivitySources(params: {
+    username: string;
+    mode?: 'full' | 'fast';
+  }): Promise<MultiSourceModelTelemetry> {
+    if (window.electronAPI?.fetchModelActivitySources) {
+      return window.electronAPI.fetchModelActivitySources(params);
+    }
+    return {
+      username: params.username,
+      fetchedAt: new Date().toISOString(),
+      sourcesChecked: [],
+      sourcesSucceeded: [],
+      blockedSources: [],
+      sessions: [],
+      crossVerification: {
+        confidence: 'none',
+        sourcesCount: 0,
+        summary: '4-source schedule sync requires the desktop app.',
+      },
+    };
   },
 };

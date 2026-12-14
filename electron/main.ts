@@ -19,6 +19,18 @@ import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DvrManager } from './dvrManager';
+import { isCloudflareChallengeResponse } from './cbexplorerHelpers';
+import {
+  ActivitySyncSourceId,
+  MultiSourceModelTelemetry,
+  ParsedStatbateRoom,
+  ParsedWebCamStats,
+  mergeMultiSourceTelemetry,
+  parseCbexplorerStreamsJson,
+  parseChaturfierOverviewJson,
+  parseStatbateRoomHtml,
+  parseWebCamStatsHtml,
+} from './multiSourceActivityHelpers';
 import { diagLog } from './diagnosticLogger';
 import { detectFfmpeg } from './ffmpegUtils';
 import { liveHlsRelay } from './liveHlsRelay';
@@ -1039,6 +1051,36 @@ async function resolveLiveStreamDirect(
   }
 }
 
+let cbexplorerSessionBlocked = false;
+
+async function fetchExternalText(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 10_000
+): Promise<{
+  ok: boolean;
+  status: number;
+  text: string;
+  cfChallenge: boolean;
+}> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await net.fetch(url, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    const cfChallenge = isCloudflareChallengeResponse(res.status, res.headers, text);
+    return { ok: res.ok, status: res.status, text, cfChallenge };
+  } catch {
+    return { ok: false, status: 0, text: '', cfChallenge: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function sendToMainWindow(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
@@ -1458,7 +1500,7 @@ function registerIpcHandlers(): void {
         const headers: Record<string, string> = {
           Accept: 'application/json, text/plain, */*',
           'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 WatchPulse/3.0',
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 WatchPulse/4.1.2',
         };
         if (authHeader) {
           headers.Authorization = authHeader;
@@ -1473,14 +1515,32 @@ function registerIpcHandlers(): void {
         const latencyMs = Date.now() - started;
         const contentType = res.headers.get('content-type') || '';
         const text = await res.text();
+        const cfChallenge = isCloudflareChallengeResponse(res.status, res.headers, text);
 
         if (!res.ok) {
+          if (cfChallenge || res.status >= 500) {
+            let host = rawUrl;
+            try {
+              host = new URL(rawUrl).host;
+            } catch {
+              // ignore URL parse error
+            }
+            diagLog.warn('feed', 'Upstream JSON fetch non-OK', {
+              host,
+              status: res.status,
+              cfChallenge,
+              latencyMs,
+            });
+          }
           return {
             ok: false,
             status: res.status,
             latencyMs,
             contentType,
-            error: `HTTP ${res.status} ${res.statusText}`.trim(),
+            cfChallenge: cfChallenge || undefined,
+            error: cfChallenge
+              ? `Cloudflare verification required (HTTP ${res.status})`
+              : `HTTP ${res.status} ${res.statusText}`.trim(),
             rawSnippet: text.slice(0, 260),
           };
         }
@@ -2301,6 +2361,174 @@ function registerIpcHandlers(): void {
       const res = await checkGitHubForUpdates(Boolean(manual));
       sendToMainWindow('app:updateStatusChanged', res);
       return res;
+    }
+  );
+
+  ipcMain.handle(
+    'activity:fetchModelSources',
+    async (
+      _event,
+      params: { username: string; mode?: 'full' | 'fast' }
+    ): Promise<MultiSourceModelTelemetry> => {
+      const cleanUser = String(params?.username || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]/g, '');
+      const mode = params?.mode === 'fast' ? 'fast' : 'full';
+      const nowMs = Date.now();
+      const baseHeaders = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 WatchPulse/4.1.2',
+      };
+
+      const sourcesChecked: ActivitySyncSourceId[] = [];
+      const sourcesSucceeded: ActivitySyncSourceId[] = [];
+      const blockedSources: ActivitySyncSourceId[] = [];
+
+      let chResult: ReturnType<typeof parseChaturfierOverviewJson> | undefined;
+      let cbResult: ReturnType<typeof parseCbexplorerStreamsJson> | undefined;
+      let wcsResult: ParsedWebCamStats | undefined;
+      let sbResult: ParsedStatbateRoom | undefined;
+
+      const runChaturfier = async () => {
+        sourcesChecked.push('chaturfier');
+        const res = await fetchExternalText(
+          `https://chaturfier.com/api/sessions/overview/${encodeURIComponent(cleanUser)}/`,
+          {
+            ...baseHeaders,
+            Accept: 'application/json',
+            Referer: `https://chaturfier.com/cams/${encodeURIComponent(cleanUser)}/`,
+          }
+        );
+        if (res.cfChallenge || res.status === 403) {
+          blockedSources.push('chaturfier');
+          return;
+        }
+        if (res.ok && res.text) {
+          try {
+            const json = JSON.parse(res.text);
+            const parsed = parseChaturfierOverviewJson(json, nowMs);
+            if (parsed.sessions.length > 0 || (json && json.ok === true)) {
+              chResult = parsed;
+              if (parsed.sessions.length > 0) {
+                sourcesSucceeded.push('chaturfier');
+              }
+            }
+          } catch {
+            // ignore non-JSON
+          }
+        }
+      };
+
+      const runWebCamStats = async () => {
+        sourcesChecked.push('webcamstats');
+        const res = await fetchExternalText(
+          `https://webcamstats.com/user-${encodeURIComponent(cleanUser)}.html`,
+          { ...baseHeaders, Accept: 'text/html,application/xhtml+xml' }
+        );
+        if (res.cfChallenge || res.status === 403) {
+          blockedSources.push('webcamstats');
+          return;
+        }
+        if (res.ok && res.text) {
+          const parsed = parseWebCamStatsHtml(res.text, nowMs);
+          if (parsed.calendarDailyMinutes || parsed.utcHeatmapCounts || parsed.lastSeenAt) {
+            wcsResult = parsed;
+            sourcesSucceeded.push('webcamstats');
+          }
+        }
+      };
+
+      const runStatbate = async () => {
+        sourcesChecked.push('statbate');
+        const res = await fetchExternalText(
+          `https://plus.statbate.net/room/chaturbate/${encodeURIComponent(cleanUser)}`,
+          { ...baseHeaders, Accept: 'text/html,application/xhtml+xml' }
+        );
+        if (res.cfChallenge || res.status === 403) {
+          blockedSources.push('statbate');
+          return;
+        }
+        if (res.ok && res.text) {
+          const parsed = parseStatbateRoomHtml(res.text, nowMs);
+          if (parsed.lastSeenAt || parsed.usualHours || parsed.daysPerWeek !== undefined) {
+            sbResult = parsed;
+            sourcesSucceeded.push('statbate');
+          }
+        }
+      };
+
+      const runCbexplorerOpportunistic = async () => {
+        if (cbexplorerSessionBlocked) {
+          blockedSources.push('cbexplorer');
+          return;
+        }
+        sourcesChecked.push('cbexplorer');
+        const res = await fetchExternalText(
+          `https://cbexplorer.com/api/internal/livestats/streams?modelName=${encodeURIComponent(
+            cleanUser
+          )}`,
+          { ...baseHeaders, Accept: 'application/json' },
+          6000
+        );
+        if (res.cfChallenge || res.status === 403) {
+          cbexplorerSessionBlocked = true;
+          blockedSources.push('cbexplorer');
+          diagLog.info(
+            'activity',
+            'CBExplorer returned Cloudflare 403; skipping silently for rest of session'
+          );
+          return;
+        }
+        if (res.ok && res.text) {
+          try {
+            const parsed = parseCbexplorerStreamsJson(JSON.parse(res.text), nowMs);
+            if (parsed.sessions.length > 0) {
+              cbResult = parsed;
+              sourcesSucceeded.push('cbexplorer');
+            }
+          } catch {
+            // ignore non-JSON
+          }
+        }
+      };
+
+      if (!cleanUser) {
+        return mergeMultiSourceTelemetry({
+          username: cleanUser,
+          nowMs,
+          sourcesChecked,
+          sourcesSucceeded,
+          blockedSources,
+        });
+      }
+
+      if (mode === 'fast') {
+        await Promise.all([runChaturfier(), runCbexplorerOpportunistic()]);
+        // Automatically verify via WebCamStats & Statbate when Chaturfier has no recent segments
+        if ((chResult?.sessions.length ?? 0) === 0) {
+          await Promise.all([runWebCamStats(), runStatbate()]);
+        }
+      } else {
+        await Promise.all([
+          runChaturfier(),
+          runWebCamStats(),
+          runStatbate(),
+          runCbexplorerOpportunistic(),
+        ]);
+      }
+
+      return mergeMultiSourceTelemetry({
+        username: cleanUser,
+        nowMs,
+        sourcesChecked,
+        sourcesSucceeded,
+        blockedSources,
+        chaturfier: chResult,
+        cbexplorer: cbResult,
+        webcamstats: wcsResult,
+        statbate: sbResult,
+      });
     }
   );
 }

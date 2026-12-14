@@ -21,6 +21,8 @@ import {
   AppInfo,
   AppSettings,
   DvrStatusSnapshot,
+  GitHubUpdateCheckResult,
+  HygieneSweepResult,
   ImportCandidate,
   InboxConfig,
   LiveRoomInfo,
@@ -258,6 +260,10 @@ interface AppContextValue {
       note?: string;
     }
   ) => void;
+  updateInfo: GitHubUpdateCheckResult | null;
+  isCheckingUpdates: boolean;
+  checkForUpdates: (manual?: boolean) => Promise<GitHubUpdateCheckResult | null>;
+  runVaultHygieneSweep: () => Promise<HygieneSweepResult | null>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -373,6 +379,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   })());
 
   const [backupSnoozeTick, setBackupSnoozeTick] = useState(0);
+  const [updateInfo, setUpdateInfo] = useState<GitHubUpdateCheckResult | null>(null);
+  const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const saveTimerRef = useRef<number | null>(null);
   const savedBadgeTimerRef = useRef<number | null>(null);
   const lazyFlushTimerRef = useRef<number | null>(null);
@@ -413,6 +421,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, 4200);
       toastTimersRef.current.set(id, timer);
+      if ((tone === 'error' || tone === 'warning') && desktopBridge.isElectron()) {
+        desktopBridge.writeDiagnosticLog({
+          level: tone === 'error' ? 'ERROR' : 'WARN',
+          source: 'toast',
+          event: message,
+        });
+      }
     },
     []
   );
@@ -491,6 +506,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
               models: initialDemotion.models,
             };
             void desktopBridge.saveData(hydrated);
+            desktopBridge.writeDiagnosticLog({
+              level: 'INFO',
+              source: 'review',
+              event: 'Startup auto-demoted stale offline models to Unsorted',
+              details: { demotedCount: initialDemotion.demotedCount },
+            });
           }
         }
 
@@ -2250,6 +2271,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           `Moved ${demoted.demotedCount} model(s) to Unsorted (offline for ${staleDays}+ days)`,
           'info'
         );
+        desktopBridge.writeDiagnosticLog({
+          level: 'INFO',
+          source: 'review',
+          event: 'Auto-demoted stale offline models to Unsorted',
+          details: { demotedCount: demoted.demotedCount, staleDays },
+        });
       }
     };
 
@@ -2266,6 +2293,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         username: m.username,
         tierId: m.tierId,
         autoDvr: m.autoDvr,
+        dvrQualityCap: m.dvrQualityCap,
         thumbnailPinned: m.thumbnailPinned,
         thumbnail: m.thumbnail,
       })),
@@ -2334,14 +2362,57 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       notify(msg, 'info');
     });
 
+    const unsubUpdates = desktopBridge.onUpdateStatusChanged((info) => {
+      setUpdateInfo(info);
+    });
+
     return () => {
       unsubStatus();
       unsubVodDownloads();
       unsubFinished();
       unsubSnap();
       unsubRecovery();
+      unsubUpdates();
     };
   }, [commitData, notify]);
+
+  const checkForUpdates = useCallback(async (manual = true) => {
+    setIsCheckingUpdates(true);
+    try {
+      const res = await desktopBridge.checkForUpdates(manual);
+      setUpdateInfo(res);
+      if (manual) {
+        if (res.error) {
+          notify(`Update check failed: ${res.error}`, 'error');
+        } else if (res.hasUpdate) {
+          notify(`WatchPulse v${res.latestVersion} is available on GitHub!`, 'success');
+        } else {
+          notify(`You are running the latest version (v${res.currentVersion}).`, 'info');
+        }
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      setIsCheckingUpdates(false);
+    }
+  }, [notify]);
+
+  const runVaultHygieneSweep = useCallback(async () => {
+    const res = await desktopBridge.runVaultHygieneSweep();
+    if (!res) return null;
+    const total = res.removedSidecars + res.removedStoryboards + res.removedStagingFiles;
+    if (total > 0) {
+      const freedMb = (res.freedBytes / (1024 * 1024)).toFixed(1);
+      notify(
+        `Hygiene sweep removed ${total} orphan file${total === 1 ? '' : 's'} (${freedMb} MB freed)`,
+        'success'
+      );
+    } else {
+      notify('Vault hygiene check clean — no orphan sidecars, strips, or stale staging files found.', 'info');
+    }
+    return res;
+  }, [notify]);
 
   const toggleModelAutoDvr = useCallback(
     (modelId: string) => {
@@ -2835,6 +2906,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       recordModelStrike,
       removeModelStrike,
       resolveTierReview,
+      updateInfo,
+      isCheckingUpdates,
+      checkForUpdates,
+      runVaultHygieneSweep,
     }),
     [
       data,
@@ -2900,6 +2975,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       recordModelStrike,
       removeModelStrike,
       resolveTierReview,
+      updateInfo,
+      isCheckingUpdates,
+      checkForUpdates,
+      runVaultHygieneSweep,
     ]
   );
 

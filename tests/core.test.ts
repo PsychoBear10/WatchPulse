@@ -95,6 +95,30 @@ import {
   parseChapterDatafileJson,
   sanitizeVodChaptersList,
 } from '../src/utils/vodChapters';
+import {
+  DIAGNOSTIC_WINDOW_MS,
+  filterDiagnosticEntriesWithinWindow,
+  formatDiagnosticExportDocument,
+  redactSensitiveText,
+  sanitizeDiagnosticDetails,
+} from '../electron/diagnosticHelpers';
+import {
+  compareVersions,
+  isAllowedGitHubWatchPulseUrl,
+  parseVersionTuple,
+} from '../electron/updateHelpers';
+import {
+  detectLiveChapterTransition,
+  normalizeRoomSubjectForChapter,
+} from '../electron/dvrChapterHelpers';
+import {
+  createFfmpegProgressParser,
+  getStoryboardTileCount,
+} from '../electron/ffmpegProgressHelpers';
+import {
+  runVaultHygieneSweep,
+  sortAutoPruneCandidates,
+} from '../electron/vaultPruneHelpers';
 
 test('sanitizeUsername extracts clean handle from URLs, handles, and extensions', () => {
   assert.equal(sanitizeUsername('https://chaturbate.com/seduza_hyun/'), 'seduza_hyun');
@@ -3202,4 +3226,232 @@ test('v4.1.0: persisted viewState helpers validate and survive SSR/corrupt JSON'
   } finally {
     (globalThis as { window?: unknown }).window = prevWin;
   }
+});
+
+test('v4.1.1 diagnostic logger helpers redact secrets, filter 2h window, and format report', () => {
+  const rawUrl =
+    'https://edge29-sin.live.mmcdn.com/v1/chunklist.m3u8?session=abc123&token=secret999&wm=mywm';
+  const redacted = redactSensitiveText(rawUrl);
+  assert.ok(!redacted.includes('abc123'));
+  assert.ok(!redacted.includes('secret999'));
+  assert.ok(!redacted.includes('mywm'));
+  assert.ok(redacted.includes('edge29-sin.live.mmcdn.com'));
+  assert.ok(redacted.includes('[REDACTED]'));
+
+  const san = sanitizeDiagnosticDetails({
+    authHeader: 'Bearer super_secret_token_xyz',
+    token: 'tok_123',
+    nestedUrl: rawUrl,
+    username: 'seduza_hyun',
+  }) as Record<string, unknown>;
+  assert.equal(san.authHeader, '[REDACTED]');
+  assert.equal(san.token, '[REDACTED]');
+  assert.equal(san.username, 'seduza_hyun');
+  assert.ok(String(san.nestedUrl).includes('token=[REDACTED]'));
+
+  const nowMs = Date.UTC(2026, 11, 14, 18, 0, 0);
+  const filtered = filterDiagnosticEntriesWithinWindow(
+    [
+      { ts: 't1', ms: nowMs - DIAGNOSTIC_WINDOW_MS - 10_000, level: 'INFO', source: 'old', event: 'too old' },
+      { ts: 't2', ms: nowMs - 60_000, level: 'WARN', source: 'dvr', event: 'inside window' },
+    ],
+    nowMs
+  );
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].source, 'dvr');
+
+  const doc = formatDiagnosticExportDocument(
+    { appVersion: '4.1.1', authHeader: 'Bearer hidden' },
+    filtered,
+    '2026-12-14T18:00:00.000Z'
+  );
+  assert.ok(doc.includes('WatchPulse 2-Hour Developer Diagnostic Report'));
+  assert.ok(doc.includes('Included Entries (last 2h): 1'));
+  assert.ok(!doc.includes('hidden'));
+  assert.ok(doc.includes('[WARN] [dvr] inside window'));
+});
+
+test('v4.1.1 GitHub update checker version comparison and URL allowlist', () => {
+  assert.deepEqual(parseVersionTuple('v4.1.1'), [4, 1, 1]);
+  assert.deepEqual(parseVersionTuple('v4.09'), [4, 0, 9]);
+  assert.equal(compareVersions('v4.1.1', '4.1.0'), 1);
+  assert.equal(compareVersions('4.1.0', 'v4.09'), 1);
+  assert.equal(compareVersions('4.1.1', '4.1.1'), 0);
+  assert.equal(compareVersions('4.1.0', '4.1.1'), -1);
+
+  assert.equal(
+    isAllowedGitHubWatchPulseUrl('https://github.com/PsychoBear10/WatchPulse/releases/tag/v4.1.1'),
+    true
+  );
+  assert.equal(
+    isAllowedGitHubWatchPulseUrl('https://objects.githubusercontent.com/github-production-release-asset/123'),
+    true
+  );
+  assert.equal(
+    isAllowedGitHubWatchPulseUrl('https://evil.example.com/PsychoBear10/WatchPulse/WatchPulse-Setup.exe'),
+    false
+  );
+  assert.equal(
+    isAllowedGitHubWatchPulseUrl('http://github.com/PsychoBear10/WatchPulse/releases'),
+    false
+  );
+});
+
+test('v4.1.1 FFmpeg progress parser, 20-tile storyboard thresholds, and auto-chapter transitions', () => {
+  assert.equal(getStoryboardTileCount(4), 6);
+  assert.equal(getStoryboardTileCount(6), 12);
+  assert.equal(getStoryboardTileCount(11.9), 12);
+  assert.equal(getStoryboardTileCount(12), 20);
+  assert.equal(getStoryboardTileCount(3600), 20);
+
+  const updates: Array<{ outTimeSec?: number; bytes?: number; speedText?: string }> = [];
+  const feed = createFfmpegProgressParser((patch) => updates.push(patch));
+  feed('out_time_us=15500000\ntotal_size=10485760\nspeed=12.4x\nprogress=continue\n');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].outTimeSec, 15.5);
+  assert.equal(updates[0].bytes, 10485760);
+  assert.equal(updates[0].speedText, '12.4x');
+
+  // Auto-chapter show transition rate-limited >= 60s, goal transition >= 180s
+  assert.equal(normalizeRoomSubjectForChapter('  Goal:   Cumshow  '), 'Goal: Cumshow');
+  const showChange = detectLiveChapterTransition({
+    offsetSec: 120,
+    prevShowType: 'public',
+    nextShowType: 'private',
+    prevSubject: 'Chilling',
+    nextSubject: 'Private Show!',
+    lastGoalChapterAtSec: 0,
+    lastShowChapterAtSec: 0,
+  });
+  assert.equal(showChange.marker?.kind, 'show_change');
+  assert.equal(showChange.marker?.label, 'Show: PRIVATE');
+
+  const throttledGoal = detectLiveChapterTransition({
+    offsetSec: 100,
+    prevShowType: 'public',
+    nextShowType: 'public',
+    prevSubject: 'Old Goal 100',
+    nextSubject: 'New Goal 500 Tokens',
+    lastGoalChapterAtSec: 0,
+    lastShowChapterAtSec: 0,
+  });
+  assert.equal(throttledGoal.marker, undefined);
+
+  const validGoal = detectLiveChapterTransition({
+    offsetSec: 200,
+    prevShowType: 'public',
+    nextShowType: 'public',
+    prevSubject: 'Old Goal 100',
+    nextSubject: 'New Goal 500 Tokens',
+    lastGoalChapterAtSec: 0,
+    lastShowChapterAtSec: 0,
+  });
+  assert.equal(validGoal.marker?.kind, 'goal_change');
+  assert.equal(validGoal.marker?.label, 'Goal: New Goal 500 Tokens');
+});
+
+test('v4.1.1 smart auto-prune priority order, vault hygiene sweep, and DVR quality cap sanitization', async () => {
+  const makeRec = (
+    name: string,
+    opts: { createdAt: string; isClip?: boolean; backedUpToCloud?: boolean; isStarred?: boolean }
+  ) => ({
+    id: name,
+    username: 'seduza_hyun',
+    fileName: `${name}.mp4`,
+    filePath: `/vault/${name}.mp4`,
+    mediaUrl: `local-media://vault?path=${name}.mp4`,
+    createdAt: opts.createdAt,
+    durationSec: 60,
+    sizeBytes: 1000,
+    hasAudio: true,
+    isClip: Boolean(opts.isClip),
+    isStarred: Boolean(opts.isStarred),
+    backedUpToCloud: Boolean(opts.backedUpToCloud),
+    markers: [],
+  });
+
+  const ordered = sortAutoPruneCandidates([
+    makeRec('starred_rec', { createdAt: '2026-01-01T00:00:00Z', backedUpToCloud: true, isStarred: true }),
+    makeRec('unbacked_clip_old', { createdAt: '2026-01-02T00:00:00Z', isClip: true }),
+    makeRec('backed_clip_old', { createdAt: '2026-01-03T00:00:00Z', isClip: true, backedUpToCloud: true }),
+    makeRec('unbacked_rec_new', { createdAt: '2026-01-05T00:00:00Z' }),
+    makeRec('unbacked_rec_old', { createdAt: '2026-01-04T00:00:00Z' }),
+    makeRec('backed_rec_new', { createdAt: '2026-01-07T00:00:00Z', backedUpToCloud: true }),
+    makeRec('backed_rec_old', { createdAt: '2026-01-06T00:00:00Z', backedUpToCloud: true }),
+  ]);
+  assert.deepEqual(
+    ordered.map((r) => r.id),
+    [
+      'backed_rec_old',
+      'backed_rec_new',
+      'unbacked_rec_old',
+      'unbacked_rec_new',
+      'backed_clip_old',
+      'unbacked_clip_old',
+    ]
+  );
+
+  // Vault Hygiene Sweep deletes orphaned sidecars, orphan .strip.jpg, and dead staging .ts, keeping live assets
+  const tmpVault = await fs.mkdtemp(path.join(os.tmpdir(), 'wp_hygiene_test_'));
+  try {
+    const modelDir = path.join(tmpVault, 'seduza_hyun');
+    const recDir = path.join(modelDir, 'recordings');
+    const sbDir = path.join(modelDir, '.storyboards');
+    const stDir = path.join(modelDir, '.staging');
+    await fs.mkdir(recDir, { recursive: true });
+    await fs.mkdir(sbDir, { recursive: true });
+    await fs.mkdir(stDir, { recursive: true });
+
+    await fs.writeFile(path.join(recDir, 'valid.mp4'), 'video');
+    await fs.writeFile(path.join(recDir, 'valid.mp4.meta.json'), '{}');
+    await fs.writeFile(path.join(recDir, 'deleted.mp4.meta.json'), '{}'); // orphan sidecar
+
+    await fs.writeFile(path.join(sbDir, 'valid.mp4.strip.jpg'), 'strip');
+    await fs.writeFile(path.join(sbDir, 'deleted.mp4.strip.jpg'), 'orphan_strip');
+    await fs.writeFile(path.join(sbDir, 'vodthumb_123.jpg'), 'vodthumb'); // preserved
+
+    const activeStaging = path.join(stDir, 'active.recording.ts');
+    const staleStaging = path.join(stDir, 'stale.recording.ts');
+    await fs.writeFile(activeStaging, 'live_ts');
+    await fs.writeFile(staleStaging, 'dead_ts');
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    await fs.utimes(staleStaging, eightDaysAgo, eightDaysAgo);
+
+    const sweep = await runVaultHygieneSweep(tmpVault, new Set([activeStaging]));
+    assert.equal(sweep.removedSidecars, 1);
+    assert.equal(sweep.removedStoryboards, 1);
+    assert.equal(sweep.removedStagingFiles, 1);
+    assert.ok(sweep.freedBytes > 0);
+
+    // Ensure valid & active files remain untouched
+    await fs.access(path.join(recDir, 'valid.mp4.meta.json'));
+    await fs.access(path.join(sbDir, 'valid.mp4.strip.jpg'));
+    await fs.access(path.join(sbDir, 'vodthumb_123.jpg'));
+    await fs.access(activeStaging);
+  } finally {
+    await fs.rm(tmpVault, { recursive: true, force: true });
+  }
+
+  // Per-model dvrQualityCap + autoCheckUpdates survive sanitization cleanly
+  const clientSan = sanitizeClientAppData({
+    settings: { autoCheckUpdates: false },
+    models: [
+      { id: 'm1', username: 'alpha', dvrQualityCap: '720p' },
+      { id: 'm2', username: 'beta', dvrQualityCap: 'invalid_cap' },
+    ],
+  });
+  assert.equal(clientSan.settings.autoCheckUpdates, false);
+  assert.equal(clientSan.models[0].dvrQualityCap, '720p');
+  assert.equal(clientSan.models[1].dvrQualityCap, undefined);
+
+  const mainSan = sanitizeAppData({
+    settings: { autoCheckUpdates: false },
+    models: [
+      { id: 'm1', username: 'alpha', dvrQualityCap: '480p' },
+      { id: 'm2', username: 'beta', dvrQualityCap: 'bad' },
+    ],
+  });
+  assert.equal(mainSan.settings.autoCheckUpdates, false);
+  assert.equal(mainSan.models[0].dvrQualityCap, '480p');
+  assert.equal(mainSan.models[1].dvrQualityCap, undefined);
 });

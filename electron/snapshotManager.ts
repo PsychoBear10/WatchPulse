@@ -4,6 +4,7 @@ import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { captureHlsSingleFrame } from './ffmpegUtils';
+import { diagLog } from './diagnosticLogger';
 import { enforceSnapshotPerModelCap } from './snapshotRetention';
 import {
   DvrSyncPayload,
@@ -58,12 +59,12 @@ export class SnapshotManager {
   private tickTimer: NodeJS.Timeout | null = null;
   private latestPayload: DvrSyncPayload | null = null;
   private getFfmpeg: () => FfmpegStatus;
-  private resolveStream: (username: string) => Promise<{ ok: boolean; hlsUrl?: string }>;
+  private resolveStream: (username: string) => Promise<{ ok: boolean; hlsUrl?: string; error?: string }>;
   private onCaptured: (evt: SnapshotCapturedEvent) => void;
 
   constructor(opts: {
     getFfmpeg: () => FfmpegStatus;
-    resolveStream: (username: string) => Promise<{ ok: boolean; hlsUrl?: string }>;
+    resolveStream: (username: string) => Promise<{ ok: boolean; hlsUrl?: string; error?: string }>;
     onCaptured: (evt: SnapshotCapturedEvent) => void;
   }) {
     this.getFfmpeg = opts.getFfmpeg;
@@ -205,10 +206,14 @@ export class SnapshotManager {
       const ffmpeg = this.getFfmpeg();
 
       let captured = false;
+      let streamFailReason: string | undefined;
       if (ffmpeg.available) {
         const resolved = await this.resolveStream(username);
         if (resolved.ok && resolved.hlsUrl) {
           captured = await captureHlsSingleFrame(ffmpeg, resolved.hlsUrl, destPath);
+          if (!captured) streamFailReason = 'ffmpeg single-frame capture returned false';
+        } else {
+          streamFailReason = resolved.error || 'HLS resolve returned no URL';
         }
       }
 
@@ -225,14 +230,21 @@ export class SnapshotManager {
               captured = true;
             }
           }
-        } catch {
-          // ignore fallback image error
+        } catch (fallbackErr) {
+          diagLog.warn('snapshot', 'Fallback thumbnail fetch failed', {
+            username,
+            error: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+          });
         } finally {
           clearTimeout(timer);
         }
       }
 
       if (!captured || !fsSync.existsSync(destPath)) {
+        diagLog.warn('snapshot', 'Auto snapshot failed', {
+          username,
+          reason: streamFailReason || 'no fallback image captured',
+        });
         tracker.retryAfterMs = Date.now() + 90_000;
         return;
       }
@@ -283,8 +295,12 @@ export class SnapshotManager {
           livePrimaryThumb
         );
       }
-    } catch {
+    } catch (err) {
       await fs.unlink(destPath).catch(() => {});
+      diagLog.error('snapshot', 'Auto snapshot capture exception', {
+        username,
+        error: err instanceof Error ? err.message : String(err),
+      });
       tracker.retryAfterMs = Date.now() + 90_000;
     }
   }
@@ -329,6 +345,10 @@ export class SnapshotManager {
 
     if (!captured || !fsSync.existsSync(destPath)) {
       await fs.unlink(destPath).catch(() => {});
+      diagLog.warn('snapshot', 'Manual/stream snapshot failed', {
+        username: uname,
+        source: params.source,
+      });
       return null;
     }
 

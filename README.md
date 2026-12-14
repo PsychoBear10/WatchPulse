@@ -2,7 +2,7 @@
 ### The Private, Keyboard-First Chaturbate Cam Monitor, Auto-DVR & Watchlist Studio
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/Release-v4.1.0-brightgreen.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
+[![Latest Release](https://img.shields.io/badge/Release-v4.1.1-brightgreen.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows-blue.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
 
 > **WatchPulse** is a fast, clean, and completely private Windows desktop application designed to track your favorite Chaturbate models, record live streams automatically in the background (Auto-DVR), preview cams silently, manage recordings & external VODs (including native `mega.nz` embeds) in a built-in Local Vault, and organize models into custom playlists with easy hotkeys, strike reviews, and drag-and-drop boards.
@@ -15,10 +15,10 @@
 
 Getting started takes less than a minute:
 
-1. Go to the **[Latest Release (v4.1.0)](https://github.com/PsychoBear10/WatchPulse/releases/latest)**.
+1. Go to the **[Latest Release (v4.1.1)](https://github.com/PsychoBear10/WatchPulse/releases/latest)**.
 2. Download your preferred version:
-   - **`WatchPulse-4.1.0-Setup.exe`** *(Recommended)* — Quick installer with native app icons, desktop shortcut, window position memory, and seamless in-place updates.
-   - **`WatchPulse-4.1.0-Portable.exe`** — Portable version. Just double-click to run without installing anything.
+   - **`WatchPulse-4.1.1-Setup.exe`** *(Recommended)* — Quick installer with native app icons, desktop shortcut, window position memory, and seamless in-place updates.
+   - **`WatchPulse-4.1.1-Portable.exe`** — Portable version. Just double-click to run without installing anything.
 3. Open the app, paste a few model usernames or profile links, and you're ready to go!
 
 ---
@@ -39,17 +39,18 @@ Getting started takes less than a minute:
 ### 🎥 Zero-Lag Crash-Safe Auto-DVR (Set & Forget Recording)
 - **Full Audio + Video with Zero Audio Drift:** Captures live HLS streams in the background (even when tiles are muted or minimized) using WatchPulse's built-in loopback HLS relay, clock-preserved capture, and sample-locked AAC finalization.
 - **Power-Failure Safe:** Writes into crash-safe `.ts` staging files named cleanly in local time (`DD-MM-YY (HH-MM).mp4`) and losslessly converts finished streams into fast-seeking `.mp4` videos with automatic startup recovery after power loss.
-- **Per-Model & Tier Rules + Guardrails:** Toggle Auto-DVR per model or across entire tiers, with built-in limits for max concurrent recordings, quality caps (`Source` / `1080p` / `720p` / `480p`), Vault GB caps, and free disk space safety floors.
+- **Per-Model & Tier Rules + Guardrails:** Toggle Auto-DVR per model or across entire tiers, override **DVR Recording Quality Caps** (`Global Default` / `Source` / `1080p` / `720p` / `480p`) per model, and enforce global limits for max concurrent recordings, Vault GB caps, and free disk space safety floors.
+- **Live Finalization Progress & Auto-Chapters:** Track real-time A/V sync, `.ts → .mp4` remuxing, and storyboard progress bars right in the top DVR popover and Vault, with automatic **goal-change** and **show-change** chapter markers captured alongside viewer spikes.
 
 ### 🎞️ Model-First Local Vault, Batch Tools & Smooth Clip Trimmer
 - **Model Directory (`Ctrl + 5`):** Browse fast-indexed liquid-glass Model Vault Cards with hero thumbnails, storage usage, `Rec · Clips · Snaps` counts, **Regular / Compact** density toggle, and pulsing `● REC` indicators. Clicking any model opens her dedicated **Recordings**, **Clips**, **Snapshots**, and **External VOD** workspace.
 - **Batch Select & Cleanup:** Multi-select Recordings, Clips, or Snapshots to **Select All**, **Star / Unstar**, **Delete Selected**, or bulk **Delete Unstarred** in one click.
 - **External VOD, Native `mega.nz` & Chapter Datafiles:** Stream online video URLs, local PC files, or `mega.nz` links/embeds directly inside WatchPulse's built-in player, download online VODs in the background, and export/link portable `.chapters.json` chapter datafiles alongside cloud links.
-- **Ranged Video Chapters & Instant Copy Trimmer:** Add `Start → End` Video Chapters with scene descriptions, step frame-by-frame, and trim highlight clips using a smooth dual-handle timeline with **Instant Copy** (lossless, near-zero CPU) or optional exact re-encoding.
-- **Purge Queue & Low-Storage Cloud Backup Reminders:** Get optional alerts when Vault storage approaches capacity, track what's **Backed Up**, link cloud VODs before cleanup, and browse snapshots with an arrow-key Lightbox.
+- **Ranged Video Chapters & Instant Copy Trimmer:** Add `Start → End` Video Chapters with scene descriptions, step frame-by-frame, preview smooth **20-tile hover storyboards**, and trim highlight clips using a smooth dual-handle timeline with **Instant Copy** (lossless, near-zero CPU) or optional exact re-encoding.
+- **Smart Auto-Prune, Vault Hygiene & Backup Reminders:** Protects starred media and clips using a smart 4-tier auto-prune priority order, sweeps orphan sidecars/stale staging files cleanly, alerts when storage nears capacity, and tracks **Backed Up** status alongside an arrow-key Snapshot Lightbox.
 
 ### 📸 Hands-Free Smart Auto-Thumbnailer
-- **Automatic Snapshots:** Periodically captures clean 16:9 preview snapshots whenever models go Public Live (skipping intro screens) and promotes fresh card avatars—while **Pinned** and **Starred** snapshots stay protected from rolling retention limits.
+- **Automatic Snapshots:** Periodically captures clean 16:9 preview snapshots whenever models go Public Live (at configurable `10m`–`120m` intervals, skipping intro screens) and promotes fresh card avatars—while **Pinned** and **Starred** snapshots stay protected from rolling retention limits.
 
 ### 🗂️ Rapid Triage, Strike System & Custom Playlists
 - **Unified Review Queue & Hover Scrubbing:** Merges pending **Strike Reviews** and **Due for Re-sort** models into one streamlined Triage Deck with hover storyboard/snapshot scrubbing and single-key playlist sorting.
@@ -57,9 +58,10 @@ Getting started takes less than a minute:
 - **Strict 1mo+ Auto-Demotion & 1-Click Return Restore:** Models offline for 14+ days show a pink **`2w+`** badge; models hitting 30+ days inactive earn a red **`1mo+`** badge and auto-demote to Unsorted with a **`Previously: <Playlist>`** origin badge and **1-click `Restore to <Playlist>`** button if they come back online.
 - **Visual Kanban Board & Master Grid:** Drag and drop models between playlist columns or search/bulk-edit everything in the Data Grid.
 
-### 🖥️ Windows System Tray & Silent Startup
+### 🖥️ Windows System Tray, Updates & Diagnostics
 - **Background Tray Daemon:** Minimizing hides WatchPulse cleanly into the Windows System Tray while keeping Auto-DVR, live polling, and Auto-Thumbnailer running at full speed.
 - **Optional Silent Boot Start:** Launch silently inside the System Tray (`--tray-boot`) when Windows starts.
+- **Built-In Update Checker & 2h Diagnostic Export:** Checks GitHub Releases (`PsychoBear10/WatchPulse`) for new versions, and includes a rolling 2-hour secret-redacted diagnostic log exporter in Settings → Advanced for fast troubleshooting.
 
 ### 🎨 Apple-Style Liquid Glass, Themes & Window Controls
 - **Liquid Glass & Live Organic Mesh Aura:** Frosted 28px acrylic panels with squircle corners and 60fps GPU-accelerated ambient background orbs.

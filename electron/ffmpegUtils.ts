@@ -6,7 +6,15 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import { DvrQualityCap, FfmpegStatus } from './types';
+import {
+  FfmpegProgressUpdate,
+  createFfmpegProgressParser,
+  getStoryboardTileCount,
+} from './ffmpegProgressHelpers';
 import { liveHlsRelay } from './liveHlsRelay';
+
+export { createFfmpegProgressParser, getStoryboardTileCount };
+export type { FfmpegProgressUpdate };
 
 const execFileAsync = promisify(execFile);
 
@@ -177,14 +185,22 @@ export async function detectFfmpeg(customPath?: string): Promise<FfmpegStatus> {
 export async function runFfmpegCommand(
   ffmpegPath: string,
   args: string[],
-  timeoutMs = 120_000
+  timeoutMs = 120_000,
+  onProgress?: (update: FfmpegProgressUpdate) => void
 ): Promise<{ ok: boolean; stderr: string }> {
   return new Promise((resolve) => {
     let stderr = '';
     const proc = spawn(ffmpegPath, args, {
       windowsHide: true,
-      stdio: ['ignore', 'ignore', 'pipe'],
+      stdio: ['ignore', onProgress ? 'pipe' : 'ignore', 'pipe'],
     });
+
+    if (onProgress && proc.stdout) {
+      const feed = createFfmpegProgressParser(onProgress);
+      proc.stdout.on('data', (chunk: Buffer) => {
+        feed(chunk.toString('utf8'));
+      });
+    }
 
     const timer = setTimeout(() => {
       try {
@@ -507,7 +523,12 @@ async function probeTsSyncOffsets(
 export async function remuxTsToMp4(
   ffmpegStatus: FfmpegStatus,
   tsPath: string,
-  mp4Path: string
+  mp4Path: string,
+  onProgress?: (info: {
+    phase: 'remuxing' | 'transcoding';
+    outTimeSec: number;
+    speedText: string;
+  }) => void
 ): Promise<{ ok: boolean; error?: string }> {
   if (!ffmpegStatus.ffmpegPath) {
     return { ok: false, error: 'FFmpeg unavailable.' };
@@ -516,6 +537,17 @@ export async function remuxTsToMp4(
   await fs.mkdir(path.dirname(mp4Path), { recursive: true });
 
   const syncMeta = await probeTsSyncOffsets(ffmpegStatus, tsPath);
+
+  let lastTimeSec = 0;
+  let lastSpeed = '';
+  const makeProgressHandler = (phase: 'remuxing' | 'transcoding') =>
+    onProgress
+      ? (u: FfmpegProgressUpdate) => {
+          if (u.outTimeSec !== undefined) lastTimeSec = u.outTimeSec;
+          if (u.speedText !== undefined) lastSpeed = u.speedText;
+          onProgress({ phase, outTimeSec: lastTimeSec, speedText: lastSpeed });
+        }
+      : undefined;
 
   // Attempt 1 (When Audio exists): Lossless video (-c:v copy, near-zero CPU) + exact
   // keyframe-overlap trim & clock-locked AAC audio resampling to eliminate A/V drift & lag.
@@ -545,9 +577,15 @@ export async function remuxTsToMp4(
       'make_zero',
       '-movflags',
       '+faststart',
+      ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
       mp4Path,
     ];
-    const rSync = await runFfmpegCommand(ffmpegStatus.ffmpegPath, syncAudioArgs, 600_000);
+    const rSync = await runFfmpegCommand(
+      ffmpegStatus.ffmpegPath,
+      syncAudioArgs,
+      600_000,
+      makeProgressHandler('remuxing')
+    );
     if (rSync.ok && fsSync.existsSync(mp4Path)) {
       const st = await fs.stat(mp4Path);
       if (st.size > 1024) return { ok: true };
@@ -575,9 +613,15 @@ export async function remuxTsToMp4(
     'make_zero',
     '-movflags',
     '+faststart',
+    ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
     mp4Path,
   ];
-  const r1 = await runFfmpegCommand(ffmpegStatus.ffmpegPath, fastArgs, 300_000);
+  const r1 = await runFfmpegCommand(
+    ffmpegStatus.ffmpegPath,
+    fastArgs,
+    300_000,
+    makeProgressHandler('remuxing')
+  );
   if (r1.ok && fsSync.existsSync(mp4Path)) {
     const st = await fs.stat(mp4Path);
     if (st.size > 1024) return { ok: true };
@@ -602,15 +646,23 @@ export async function remuxTsToMp4(
     'make_zero',
     '-movflags',
     '+faststart',
+    ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
     mp4Path,
   ];
-  const r2 = await runFfmpegCommand(ffmpegStatus.ffmpegPath, plainCopyArgs, 300_000);
+  const r2 = await runFfmpegCommand(
+    ffmpegStatus.ffmpegPath,
+    plainCopyArgs,
+    300_000,
+    makeProgressHandler('remuxing')
+  );
   if (r2.ok && fsSync.existsSync(mp4Path)) {
     const st = await fs.stat(mp4Path);
     if (st.size > 1024) return { ok: true };
   }
 
   // Attempt 4: Clean H.264/AAC transcode fallback with explicit async A/V clock alignment
+  lastTimeSec = 0;
+  lastSpeed = '';
   const transcodeArgs = [
     '-y',
     '-err_detect',
@@ -637,9 +689,15 @@ export async function remuxTsToMp4(
     'make_zero',
     '-movflags',
     '+faststart',
+    ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
     mp4Path,
   ];
-  const r3 = await runFfmpegCommand(ffmpegStatus.ffmpegPath, transcodeArgs, 900_000);
+  const r3 = await runFfmpegCommand(
+    ffmpegStatus.ffmpegPath,
+    transcodeArgs,
+    900_000,
+    makeProgressHandler('transcoding')
+  );
   if (r3.ok && fsSync.existsSync(mp4Path)) {
     const st = await fs.stat(mp4Path);
     if (st.size > 1024) return { ok: true };
@@ -702,12 +760,12 @@ export async function generateStoryboardStrip(
     const tileFilter =
       'setsar=1,scale=320:180:force_original_aspect_ratio=decrease,pad=320:180:(ow-iw)/2:(oh-ih)/2:black';
     if (durationSec >= 3) {
-      const cols = 6;
+      const cols = getStoryboardTileCount(durationSec);
       // Fast input-side seeks avoid decoding entire multi-hour recordings sequentially
       const seekInputs: string[] = [];
       const filterParts: string[] = [];
       for (let i = 0; i < cols; i += 1) {
-        const pct = 0.06 + (i / (cols - 1)) * 0.86;
+        const pct = 0.04 + (i / (cols - 1)) * 0.9;
         const t = Math.max(0, Math.min(durationSec - 0.5, durationSec * pct));
         seekInputs.push('-ss', t.toFixed(2), '-i', mp4Path);
         filterParts.push(`[${i}:v]${tileFilter}[v${i}]`);
@@ -727,7 +785,7 @@ export async function generateStoryboardStrip(
         '4',
         destJpgPath,
       ];
-      const fastRes = await runFfmpegCommand(ffmpegStatus.ffmpegPath, fastArgs, 35_000);
+      const fastRes = await runFfmpegCommand(ffmpegStatus.ffmpegPath, fastArgs, 55_000);
       if (fastRes.ok && fsSync.existsSync(destJpgPath)) {
         return true;
       }
@@ -745,7 +803,7 @@ export async function generateStoryboardStrip(
         '4',
         destJpgPath,
       ];
-      const res = await runFfmpegCommand(ffmpegStatus.ffmpegPath, args, 60_000);
+      const res = await runFfmpegCommand(ffmpegStatus.ffmpegPath, args, 90_000);
       if (res.ok && fsSync.existsSync(destJpgPath)) {
         return true;
       }

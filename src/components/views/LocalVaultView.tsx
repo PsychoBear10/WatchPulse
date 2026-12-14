@@ -50,6 +50,7 @@ import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
 import {
   CustomLink,
+  DvrQualityCap,
   VaultMarker,
   VaultOverviewData,
   VaultRecordingItem,
@@ -476,7 +477,8 @@ const VideoRecordingCard: React.FC<{
   onDelete,
 }) => {
   const [hoverRatio, setHoverRatio] = useState<number | null>(null);
-  const stripIsMultiFrame = useStoryboardStripProbe(item.storyboardUrl);
+  const stripTileCount = useStoryboardStripProbe(item.storyboardUrl);
+  const effectiveCols = stripTileCount > 0 ? stripTileCount : 6;
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -486,8 +488,10 @@ const VideoRecordingCard: React.FC<{
   };
 
   const frameIdx =
-    hoverRatio !== null ? Math.min(5, Math.floor(hoverRatio * 6)) : 0;
-  const bgPosX = `${(frameIdx / 5) * 100}%`;
+    hoverRatio !== null
+      ? Math.min(effectiveCols - 1, Math.floor(hoverRatio * effectiveCols))
+      : 0;
+  const bgPosX = `${effectiveCols > 1 ? (frameIdx / (effectiveCols - 1)) * 100 : 0}%`;
   const hoverSeconds =
     hoverRatio !== null && item.durationSec > 0
       ? Math.round(hoverRatio * item.durationSec)
@@ -509,12 +513,12 @@ const VideoRecordingCard: React.FC<{
         className="relative aspect-video bg-black/70 cursor-pointer overflow-hidden"
       >
         {item.storyboardUrl ? (
-          stripIsMultiFrame ? (
+          stripTileCount > 0 ? (
             <div
               className="w-full h-full bg-no-repeat transition-[background-position] duration-75"
               style={{
                 backgroundImage: `url("${item.storyboardUrl}")`,
-                backgroundSize: '600% 100%',
+                backgroundSize: `${effectiveCols * 100}% 100%`,
                 backgroundPosition: `${bgPosX} center`,
               }}
             />
@@ -698,11 +702,13 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     cancelBackgroundVodDownload,
     backupSnoozedUntilMs,
     snoozeBackupReminder,
+    runVaultHygieneSweep,
     notify,
   } = useAppStore();
 
   const [vaultData, setVaultData] = useState<VaultOverviewData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [hygieneBusy, setHygieneBusy] = useState(false);
 
   // Top-level directory vs dedicated per-model menu
   const [openedUsername, setOpenedUsername] = useState<string | null>(
@@ -2390,11 +2396,23 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     [data.settings.dvr, freeBytes, totalDiskBytes, usedBytes]
   );
 
-  // Oldest-first list of ONLY unstarred videos (recordings & clips) eligible for auto-purge.
-  // Snapshots and starred videos are strictly excluded.
+  // Smart 4-tier oldest-first list of unstarred videos eligible for auto-purge:
+  // 1. Cloud-Backed Full Recordings -> 2. Unbacked Full -> 3. Cloud-Backed Clips -> 4. Unbacked Clips
+  // Snapshots and starred items are strictly excluded.
   const purgeQueueAll = useMemo(() => {
+    const priority = (r: VaultRecordingItem): number => {
+      if (!r.isClip && r.backedUpToCloud) return 0;
+      if (!r.isClip && !r.backedUpToCloud) return 1;
+      if (r.isClip && r.backedUpToCloud) return 2;
+      return 3;
+    };
     const list = (vaultData?.recordings ?? []).filter((r) => !r.isStarred);
-    return [...list].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    return [...list].sort((a, b) => {
+      const pa = priority(a);
+      const pb = priority(b);
+      if (pa !== pb) return pa - pb;
+      return Date.parse(a.createdAt) - Date.parse(b.createdAt);
+    });
   }, [vaultData?.recordings]);
 
   const purgeQueueFiltered = useMemo(() => {
@@ -2604,6 +2622,35 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             </button>
           )}
 
+          {openedBucket && (() => {
+            const openedModel = modelMap.get(openedBucket.username);
+            if (!openedModel) return null;
+            const globalCap = data.settings.dvr?.qualityCap === 'source' ? 'Source' : data.settings.dvr?.qualityCap || '1080p';
+            return (
+              <select
+                value={openedModel.dvrQualityCap ?? ''}
+                onChange={(e) => {
+                  const nextCap = (e.target.value as DvrQualityCap | '') || undefined;
+                  updateModel(openedModel.id, { dvrQualityCap: nextCap });
+                  notify(
+                    nextCap
+                      ? `@${openedModel.username} DVR cap set to ${nextCap === 'source' ? 'Source' : nextCap}`
+                      : `@${openedModel.username} DVR cap reset to global (${globalCap})`,
+                    'info'
+                  );
+                }}
+                title="Per-model DVR recording quality cap override"
+                className="studio-input !w-auto text-xs !py-1.5 cursor-pointer"
+              >
+                <option value="">Cap: Global ({globalCap})</option>
+                <option value="source">Cap: Source</option>
+                <option value="1080p">Cap: 1080p</option>
+                <option value="720p">Cap: 720p</option>
+                <option value="480p">Cap: 480p</option>
+              </select>
+            );
+          })()}
+
           <button
             type="button"
             onClick={() =>
@@ -2613,6 +2660,27 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
           >
             <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
           </button>
+
+          {!openedBucket && desktopBridge.isElectron() && (
+            <button
+              type="button"
+              disabled={hygieneBusy}
+              onClick={async () => {
+                setHygieneBusy(true);
+                try {
+                  await runVaultHygieneSweep();
+                  await loadVault();
+                } finally {
+                  setHygieneBusy(false);
+                }
+              }}
+              title="Clean orphan .meta.json sidecars, orphan .strip.jpg storyboards, and stale (>=7d) staging .ts files"
+              className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+              <span>{hygieneBusy ? 'Sweeping...' : 'Hygiene'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -2700,6 +2768,58 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Live A/V Sync Finalization & .ts -> .mp4 Remux Progress Banner */}
+      {(dvrStatus?.finalizingTasks?.length ?? 0) > 0 && (
+        <div className="rounded-2xl px-4 py-2.5 border border-amber-400/35 bg-amber-500/[0.08] space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs font-semibold text-amber-100">
+            <span className="flex items-center gap-1.5">
+              <Film className="w-3.5 h-3.5 text-amber-300 animate-pulse" />
+              Finalizing A/V Sync &amp; Remuxing ({dvrStatus?.finalizingTasks?.length})
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+            {dvrStatus?.finalizingTasks?.map((task) => {
+              const phaseLabel =
+                task.phase === 'probing'
+                  ? 'Probing PTS'
+                  : task.phase === 'remuxing'
+                    ? 'A/V Sync Remux'
+                    : task.phase === 'transcoding'
+                      ? 'A/V Sync Re-encode'
+                      : 'Storyboard';
+              return (
+                <div
+                  key={task.id}
+                  className="p-2 rounded-xl bg-black/30 border border-amber-400/20 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="font-semibold text-white truncate">
+                      @{task.username} · {phaseLabel}
+                    </span>
+                    <span className="font-mono text-amber-200 shrink-0">
+                      {task.progressPct > 0 ? `${Math.round(task.progressPct)}%` : 'Working'}
+                      {task.speedText ? ` · ${task.speedText}` : ''}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-black/45 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full bg-amber-400 transition-all duration-300 ${
+                        task.progressPct <= 0 ? 'w-1/2 animate-pulse' : ''
+                      }`}
+                      style={
+                        task.progressPct > 0
+                          ? { width: `${Math.min(100, task.progressPct)}%` }
+                          : undefined
+                      }
+                    />
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
@@ -2856,7 +2976,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               </div>
             ) : (
               <div className="text-[11px] text-slate-400">
-                Oldest-first auto-purge order · Starred videos &amp; snapshots excluded
+                Smart auto-purge: Cloud-Backed Full → Unbacked Full → Cloud-Backed Clips → Unbacked Clips (oldest first) · Starred &amp; snapshots excluded
               </div>
             )}
           </div>
@@ -3079,6 +3199,14 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                           {bucket.thumbnailPinned && (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-black/65 text-emerald-300 border border-emerald-400/35 backdrop-blur-md">
                               <Lock className="w-2.5 h-2.5" /> PINNED
+                            </span>
+                          )}
+
+                          {modelMap.get(bucket.username)?.dvrQualityCap && (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-mono font-semibold bg-black/70 text-indigo-200 border border-indigo-400/40 backdrop-blur-md">
+                              {modelMap.get(bucket.username)?.dvrQualityCap === 'source'
+                                ? 'Source'
+                                : modelMap.get(bucket.username)?.dvrQualityCap}
                             </span>
                           )}
                         </div>

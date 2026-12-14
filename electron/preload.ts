@@ -3,12 +3,16 @@ import {
   ActiveExternalVodDownload,
   AppData,
   AppInfo,
+  DiagnosticExportResult,
+  DiagnosticLogInput,
   DvrStatusSnapshot,
   DvrSyncPayload,
   ExternalVodDownloadResult,
   ExternalVodResolveResult,
   ExternalVodThumbnailResult,
   FfmpegStatus,
+  GitHubUpdateCheckResult,
+  HygieneSweepResult,
   LiveFetchResult,
   LiveRoomInfo,
   LiveStreamResolveResult,
@@ -244,6 +248,23 @@ const electronAPI = {
     const handler = (_event: Electron.IpcRendererEvent, msg: string) => callback(msg);
     ipcRenderer.on('dvr:recoveryNotice', handler);
     return () => ipcRenderer.removeListener('dvr:recoveryNotice', handler);
+  },
+  writeDiagnosticLog: (entry: DiagnosticLogInput): void => {
+    ipcRenderer.send('log:write', entry);
+  },
+  exportDiagnosticLog: (): Promise<DiagnosticExportResult> =>
+    ipcRenderer.invoke('log:export2h'),
+  runVaultHygieneSweep: (): Promise<HygieneSweepResult> =>
+    ipcRenderer.invoke('vault:hygieneSweep'),
+  checkForUpdates: (manual = false): Promise<GitHubUpdateCheckResult> =>
+    ipcRenderer.invoke('app:checkForUpdates', manual),
+  onUpdateStatusChanged: (
+    callback: (info: GitHubUpdateCheckResult) => void
+  ): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, info: GitHubUpdateCheckResult) =>
+      callback(info);
+    ipcRenderer.on('app:updateStatusChanged', handler);
+    return () => ipcRenderer.removeListener('app:updateStatusChanged', handler);
   },
 };
 

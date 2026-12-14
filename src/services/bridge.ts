@@ -2,6 +2,8 @@ import {
   ActiveExternalVodDownload,
   AppData,
   AppInfo,
+  DiagnosticExportResult,
+  DiagnosticLogInput,
   DvrSettings,
   DvrStatusSnapshot,
   DvrSyncPayload,
@@ -9,6 +11,8 @@ import {
   ExternalVodResolveResult,
   ExternalVodThumbnailResult,
   FfmpegStatus,
+  GitHubUpdateCheckResult,
+  HygieneSweepResult,
   LiveFetchResult,
   LiveFeedConfig,
   LiveRoomInfo,
@@ -159,6 +163,7 @@ export function createDefaultAppData(): AppData {
       defaultPromoThreshold: 3,
       defaultDemoThreshold: 3,
       autoDropOfflineStreams: false,
+      autoCheckUpdates: true,
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',
@@ -904,6 +909,54 @@ export const desktopBridge = {
   onRecoveryNotice(callback: (message: string) => void): (() => void) {
     if (window.electronAPI?.onRecoveryNotice) {
       return window.electronAPI.onRecoveryNotice(callback);
+    }
+    return () => {};
+  },
+
+  writeDiagnosticLog(entry: DiagnosticLogInput): void {
+    try {
+      window.electronAPI?.writeDiagnosticLog?.(entry);
+    } catch {
+      // ignore
+    }
+  },
+
+  async exportDiagnosticLog(): Promise<DiagnosticExportResult> {
+    if (window.electronAPI?.exportDiagnosticLog) {
+      return window.electronAPI.exportDiagnosticLog();
+    }
+    return { canceled: false, error: 'Diagnostic log export requires the desktop app.' };
+  },
+
+  async runVaultHygieneSweep(): Promise<HygieneSweepResult> {
+    if (window.electronAPI?.runVaultHygieneSweep) {
+      return window.electronAPI.runVaultHygieneSweep();
+    }
+    return {
+      removedSidecars: 0,
+      removedStoryboards: 0,
+      removedStagingFiles: 0,
+      freedBytes: 0,
+    };
+  },
+
+  async checkForUpdates(manual = false): Promise<GitHubUpdateCheckResult> {
+    if (window.electronAPI?.checkForUpdates) {
+      return window.electronAPI.checkForUpdates(manual);
+    }
+    return {
+      hasUpdate: false,
+      currentVersion: 'web',
+      latestVersion: 'web',
+      releaseUrl: 'https://github.com/PsychoBear10/WatchPulse/releases',
+      checkedAt: new Date().toISOString(),
+      error: 'GitHub update check requires the desktop app.',
+    };
+  },
+
+  onUpdateStatusChanged(callback: (info: GitHubUpdateCheckResult) => void): (() => void) {
+    if (window.electronAPI?.onUpdateStatusChanged) {
+      return window.electronAPI.onUpdateStatusChanged(callback);
     }
     return () => {};
   },

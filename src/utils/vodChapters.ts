@@ -66,7 +66,12 @@ export function sanitizeVodChaptersList(
       ...(endSec !== undefined ? { endSec } : {}),
       label: rawLabel.slice(0, 120),
       ...(description ? { description: description.slice(0, 400) } : {}),
-      kind: item.kind === 'viewer_spike' ? 'viewer_spike' : 'manual',
+      kind:
+        item.kind === 'viewer_spike' ||
+        item.kind === 'goal_change' ||
+        item.kind === 'show_change'
+          ? item.kind
+          : 'manual',
       ...(viewers !== undefined ? { viewers } : {}),
       createdAt:
         typeof item.createdAt === 'string' && Number.isFinite(Date.parse(item.createdAt))

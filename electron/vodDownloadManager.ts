@@ -7,6 +7,7 @@ import {
   HLS_FFMPEG_LEGACY_PERMISSIVE_ARGS,
   HLS_FFMPEG_PERMISSIVE_ARGS,
   STREAM_BROWSER_UA,
+  createFfmpegProgressParser,
   generateStoryboardStrip,
   probeMediaFile,
   runFfmpegCommand,
@@ -361,62 +362,30 @@ export class VodDownloadManager {
           });
           job.proc = proc;
 
-          let stdoutBuf = '';
-          proc.stdout?.on('data', (chunk: Buffer) => {
-            stdoutBuf += chunk.toString('utf8');
-            const lines = stdoutBuf.split(/\r?\n/);
-            stdoutBuf = lines.pop() ?? '';
-            let dirty = false;
-            for (const line of lines) {
-              const eq = line.indexOf('=');
-              if (eq <= 0) continue;
-              const k = line.slice(0, eq).trim();
-              const v = line.slice(eq + 1).trim();
-              if (k === 'out_time_us' || k === 'out_time_ms') {
-                const micro = Number.parseInt(v, 10);
-                if (Number.isFinite(micro) && micro >= 0) {
-                  job.state.outTimeSec = micro / 1_000_000;
-                  if (job.state.durationSec > 0) {
-                    job.state.progressPct = Math.min(
-                      99,
-                      Math.round((job.state.outTimeSec / job.state.durationSec) * 100)
-                    );
-                  }
-                  dirty = true;
-                }
-              } else if (k === 'out_time') {
-                const hm = v.match(/(\d+):(\d+):(\d+(?:\.\d+)?)/);
-                if (hm) {
-                  const sec =
-                    Number.parseInt(hm[1], 10) * 3600 +
-                    Number.parseInt(hm[2], 10) * 60 +
-                    Number.parseFloat(hm[3]);
-                  if (Number.isFinite(sec) && sec >= 0) {
-                    job.state.outTimeSec = sec;
-                    if (job.state.durationSec > 0) {
-                      job.state.progressPct = Math.min(
-                        99,
-                        Math.round((sec / job.state.durationSec) * 100)
-                      );
-                    }
-                    dirty = true;
-                  }
-                }
-              } else if (k === 'total_size') {
-                const sz = Number.parseInt(v, 10);
-                if (Number.isFinite(sz) && sz >= 0) {
-                  job.state.downloadedBytes = sz;
-                  dirty = true;
-                }
-              } else if (k === 'speed') {
-                job.state.speedText = v;
+          const feedProgress = createFfmpegProgressParser((u) => {
+            if (u.outTimeSec !== undefined) {
+              job.state.outTimeSec = u.outTimeSec;
+              if (job.state.durationSec > 0) {
+                job.state.progressPct = Math.min(
+                  99,
+                  Math.round((job.state.outTimeSec / job.state.durationSec) * 100)
+                );
               }
             }
+            if (u.bytes !== undefined) {
+              job.state.downloadedBytes = u.bytes;
+            }
+            if (u.speedText !== undefined) {
+              job.state.speedText = u.speedText;
+            }
             const now = Date.now();
-            if (dirty && now - lastEmitMs > 350) {
+            if (now - lastEmitMs > 350) {
               lastEmitMs = now;
               this.emitChanged();
             }
+          });
+          proc.stdout?.on('data', (chunk: Buffer) => {
+            feedProgress(chunk.toString('utf8'));
           });
 
           proc.stderr?.on('data', (chunk: Buffer) => {

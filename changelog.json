@@ -7,6 +7,45 @@
   },
   "releases": [
     {
+      "displayVersion": "v4.1.1",
+      "semver": "4.1.1",
+      "date": "2026-12-14",
+      "releaseType": "2h Developer Diagnostics, A/V Remux Progress Bars, 20-Tile Storyboards, Per-Model DVR Caps, Auto-Chapters, Smart Prune, Vault Hygiene & GitHub Updates",
+      "summary": "Adds a rolling 2-hour redacted developer diagnostic logger & crash boundary with 1-click export, live A/V sync & .ts -> .mp4 remux progress bars, 20-tile storyboard scrub strips with dynamic aspect probing, 10m & 15m auto-snapshot intervals, per-model DVR recording quality cap overrides, automatic live goal/show-change chapters, smarter 4-tier auto-prune ordering protecting clips, Vault orphan Hygiene Sweep, and GitHub update checking against PsychoBear10/WatchPulse.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.0 — preserves all models, custom tiers, per-model DVR settings, strike ledgers, chapters, External VODs, and recordings cleanly while automatically upgrading legacy storyboards and cleaning orphan sidecars.",
+      "changes": [
+        {
+          "category": "Rolling 2-Hour Developer Diagnostic Logger & Crash Recovery",
+          "items": [
+            "Added rolling 2-hour 15-minute .jsonl diagnostic chunks in %APPDATA%\\watchpulse\\logs with automatic 50 MB size ceiling, non-blocking async flush queue, and strict token/session/wm/authHeader/cookie redaction (electron/diagnosticLogger.ts, electron/diagnosticHelpers.ts).",
+            "Captured main & renderer crash hooks, tray silent boot telemetry, FFmpeg stderr/HLS relay non-OK statuses, snapshot capture failures, offline auto-demotion events, and toast errors/warnings with a 1-click Export 2h Diagnostic Log button in Settings -> Advanced and an interactive ErrorBoundary crash screen."
+          ]
+        },
+        {
+          "category": "Live A/V Sync Remux Progress, 20-Tile Storyboards & Snapshot Intervals",
+          "items": [
+            "Shared FFmpeg -progress pipe:1 parsing across remuxTsToMp4 and External VOD downloads, streaming DvrStatusSnapshot.finalizingTasks progress bars, speed badges, and phases (Probing PTS, A/V Sync Remux, Re-encode, Storyboard) into TopNav Background Monitor and LocalVaultView.",
+            "Expanded storyboard strips up to 20 tiles (12 tiles for 6-12s, 6 tiles for <6s) with STORYBOARD_FORMAT_VERSION = 3 background backfill and dynamic natural-aspect tile detection in StoryboardHoverPreview.tsx & VideoRecordingCard.",
+            "Added Every 10 Minutes and Every 15 Minutes recurring live snapshot options in Settings -> Live, DVR & Snapshots."
+          ]
+        },
+        {
+          "category": "Per-Model DVR Quality Caps, Auto-Chapters, Smart Prune & Vault Hygiene",
+          "items": [
+            "Added per-model dvrQualityCap overrides (Global Default / Source / 1080p / 720p / 480p) inside Model Case File (ModelEditorModal) and LocalVaultView model headers, with active override badges on Vault directory cards.",
+            "Added automatic live goal_change (>=180s cooldown) and show_change (>=60s cooldown) chapter markers in DvrManager alongside viewer spikes, preserved cleanly across storage sanitizers and .chapters.json helpers.",
+            "Upgraded Auto-Prune and Vault Purge Queue to a 4-tier oldest-first priority order (Cloud-Backed Full Recordings -> Unbacked Full Recordings -> Cloud-Backed Clips -> Unbacked Clips, always protecting starred videos and snapshots) and added startup + on-demand Vault Hygiene Sweep (removing orphan .meta.json sidecars, orphan .strip.jpg storyboards, and dead staging .ts files >= 7d old)."
+          ]
+        },
+        {
+          "category": "GitHub Release Update Checker (PsychoBear10/WatchPulse)",
+          "items": [
+            "Added background & on-demand update checking against PsychoBear10/WatchPulse releases (electron/updateChecker.ts, electron/updateHelpers.ts) with strict GitHub URL allowlisting, toggleable startup check (autoCheckUpdates), a clickable Update pill in TopNav, and an Updates card in Settings -> General & Tray."
+          ]
+        }
+      ]
+    },
+    {
       "displayVersion": "v4.1.0",
       "semver": "4.1.0",
       "date": "2026-12-12",

@@ -3,6 +3,7 @@ import * as crypto from 'node:crypto';
 import * as http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Readable, pipeline } from 'node:stream';
+import { diagLog } from './diagnosticLogger';
 import {
   CHATURBATE_RELAY_HEADERS,
   SlidingUrlAllowlist,
@@ -88,6 +89,13 @@ export class LiveHlsRelay {
             signal: ac.signal,
           });
           clearTimeout(timeoutTimer);
+
+          if (!upstream.ok) {
+            diagLog.warn('hls-relay', 'Upstream non-OK response', {
+              status: upstream.status,
+              url: rawTargetUrl,
+            });
+          }
 
           if (upstream.url && isSafeHttpOrHttpsUrl(upstream.url) && upstream.url !== rawTargetUrl) {
             session.allowlist.allow(upstream.url, isHlsManifestUrl(upstream.url));

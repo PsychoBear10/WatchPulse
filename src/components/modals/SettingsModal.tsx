@@ -7,6 +7,8 @@ import {
   Check,
   CheckCircle2,
   CircleDot,
+  Download,
+  FileText,
   Film,
   FolderOpen,
   HardDrive,
@@ -19,6 +21,7 @@ import {
   Plus,
   Power,
   Radio,
+  RefreshCw,
   RotateCcw,
   Scale,
   ShieldCheck,
@@ -240,7 +243,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     refreshLiveFeed,
     dvrStatus,
     notify,
+    updateInfo,
+    isCheckingUpdates,
+    checkForUpdates,
+    runVaultHygieneSweep,
   } = useAppStore();
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [runningHygiene, setRunningHygiene] = useState(false);
 
   const sortedTiers = React.useMemo(
     () => [...data.tiers].sort((a, b) => a.order - b.order),
@@ -1162,6 +1171,114 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
+            {desktopBridge.isElectron() && (
+              <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Download className="w-4 h-4 text-emerald-400" />
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      Updates (GitHub Releases)
+                    </h3>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-mono text-slate-400">
+                      Installed: v{appInfo?.version || '4.1.1'}
+                    </span>
+                    {updateInfo?.hasUpdate ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40">
+                        v{updateInfo.latestVersion} available
+                      </span>
+                    ) : updateInfo && !updateInfo.error ? (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-white/5 text-slate-300 border border-white/10">
+                        Up to date
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+
+                <label className="flex items-start justify-between gap-4 cursor-pointer">
+                  <div>
+                    <span className="text-xs font-medium text-white block">
+                      Check GitHub automatically on startup
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Silently checks PsychoBear10/WatchPulse releases once per session without blocking startup.
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={data.settings.autoCheckUpdates !== false}
+                    onChange={(e) => updateSettings({ autoCheckUpdates: e.target.checked })}
+                    className="mt-1 accent-indigo-500"
+                  />
+                </label>
+
+                {updateInfo?.error && (
+                  <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/30 text-[11px] text-rose-200">
+                    Update check error: {updateInfo.error}
+                  </div>
+                )}
+
+                {updateInfo?.hasUpdate && (updateInfo.releaseTitle || updateInfo.releaseNotes) && (
+                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-400/30 text-[11px] text-emerald-100 space-y-1">
+                    {updateInfo.releaseTitle && (
+                      <div className="font-semibold">{updateInfo.releaseTitle}</div>
+                    )}
+                    {updateInfo.releaseNotes && (
+                      <div className="text-emerald-200/80 whitespace-pre-line line-clamp-4 font-sans">
+                        {updateInfo.releaseNotes}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isCheckingUpdates}
+                    onClick={() => void checkForUpdates(true)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.07] hover:bg-white/[0.14] border border-white/15 text-white disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 text-emerald-300 ${isCheckingUpdates ? 'animate-spin' : ''}`} />
+                    {isCheckingUpdates ? 'Checking...' : 'Check for Updates'}
+                  </button>
+
+                  {updateInfo?.hasUpdate ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void desktopBridge.openExternal(
+                          updateInfo.downloadUrl || updateInfo.releaseUrl
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-100"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download v{updateInfo.latestVersion}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void desktopBridge.openExternal(
+                          'https://github.com/PsychoBear10/WatchPulse/releases'
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.10] border border-white/10 text-slate-300"
+                    >
+                      View GitHub Releases
+                    </button>
+                  )}
+
+                  {updateInfo?.checkedAt && (
+                    <span className="text-[10px] text-slate-500 ml-auto">
+                      Last checked {new Date(updateInfo.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
               <div className="flex items-center gap-2">
                 <Keyboard className="w-4 h-4 text-indigo-300" />
@@ -1730,6 +1847,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }
                     className="studio-input text-xs"
                   >
+                    <option value={10}>Every 10 Minutes</option>
+                    <option value={15}>Every 15 Minutes</option>
                     <option value={30}>Every 30 Minutes</option>
                     <option value={45}>Every 45 Minutes</option>
                     <option value={60}>Every 60 Minutes</option>
@@ -1974,6 +2093,65 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
             </div>
+
+            {desktopBridge.isElectron() && (
+              <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+                <div className="flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-cyan-400" />
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                    Developer Diagnostics &amp; Vault Hygiene
+                  </h3>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  WatchPulse maintains a rolling 2-hour diagnostic log buffer of crashes, DVR/FFmpeg processes, snapshot captures, tray boot state, and feed errors. Tokens and secret query parameters are automatically redacted on export.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={exportingDiag}
+                    onClick={async () => {
+                      setExportingDiag(true);
+                      try {
+                        const res = await desktopBridge.exportDiagnosticLog();
+                        if (!res.canceled) {
+                          if (res.error) {
+                            notify(`Diagnostic export failed: ${res.error}`, 'error');
+                          } else {
+                            notify(
+                              `Exported ${res.entryCount ?? 0} diagnostic event(s) from the last 2 hours.`,
+                              'success'
+                            );
+                          }
+                        }
+                      } finally {
+                        setExportingDiag(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-cyan-100 disabled:opacity-50"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-cyan-300" />
+                    {exportingDiag ? 'Exporting...' : 'Export 2h Diagnostic Log...'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={runningHygiene}
+                    onClick={async () => {
+                      setRunningHygiene(true);
+                      try {
+                        await runVaultHygieneSweep();
+                      } finally {
+                        setRunningHygiene(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.07] hover:bg-white/[0.14] border border-white/15 text-slate-200 disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                    {runningHygiene ? 'Scanning Vault...' : 'Run Vault Hygiene Sweep'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Automated URL & Silent Preview Templates */}
             <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-4">

@@ -58,10 +58,16 @@ export const TopNav: React.FC<TopNavProps> = ({
     stopRecording,
     toggleDvrPaused,
     cancelBackgroundVodDownload,
+    updateInfo,
   } = useAppStore();
   const [dvrPopoverOpen, setDvrPopoverOpen] = useState(false);
   const [appVersion, setAppVersion] = useState(FALLBACK_APP_VERSION);
   const dvrPopoverContainerRef = useRef<HTMLDivElement | null>(null);
+  const finalizingTasks = dvrStatus?.finalizingTasks ?? [];
+  const activeMonitorCount =
+    (dvrStatus?.active.length ?? 0) +
+    activeVodDownloads.length +
+    finalizingTasks.length;
 
   useEffect(() => {
     if (!desktopBridge.isElectron()) return;
@@ -81,6 +87,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   const dvrPillVisible =
     desktopBridge.isElectron() &&
     ((dvrStatus?.active.length ?? 0) > 0 ||
+      finalizingTasks.length > 0 ||
       activeVodDownloads.length > 0 ||
       Boolean(dvrStatus?.pausedByGuardrail) ||
       Boolean(data.settings.dvr?.enabled));
@@ -227,6 +234,18 @@ export const TopNav: React.FC<TopNavProps> = ({
           </div>
         </button>
 
+        {updateInfo?.hasUpdate && (
+          <button
+            type="button"
+            onClick={() => void desktopBridge.openExternal(updateInfo.releaseUrl)}
+            title={`WatchPulse v${updateInfo.latestVersion} available on GitHub — click to open release`}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30 transition-all shadow-[0_0_12px_rgba(16,185,129,0.25)] cursor-pointer shrink-0"
+          >
+            <Download className="w-3 h-3 text-emerald-300" />
+            <span>Update v{updateInfo.latestVersion}</span>
+          </button>
+        )}
+
         <nav className="flex items-center p-1 rounded-2xl liquid-segmented">
           {navItems.map((item) => {
             const active =
@@ -302,33 +321,40 @@ export const TopNav: React.FC<TopNavProps> = ({
             <button
               type="button"
               onClick={() => setDvrPopoverOpen((o) => !o)}
-              title="Background Recordings & External VOD Downloads"
+              title="Background Recordings, A/V Remux Finalization & External VOD Downloads"
               className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-semibold border transition-all ${
                 (dvrStatus?.active.length ?? 0) > 0
                   ? 'bg-rose-500/20 border-rose-400/50 text-rose-200 shadow-[0_0_12px_rgba(244,63,94,0.3)]'
-                  : activeVodDownloads.length > 0
-                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.28)]'
-                    : dvrStatus?.pausedByGuardrail
-                      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
-                      : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                  : finalizingTasks.length > 0
+                    ? 'bg-amber-500/20 border-amber-400/50 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.28)]'
+                    : activeVodDownloads.length > 0
+                      ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.28)]'
+                      : dvrStatus?.pausedByGuardrail
+                        ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                        : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
               }`}
             >
               <span
                 className={`w-2 h-2 rounded-full ${
                   (dvrStatus?.active.length ?? 0) > 0
                     ? 'bg-rose-400 animate-pulse'
-                    : activeVodDownloads.length > 0
-                      ? 'bg-cyan-400 animate-pulse'
-                      : dvrStatus?.pausedByGuardrail
-                        ? 'bg-amber-400'
-                        : 'bg-emerald-400'
+                    : finalizingTasks.length > 0
+                      ? 'bg-amber-400 animate-pulse'
+                      : activeVodDownloads.length > 0
+                        ? 'bg-cyan-400 animate-pulse'
+                        : dvrStatus?.pausedByGuardrail
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-400'
                 }`}
               />
-              {(dvrStatus?.active.length ?? 0) > 0 || activeVodDownloads.length > 0 ? (
+              {activeMonitorCount > 0 ? (
                 <span>
                   {[
                     (dvrStatus?.active.length ?? 0) > 0
                       ? `REC (${dvrStatus?.active.length})`
+                      : '',
+                    finalizingTasks.length > 0
+                      ? `REMUX (${finalizingTasks.length})`
                       : '',
                     activeVodDownloads.length > 0
                       ? `VOD (${activeVodDownloads.length})`
@@ -348,7 +374,7 @@ export const TopNav: React.FC<TopNavProps> = ({
               <div className="absolute right-0 mt-2 w-80 liquid-panel rounded-2xl border border-white/15 p-3 shadow-2xl z-50 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-white">
-                    Background Monitor ({(dvrStatus?.active.length ?? 0) + activeVodDownloads.length} active)
+                    Background Monitor ({activeMonitorCount} active)
                   </span>
                   <div className="flex items-center gap-1">
                     <button
@@ -386,9 +412,9 @@ export const TopNav: React.FC<TopNavProps> = ({
                   </div>
                 )}
 
-                {(dvrStatus?.active.length ?? 0) === 0 && activeVodDownloads.length === 0 ? (
+                {activeMonitorCount === 0 ? (
                   <div className="text-[11px] text-slate-400 py-2">
-                    Listening for flagged models to go Public Live. Live DVR captures and External VOD downloads appear here with live progress.
+                    Listening for flagged models to go Public Live. Live DVR captures, remux jobs, and External VOD downloads appear here with live progress.
                   </div>
                 ) : (
                   <div className="space-y-1.5 max-h-72 overflow-y-auto">
@@ -417,6 +443,53 @@ export const TopNav: React.FC<TopNavProps> = ({
                         </button>
                       </div>
                     ))}
+
+                    {finalizingTasks.map((task) => {
+                      const mb = (task.sourceSizeBytes / (1024 * 1024)).toFixed(1);
+                      const phaseLabel =
+                        task.phase === 'probing'
+                          ? 'Probing PTS'
+                          : task.phase === 'remuxing'
+                            ? 'A/V Sync Remux'
+                            : task.phase === 'transcoding'
+                              ? 'A/V Sync Re-encode'
+                              : 'Storyboard';
+                      const pctLabel =
+                        task.progressPct > 0 ? `${Math.round(task.progressPct)}%` : 'Working';
+                      return (
+                        <div
+                          key={task.id}
+                          className="p-2 rounded-xl bg-amber-500/[0.08] border border-amber-400/25 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="text-xs font-semibold text-white truncate flex items-center gap-1">
+                                <Film className="w-3 h-3 text-amber-300 shrink-0" />
+                                <span className="truncate">
+                                  @{task.username} · {phaseLabel}
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-mono text-amber-200/80">
+                                {pctLabel} · {mb} MB
+                                {task.speedText ? ` · ${task.speedText}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-black/40 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full bg-amber-400 transition-all duration-300 ${
+                                task.progressPct <= 0 ? 'w-1/2 animate-pulse' : ''
+                              }`}
+                              style={
+                                task.progressPct > 0
+                                  ? { width: `${Math.min(100, task.progressPct)}%` }
+                                  : undefined
+                              }
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
 
                     {activeVodDownloads.map((dl) => {
                       const mb = (dl.downloadedBytes / (1024 * 1024)).toFixed(1);

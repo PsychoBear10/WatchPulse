@@ -137,6 +137,10 @@ export function sanitizeClientSettings(
       typeof settingsRaw.autoDropOfflineStreams === 'boolean'
         ? settingsRaw.autoDropOfflineStreams
         : Boolean(fallbackSettings.autoDropOfflineStreams),
+    autoCheckUpdates:
+      typeof settingsRaw.autoCheckUpdates === 'boolean'
+        ? settingsRaw.autoCheckUpdates
+        : fallbackSettings.autoCheckUpdates ?? true,
     urlTemplates: {
       cbhours: sanitizeHttpTemplate(templatesRaw.cbhours, DEFAULT_URL_TEMPLATES.cbhours),
       cbexplorer: sanitizeHttpTemplate(templatesRaw.cbexplorer, DEFAULT_URL_TEMPLATES.cbexplorer),
@@ -366,6 +370,13 @@ export function sanitizeClientSettings(
   };
 }
 
+function sanitizeDvrQualityCap(val: unknown): 'source' | '1080p' | '720p' | '480p' | undefined {
+  if (val === 'source' || val === '1080p' || val === '720p' || val === '480p') {
+    return val;
+  }
+  return undefined;
+}
+
 function sanitizeClientModel(
   m: Record<string, unknown>,
   idx: number,
@@ -580,6 +591,9 @@ function sanitizeClientModel(
       : undefined,
     manualActivityStats,
     autoDvr: Boolean(m.autoDvr),
+    ...(sanitizeDvrQualityCap(m.dvrQualityCap)
+      ? { dvrQualityCap: sanitizeDvrQualityCap(m.dvrQualityCap) }
+      : {}),
     thumbnailPinned: Boolean(m.thumbnailPinned),
     ...(strikeScore !== 0 ? { strikeScore } : {}),
     ...(strikeHistory && strikeHistory.length > 0 ? { strikeHistory } : {}),

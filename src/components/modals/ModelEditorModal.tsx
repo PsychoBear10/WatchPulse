@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
-import { CustomLink, ModelRecord, VaultOverviewData } from '../../types/models';
+import { CustomLink, DvrQualityCap, ModelRecord, VaultOverviewData } from '../../types/models';
 import {
   computeActivitySummary,
   getUsuallyLiveNowMeta,
@@ -81,6 +81,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   const [tierId, setTierId] = useState('inbox');
   const [cbexplorerAdded, setCbexplorerAdded] = useState(false);
   const [autoDvr, setAutoDvr] = useState(false);
+  const [dvrQualityCap, setDvrQualityCap] = useState<DvrQualityCap | ''>('');
   const [thumbnailPinned, setThumbnailPinned] = useState(false);
   const [thumbnail, setThumbnail] = useState('');
   const [notes, setNotes] = useState('');
@@ -112,6 +113,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     setTierId(model.tierId);
     setCbexplorerAdded(model.cbexplorerAdded);
     setAutoDvr(Boolean(model.autoDvr));
+    setDvrQualityCap(model.dvrQualityCap ?? '');
     setThumbnailPinned(Boolean(model.thumbnailPinned));
     setThumbnail(model.thumbnail);
     setNotes(model.notes);
@@ -150,6 +152,12 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       setAutoDvr(Boolean(model.autoDvr));
     }
   }, [model?.autoDvr]);
+
+  useEffect(() => {
+    if (model) {
+      setDvrQualityCap(model.dvrQualityCap ?? '');
+    }
+  }, [model?.dvrQualityCap]);
 
   const sortedTiers = useMemo(
     () => [...data.tiers].sort((a, b) => a.order - b.order),
@@ -333,6 +341,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
         tierId,
         cbexplorerAdded,
         autoDvr,
+        dvrQualityCap: dvrQualityCap || undefined,
         thumbnailPinned,
         thumbnail: finalThumb,
         notes,
@@ -560,6 +569,29 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
               checked={cbexplorerAdded}
               onToggle={() => setCbexplorerAdded((v) => !v)}
             />
+
+            <select
+              value={dvrQualityCap}
+              onChange={(e) => {
+                const nextVal = (e.target.value as DvrQualityCap | '') || '';
+                setDvrQualityCap(nextVal);
+                updateModel(model.id, { dvrQualityCap: nextVal || undefined });
+              }}
+              title="Per-model DVR recording quality cap (inherits Global DVR Setting by default)"
+              className="px-2.5 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 focus:outline-none focus:border-indigo-400/50 cursor-pointer"
+            >
+              <option value="">
+                Quality: Global (
+                {data.settings.dvr?.qualityCap === 'source'
+                  ? 'Source'
+                  : data.settings.dvr?.qualityCap || '1080p'}
+                )
+              </option>
+              <option value="source">Quality: Source (Max)</option>
+              <option value="1080p">Quality: 1080p Max</option>
+              <option value="720p">Quality: 720p Max</option>
+              <option value="480p">Quality: 480p Max</option>
+            </select>
           </div>
         </div>
 

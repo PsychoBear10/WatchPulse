@@ -16,12 +16,15 @@ import {
   DvrStatusSnapshot,
   DvrSyncPayload,
   FfmpegStatus,
+  FinalizingDvrTask,
   RecordingFinishedEvent,
   SnapshotSettings,
   VaultMarker,
   VaultRecordingItem,
   ViewerTimelinePoint,
 } from './types';
+import { diagLog } from './diagnosticLogger';
+import { detectLiveChapterTransition } from './dvrChapterHelpers';
 import {
   buildVaultMediaUrl,
   formatLocalRecordingBaseName,
@@ -57,6 +60,10 @@ interface ActiveSession {
   viewerPeak: number;
   lastBaselineViewers: number;
   lastSpikeAtSec: number;
+  lastSubject?: string;
+  lastShowType?: string;
+  lastGoalChapterAtSec: number;
+  lastShowChapterAtSec: number;
   stderrTail: string;
   hasAudio: boolean;
   relayToken?: string;
@@ -86,6 +93,8 @@ export class DvrManager {
   private reEvaluatePending = false;
   private tickRunning = false;
   private finalizingPaths = new Set<string>();
+  private finalizingTasks = new Map<string, FinalizingDvrTask>();
+  private lastFinalizingEmitMs = 0;
   private recoverPromise: Promise<number> | null = null;
   private pausedManually = false;
   private pausedByGuardrail: string | undefined;
@@ -167,6 +176,17 @@ export class DvrManager {
     return this.sessions.size;
   }
 
+  getActiveStagingPaths(): Set<string> {
+    const out = new Set<string>();
+    for (const s of this.sessions.values()) {
+      out.add(path.resolve(s.stagingTsPath));
+    }
+    for (const fp of this.finalizingPaths) {
+      out.add(path.resolve(fp));
+    }
+    return out;
+  }
+
   async getStatusSnapshot(): Promise<DvrStatusSnapshot> {
     const vaultRoot = resolveVaultRoot(this.latestPayload?.settings.dvr.vaultFolder);
     const now = Date.now();
@@ -207,6 +227,7 @@ export class DvrManager {
 
     return {
       active,
+      finalizingTasks: Array.from(this.finalizingTasks.values()),
       recoveryInProgress: this.recoveryInProgress,
       ffmpeg: this.ffmpegStatus,
       vaultFolder: vaultRoot,
@@ -288,6 +309,31 @@ export class DvrManager {
           session.lastBaselineViewers === 0
             ? viewers
             : Math.round(session.lastBaselineViewers * 0.7 + viewers * 0.3);
+
+        // Auto-chapter on significant goal subject or show transitions
+        const transition = detectLiveChapterTransition({
+          offsetSec,
+          prevSubject: session.lastSubject,
+          nextSubject: live.roomSubject,
+          prevShowType: session.lastShowType,
+          nextShowType: live.currentShow,
+          lastGoalChapterAtSec: session.lastGoalChapterAtSec,
+          lastShowChapterAtSec: session.lastShowChapterAtSec,
+        });
+        session.lastSubject = transition.nextSubject;
+        session.lastShowType = transition.nextShowType;
+        session.lastGoalChapterAtSec = transition.nextGoalChapterAtSec;
+        session.lastShowChapterAtSec = transition.nextShowChapterAtSec;
+        if (transition.marker) {
+          session.markers.push({
+            id: `chg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            offsetSec,
+            label: transition.marker.label,
+            description: transition.marker.description,
+            kind: transition.marker.kind,
+            createdAt: new Date().toISOString(),
+          });
+        }
 
         // Trust active socket if bytes are flowing; only start away countdown on explicit non-public show OR true stall
         const isValidShow =
@@ -580,8 +626,18 @@ export class DvrManager {
         return { ok: false, error: `Room status is ${resolved.roomStatus || 'private'}.` };
       }
 
-      const qualityCap = dvrCfg?.qualityCap || '1080p';
+      const modelCfg = this.latestPayload?.models.find(
+        (m) => sanitizeVaultSegment(m.username) === username
+      );
+      const qualityCap = modelCfg?.dvrQualityCap || dvrCfg?.qualityCap || '1080p';
       const selected = await selectHlsStreamArgs(resolved.hlsUrl, qualityCap);
+      diagLog.info('dvr', 'Starting recording session', {
+        username,
+        qualityCap,
+        qualityLabel: selected.qualityLabel,
+        hasSplitAudio: Boolean(selected.audioUrl),
+        isManual,
+      });
 
       const vaultRoot = resolveVaultRoot(dvrCfg?.vaultFolder);
       const dirs = getModelVaultDirs(vaultRoot, username);
@@ -694,6 +750,8 @@ export class DvrManager {
         viewerPeak: resolved.numViewers ?? 0,
         lastBaselineViewers: resolved.numViewers ?? 0,
         lastSpikeAtSec: -999,
+        lastGoalChapterAtSec: -999,
+        lastShowChapterAtSec: -999,
         stderrTail: '',
         hasAudio: true,
         relayToken: relayHandle.token,
@@ -832,6 +890,13 @@ export class DvrManager {
             .split(/\r?\n/)
             .slice(-2)
             .join(' | ') || `Exit code ${exitCode}`;
+        diagLog.warn('dvr', 'FFmpeg capture stopped unexpectedly', {
+          username: session.username,
+          exitCode,
+          runDurationSec: Math.round(runDurationMs / 1000),
+          stderrTail: session.stderrTail,
+          retryDelaySec: Math.round(delayMs / 1000),
+        });
         this.onRecordingFinished({
           username: session.username,
           error: `Capture stopped (${lastLine}). Retry in ${Math.round(delayMs / 1000)}s.`,
@@ -857,6 +922,103 @@ export class DvrManager {
     }
     session.finalizingPromise = this.runFinalizeStagingFile(session);
     return session.finalizingPromise;
+  }
+
+  private async finalizeTsFileWithProgress(opts: {
+    taskId: string;
+    username: string;
+    stagingTsPath: string;
+    targetMp4Path: string;
+    durationHintSec: number;
+    sourceSizeBytes: number;
+    startedAtIso: string;
+    isRecovered: boolean;
+    markers: VaultMarker[];
+    viewerPeak?: number;
+    viewerTimeline?: ViewerTimelinePoint[];
+    sourceShowType?: string;
+    generateStoryboard: boolean;
+    vaultRoot: string;
+  }): Promise<{ ok: boolean; item?: VaultRecordingItem; error?: string }> {
+    const task: FinalizingDvrTask = {
+      id: opts.taskId,
+      username: opts.username,
+      phase: 'probing',
+      progressPct: 0,
+      outTimeSec: 0,
+      durationSec: Math.max(0, opts.durationHintSec),
+      speedText: '',
+      sourceSizeBytes: opts.sourceSizeBytes,
+    };
+    this.finalizingTasks.set(opts.taskId, task);
+    await this.emitStatus();
+
+    const maybeEmitThrottled = () => {
+      const now = Date.now();
+      if (now - this.lastFinalizingEmitMs >= 320) {
+        this.lastFinalizingEmitMs = now;
+        void this.emitStatus();
+      }
+    };
+
+    try {
+      const remuxRes = await remuxTsToMp4(
+        this.ffmpegStatus,
+        opts.stagingTsPath,
+        opts.targetMp4Path,
+        (prog) => {
+          task.phase = prog.phase;
+          task.outTimeSec = prog.outTimeSec;
+          task.speedText = prog.speedText;
+          if (task.durationSec > 0 && prog.outTimeSec > 0) {
+            task.progressPct = Math.min(
+              95,
+              Math.max(1, Math.round((prog.outTimeSec / task.durationSec) * 95))
+            );
+          }
+          maybeEmitThrottled();
+        }
+      );
+
+      if (!remuxRes.ok) {
+        diagLog.error('dvr', 'Remux .ts to .mp4 failed', {
+          username: opts.username,
+          error: remuxRes.error,
+          sourceSizeBytes: opts.sourceSizeBytes,
+        });
+        return { ok: false, error: remuxRes.error };
+      }
+
+      task.phase = 'storyboard';
+      task.progressPct = 96;
+      await this.emitStatus();
+
+      await fs.unlink(opts.stagingTsPath).catch(() => {});
+      const item = await this.indexFinalizedMp4({
+        username: opts.username,
+        mp4Path: opts.targetMp4Path,
+        createdAt: opts.startedAtIso,
+        isRecovered: opts.isRecovered,
+        markers: opts.markers,
+        viewerPeak: opts.viewerPeak,
+        viewerTimeline: opts.viewerTimeline,
+        sourceShowType: opts.sourceShowType,
+        generateStoryboard: opts.generateStoryboard,
+        vaultRoot: opts.vaultRoot,
+      });
+
+      diagLog.info('dvr', 'Finalized MP4 recording', {
+        username: opts.username,
+        fileName: item.fileName,
+        durationSec: item.durationSec,
+        sizeBytes: item.sizeBytes,
+        recovered: opts.isRecovered,
+      });
+      return { ok: true, item };
+    } finally {
+      this.finalizingTasks.delete(opts.taskId);
+      await this.emitStatus();
+    }
   }
 
   private async runFinalizeStagingFile(session: ActiveSession): Promise<void> {
@@ -892,20 +1054,14 @@ export class DvrManager {
       formatLocalRecordingBaseName(new Date(session.startedAtMs))
     );
 
-    const remuxRes = await remuxTsToMp4(this.ffmpegStatus, stagingTsPath, targetMp4Path);
-    if (!remuxRes.ok) {
-      this.onRecordingFinished({
-        username,
-        error: `Could not convert .ts to .mp4 for ${username}: ${remuxRes.error}`,
-      });
-      return;
-    }
-
-    await fs.unlink(stagingTsPath).catch(() => {});
-    const item = await this.indexFinalizedMp4({
+    const res = await this.finalizeTsFileWithProgress({
+      taskId: `fin_${username}_${Date.now()}`,
       username,
-      mp4Path: targetMp4Path,
-      createdAt: session.startedAtIso,
+      stagingTsPath,
+      targetMp4Path,
+      durationHintSec: effectiveDur,
+      sourceSizeBytes: st.size,
+      startedAtIso: session.startedAtIso,
       isRecovered: false,
       markers: session.markers,
       viewerPeak: session.viewerPeak,
@@ -914,8 +1070,15 @@ export class DvrManager {
       generateStoryboard: this.latestPayload?.settings.snapshots.generateDvrStoryboards ?? true,
       vaultRoot,
     });
+    if (!res.ok) {
+      this.onRecordingFinished({
+        username,
+        error: `Could not convert .ts to .mp4 for ${username}: ${res.error}`,
+      });
+      return;
+    }
 
-    this.onRecordingFinished({ username, item });
+    this.onRecordingFinished({ username, item: res.item });
   }
 
   private async indexFinalizedMp4(opts: {
@@ -1072,22 +1235,25 @@ export class DvrManager {
         await fs.mkdir(dirs.recordingsDir, { recursive: true });
         const localBase = formatLocalRecordingBaseName(st.birthtime || new Date());
         const destMp4 = resolveUniqueMp4Path(dirs.recordingsDir, localBase, ' (recovered)');
-        const remux = await remuxTsToMp4(this.ffmpegStatus, item.tsPath, destMp4);
-        if (remux.ok) {
-          await fs.unlink(item.tsPath).catch(() => {});
-          const recordItem = await this.indexFinalizedMp4({
-            username: item.username,
-            mp4Path: destMp4,
-            createdAt: st.birthtime.toISOString(),
-            isRecovered: true,
-            markers: [],
-            generateStoryboard: snapSettings?.generateDvrStoryboards ?? true,
-            vaultRoot,
-          });
+        const recProbe = await probeMediaFile(this.ffmpegStatus, item.tsPath);
+        const recRes = await this.finalizeTsFileWithProgress({
+          taskId: `rec_${item.username}_${Date.now()}`,
+          username: item.username,
+          stagingTsPath: item.tsPath,
+          targetMp4Path: destMp4,
+          durationHintSec: recProbe.durationSec,
+          sourceSizeBytes: st.size,
+          startedAtIso: st.birthtime.toISOString(),
+          isRecovered: true,
+          markers: [],
+          generateStoryboard: snapSettings?.generateDvrStoryboards ?? true,
+          vaultRoot,
+        });
+        if (recRes.ok && recRes.item) {
           recoveredCount += 1;
           this.onRecordingFinished({
             username: item.username,
-            item: recordItem,
+            item: recRes.item,
             recovered: true,
           });
         } else {

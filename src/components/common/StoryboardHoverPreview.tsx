@@ -1,24 +1,24 @@
 import React, { useEffect, useState } from 'react';
 
-const stripMultiFrameCache = new Map<string, boolean>();
+const stripTileCountCache = new Map<string, number>();
 
 /**
- * Probes once (with module-level caching) whether a storyboard image is a
- * multi-frame horizontal strip (aspect ratio >= 4.5, e.g., 6x 16:9 tiles = 10.67:1).
+ * Probes once (with module-level caching) how many 16:9 tiles a storyboard image
+ * contains horizontally (e.g., 6, 12, or 20 tiles). Returns 0 for single frames.
  */
-export function useStoryboardStripProbe(storyboardUrl?: string): boolean {
-  const [isMulti, setIsMulti] = useState<boolean>(() =>
-    storyboardUrl ? Boolean(stripMultiFrameCache.get(storyboardUrl)) : false
+export function useStoryboardStripProbe(storyboardUrl?: string): number {
+  const [tileCount, setTileCount] = useState<number>(() =>
+    storyboardUrl ? stripTileCountCache.get(storyboardUrl) ?? 0 : 0
   );
 
   useEffect(() => {
     if (!storyboardUrl) {
-      setIsMulti(false);
+      setTileCount(0);
       return;
     }
-    const cached = stripMultiFrameCache.get(storyboardUrl);
+    const cached = stripTileCountCache.get(storyboardUrl);
     if (cached !== undefined) {
-      setIsMulti(cached);
+      setTileCount(cached);
       return;
     }
     let cancelled = false;
@@ -26,14 +26,14 @@ export function useStoryboardStripProbe(storyboardUrl?: string): boolean {
     probeImg.onload = () => {
       if (cancelled || probeImg.naturalHeight <= 0) return;
       const ratio = probeImg.naturalWidth / probeImg.naturalHeight;
-      const multi = ratio >= 4.5;
-      stripMultiFrameCache.set(storyboardUrl, multi);
-      setIsMulti(multi);
+      const detectedCols = ratio >= 4.5 ? Math.max(4, Math.round(ratio / (16 / 9))) : 0;
+      stripTileCountCache.set(storyboardUrl, detectedCols);
+      setTileCount(detectedCols);
     };
     probeImg.onerror = () => {
       if (!cancelled) {
-        stripMultiFrameCache.set(storyboardUrl, false);
-        setIsMulti(false);
+        stripTileCountCache.set(storyboardUrl, 0);
+        setTileCount(0);
       }
     };
     probeImg.src = storyboardUrl;
@@ -44,7 +44,7 @@ export function useStoryboardStripProbe(storyboardUrl?: string): boolean {
     };
   }, [storyboardUrl]);
 
-  return isMulti;
+  return tileCount;
 }
 
 interface StoryboardHoverOverlayProps {
@@ -56,8 +56,8 @@ interface StoryboardHoverOverlayProps {
 
 /**
  * Renders scrubbed preview frames over a 16:9 media container while hovering,
- * preferring a 6-frame storyboard strip when present and falling back to
- * sampled Vault snapshots when multiple snapshots exist.
+ * automatically supporting 6-, 12-, and 20-tile storyboard strips or falling back
+ * to sampled Vault snapshots when multiple snapshots exist.
  */
 export const StoryboardHoverOverlay: React.FC<StoryboardHoverOverlayProps> = ({
   storyboardUrl,
@@ -65,25 +65,25 @@ export const StoryboardHoverOverlay: React.FC<StoryboardHoverOverlayProps> = ({
   hoverRatio,
   label,
 }) => {
-  const stripIsMulti = useStoryboardStripProbe(storyboardUrl);
+  const tileCount = useStoryboardStripProbe(storyboardUrl);
   const sampledSnapshots = snapshotUrls.length > 1 ? snapshotUrls.slice(0, 8) : [];
   const hasScrubSource =
-    (Boolean(storyboardUrl) && stripIsMulti) || sampledSnapshots.length > 1;
+    (Boolean(storyboardUrl) && tileCount >= 2) || sampledSnapshots.length > 1;
 
   if (hoverRatio === null || !hasScrubSource) return null;
 
   const pct = Math.round(hoverRatio * 100);
 
-  if (storyboardUrl && stripIsMulti) {
-    const frameIdx = Math.min(5, Math.floor(hoverRatio * 6));
-    const bgPosX = `${(frameIdx / 5) * 100}%`;
+  if (storyboardUrl && tileCount >= 2) {
+    const frameIdx = Math.min(tileCount - 1, Math.floor(hoverRatio * tileCount));
+    const bgPosX = `${(frameIdx / (tileCount - 1)) * 100}%`;
     return (
       <>
         <div
           className="absolute inset-0 bg-no-repeat bg-black pointer-events-none transition-[background-position] duration-75"
           style={{
             backgroundImage: `url("${storyboardUrl}")`,
-            backgroundSize: '600% 100%',
+            backgroundSize: `${tileCount * 100}% 100%`,
             backgroundPosition: `${bgPosX} center`,
           }}
         />

@@ -19,6 +19,7 @@ import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DvrManager } from './dvrManager';
+import { diagLog } from './diagnosticLogger';
 import { detectFfmpeg } from './ffmpegUtils';
 import { liveHlsRelay } from './liveHlsRelay';
 import { SnapshotManager } from './snapshotManager';
@@ -27,8 +28,13 @@ import { TrayManager } from './trayManager';
 import {
   AppData,
   AppInfo,
+  DiagnosticExportResult,
+  DiagnosticLogInput,
+  DiagnosticLogLevel,
   DvrSyncPayload,
   FfmpegStatus,
+  GitHubUpdateCheckResult,
+  HygieneSweepResult,
   LiveFetchResult,
   LiveRoomInfo,
   LiveStreamResolveResult,
@@ -38,6 +44,7 @@ import {
   PipState,
   SaveFileResult,
 } from './types';
+import { checkGitHubForUpdates } from './updateChecker';
 import {
   addManualMarkerToRecording,
   backfillMissingVaultStoryboards,
@@ -52,6 +59,7 @@ import {
   removeMarkerFromRecording,
   renameVaultClipFile,
   resolveVaultRoot,
+  runVaultHygieneSweep,
   sanitizeVaultSegment,
   toggleVaultItemStar,
   trimVaultRecordingToClip,
@@ -423,6 +431,10 @@ function openPipWindow(params: PipParams): PipState {
 
   pipWindow.webContents.on('render-process-gone', (_event, details) => {
     console.error('[WatchPulse] PiP renderer process gone:', details.reason);
+    diagLog.error('renderer', 'PiP renderer process gone', {
+      reason: details.reason,
+      exitCode: details.exitCode,
+    });
     if (details.reason !== 'clean-exit' && pipWindow === createdPipWin && !createdPipWin.isDestroyed()) {
       if (isDev) {
         void createdPipWin.loadURL(`http://localhost:5173?${queryString}`);
@@ -666,6 +678,10 @@ function createWindow(): void {
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     console.error('[WatchPulse] Renderer process gone:', details.reason);
+    diagLog.error('renderer', 'Main renderer process gone', {
+      reason: details.reason,
+      exitCode: details.exitCode,
+    });
     if (details.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) {
       if (isDev) {
         void mainWindow.loadURL('http://localhost:5173');
@@ -1099,6 +1115,11 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
     trayManager.updateTraySettings(initialData.settings.tray);
   }
   trayManager.init();
+  diagLog.info('dvr', 'Background managers initialized', {
+    ffmpegAvailable: ffmpeg.available,
+    ffmpegVersion: ffmpeg.version ?? null,
+    vaultRoot: currentVaultRoot,
+  });
 
   void dvrManager
     .recoverInterruptedRecordings(
@@ -1112,6 +1133,11 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
         onUpdated: () => {
           sendToMainWindow('dvr:recordingFinished', { username: '', recovered: true });
         },
+      });
+      void runVaultHygieneSweep(currentVaultRoot, dvrManager?.getActiveStagingPaths()).then((res) => {
+        if (res.removedSidecars + res.removedStoryboards + res.removedStagingFiles > 0) {
+          diagLog.info('vault', 'Startup hygiene sweep cleaned stale orphans', res);
+        }
       });
     });
 }
@@ -2192,6 +2218,91 @@ function registerIpcHandlers(): void {
       };
     }
   });
+
+  ipcMain.on('log:write', (_event, entry: DiagnosticLogInput) => {
+    if (!entry || typeof entry !== 'object') return;
+    const rawLevel = String(entry.level || 'INFO').toUpperCase();
+    const level: DiagnosticLogLevel =
+      rawLevel === 'ERROR' || rawLevel === 'WARN' || rawLevel === 'DEBUG' ? rawLevel : 'INFO';
+    const source = String(entry.source || 'renderer').slice(0, 40);
+    const event = String(entry.event || '').slice(0, 400);
+    if (!event) return;
+    diagLog.log(level, source, event, entry.details);
+  });
+
+  ipcMain.handle('log:export2h', async (): Promise<DiagnosticExportResult> => {
+    try {
+      const latest = latestSyncPayload;
+      const dvrSnap = dvrManager ? await dvrManager.getStatusSnapshot() : undefined;
+      const envMeta: Record<string, unknown> = {
+        appVersion: app.getVersion(),
+        electronVersion: process.versions.electron,
+        chromeVersion: process.versions.chrome,
+        nodeVersion: process.versions.node,
+        platform: process.platform,
+        arch: process.arch,
+        osRelease: os.release(),
+        vaultRoot: currentVaultRoot || getDefaultVaultFolder(),
+        ffmpegAvailable: dvrSnap?.ffmpeg.available ?? false,
+        ffmpegVersion: dvrSnap?.ffmpeg.version ?? null,
+        activeRecordingsCount: dvrSnap?.active.length ?? 0,
+        finalizingTasksCount: dvrSnap?.finalizingTasks?.length ?? 0,
+        recoveryInProgress: dvrSnap?.recoveryInProgress ?? 0,
+        dvrEnabled: Boolean(latest?.settings.dvr.enabled),
+        dvrQualityCap: latest?.settings.dvr.qualityCap ?? null,
+        snapshotsEnabled: Boolean(latest?.settings.snapshots.enabled),
+        snapshotIntervalMin: latest?.settings.snapshots.intervalMin ?? null,
+        modelCount: latest?.models.length ?? null,
+        tierCount: latest?.tiers.length ?? null,
+      };
+      const report = await diagLog.buildExportReport(envMeta);
+      const stamp = new Date()
+        .toISOString()
+        .replace(/:/g, '-')
+        .replace('T', '_')
+        .slice(0, 16);
+      const win = mainWindow ?? BrowserWindow.getFocusedWindow();
+      const opts: Electron.SaveDialogOptions = {
+        title: 'Export 2-Hour Developer Diagnostic Log',
+        defaultPath: path.join(app.getPath('documents'), `watchpulse-diagnostics-${stamp}.txt`),
+        filters: [{ name: 'Diagnostic Text Log', extensions: ['txt', 'log'] }],
+      };
+      const result = win
+        ? await dialog.showSaveDialog(win, opts)
+        : await dialog.showSaveDialog(opts);
+      if (result.canceled || !result.filePath) {
+        return { canceled: true };
+      }
+      await fs.writeFile(result.filePath, report.text, 'utf8');
+      diagLog.info('diagnostics', 'Exported 2h diagnostic log', { entryCount: report.entryCount });
+      return {
+        canceled: false,
+        filePath: result.filePath,
+        entryCount: report.entryCount,
+      };
+    } catch (err) {
+      return {
+        canceled: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  });
+
+  ipcMain.handle('vault:hygieneSweep', async (): Promise<HygieneSweepResult> => {
+    const root = currentVaultRoot || getDefaultVaultFolder();
+    const res = await runVaultHygieneSweep(root, dvrManager?.getActiveStagingPaths());
+    diagLog.info('vault', 'Manual hygiene sweep completed', res);
+    return res;
+  });
+
+  ipcMain.handle(
+    'app:checkForUpdates',
+    async (_event, manual?: boolean): Promise<GitHubUpdateCheckResult> => {
+      const res = await checkGitHubForUpdates(Boolean(manual));
+      sendToMainWindow('app:updateStatusChanged', res);
+      return res;
+    }
+  );
 }
 
 app.on('web-contents-created', (_event, contents) => {
@@ -2224,14 +2335,47 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(async () => {
+    diagLog.init();
+    process.on('uncaughtException', (err) => {
+      diagLog.error('main', 'Uncaught exception', {
+        message: err?.message,
+        stack: err?.stack,
+      });
+    });
+    process.on('unhandledRejection', (reason) => {
+      diagLog.error(
+        'main',
+        'Unhandled rejection',
+        reason instanceof Error ? { message: reason.message, stack: reason.stack } : { reason: String(reason) }
+      );
+    });
+    app.on('child-process-gone', (_event, details) => {
+      diagLog.error('main', 'Child process gone', details);
+    });
+
     registerMediaProtocol();
     registerIpcHandlers();
     const initialData = storageService ? await storageService.load() : null;
     startedSilentlyInTray = computeStartedSilentlyInTray(initialData);
+    diagLog.info('app', 'App ready', {
+      version: app.getVersion(),
+      startedSilentlyInTray,
+      launchOnStartup: Boolean(initialData?.settings?.tray?.launchOnStartup),
+      startMinimizedInTray: Boolean(initialData?.settings?.tray?.startMinimizedInTray),
+    });
     if (initialData) {
       await initBackgroundManagers(initialData);
     }
     createWindow();
+
+    if (initialData?.settings?.autoCheckUpdates !== false) {
+      const updateTimer = setTimeout(() => {
+        void checkGitHubForUpdates(false).then((res) => {
+          sendToMainWindow('app:updateStatusChanged', res);
+        });
+      }, 8000);
+      updateTimer.unref?.();
+    }
 
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -2244,6 +2388,7 @@ if (!gotSingleInstanceLock) {
 }
 
 app.on('before-quit', (event) => {
+  diagLog.info('app', 'App before-quit', { activeDvr: dvrManager?.getActiveCount() ?? 0 });
   saveWindowState(true);
   dvrManager?.stopTimers();
   snapshotManager?.stop();
@@ -2253,13 +2398,15 @@ app.on('before-quit', (event) => {
     event.preventDefault();
     isFinalizingQuit = true;
     trayManager?.setQuitting(true);
-    void dvrManager.stopAllAndFinalize(15_000).finally(() => {
+    void dvrManager.stopAllAndFinalize(15_000).finally(async () => {
+      await diagLog.flushNow();
       liveHlsRelay.dispose();
       trayManager?.destroy();
       app.quit();
     });
     return;
   }
+  void diagLog.flushNow();
   liveHlsRelay.dispose();
   trayManager?.setQuitting(true);
   trayManager?.destroy();

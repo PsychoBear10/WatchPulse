@@ -9,6 +9,7 @@ import {
   STREAM_BROWSER_UA,
   captureSingleFrameFromMedia,
   generateStoryboardStrip,
+  getStoryboardTileCount,
   probeMediaFile,
   runFfmpegCommand,
   trimMp4Clip,
@@ -16,6 +17,7 @@ import {
 import {
   ExternalVodThumbnailResult,
   FfmpegStatus,
+  HygieneSweepResult,
   RenameVaultItemResult,
   VaultMarker,
   VaultOverviewData,
@@ -24,6 +26,10 @@ import {
   ViewerTimelinePoint,
 } from './types';
 import {
+  runVaultHygieneSweep as runVaultHygieneSweepCore,
+  sortAutoPruneCandidates,
+} from './vaultPruneHelpers';
+import {
   normalizeMegaEmbedUrlMain,
   resolveExternalVodStream,
 } from './vodResolver';
@@ -31,9 +37,10 @@ import {
   isSystemOrHiddenVaultDir,
   sanitizeVaultSegment,
 } from './snapshotRetention';
+import { diagLog } from './diagnosticLogger';
 export { sanitizeVaultSegment };
 
-export const STORYBOARD_FORMAT_VERSION = 2;
+export const STORYBOARD_FORMAT_VERSION = 3;
 
 export interface RecordingSidecarMeta {
   id: string;
@@ -971,14 +978,14 @@ export async function deleteVaultMediaFile(
   }
 }
 
+export { sortAutoPruneCandidates };
+
 export async function pruneOldestUnstarredRecordings(
   vaultRoot: string,
   bytesNeeded: number
 ): Promise<number> {
   const overview = await listVaultOverview(vaultRoot, new Map());
-  const candidates = overview.recordings
-    .filter((r) => !r.isStarred)
-    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  const candidates = sortAutoPruneCandidates(overview.recordings);
 
   let freed = 0;
   for (const item of candidates) {
@@ -986,6 +993,13 @@ export async function pruneOldestUnstarredRecordings(
     const ok = await deleteVaultMediaFile(item.filePath, vaultRoot);
     if (ok) {
       freed += item.sizeBytes;
+      diagLog.info('vault', 'Auto-pruned recording to reclaim disk space', {
+        username: item.username,
+        fileName: item.fileName,
+        isClip: item.isClip,
+        backedUpToCloud: Boolean(item.backedUpToCloud),
+        sizeBytes: item.sizeBytes,
+      });
     }
   }
   return freed;
@@ -1410,11 +1424,12 @@ export async function backfillMissingVaultStoryboards(params: {
       if (!needsRegenerate && existing?.storyboardVersion !== STORYBOARD_FORMAT_VERSION) {
         const dims = await readJpegDimensions(sbPath);
         const dur = item.durationSec || existing?.durationSec || 0;
-        const isV2Strip =
+        const expectedCols = getStoryboardTileCount(dur);
+        const isCurrentStrip =
           dims &&
-          ((dims.width === 1920 && dims.height === 180) ||
+          ((dims.width === expectedCols * 320 && dims.height === 180) ||
             (dur < 3 && dims.width === 640 && dims.height === 360));
-        if (!isV2Strip) {
+        if (!isCurrentStrip) {
           needsRegenerate = true;
         }
       }
@@ -1785,4 +1800,14 @@ export async function pullExternalVodThumbnail(params: {
   }
 
   return { ok: false, error: resolved.error || 'Could not pull thumbnail.' };
+}
+
+export async function runVaultHygieneSweep(
+  vaultRoot: string,
+  activeStagingPaths: Set<string> = new Set(),
+  staleStagingAgeMs = 7 * 24 * 60 * 60 * 1000
+): Promise<HygieneSweepResult> {
+  const result = await runVaultHygieneSweepCore(vaultRoot, activeStagingPaths, staleStagingAgeMs);
+  diagLog.info('vault', 'Completed Vault Hygiene Sweep', result);
+  return result;
 }

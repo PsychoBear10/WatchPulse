@@ -218,6 +218,7 @@ export function createDefaultAppData(): AppData {
       defaultPromoThreshold: 3,
       defaultDemoThreshold: 3,
       autoDropOfflineStreams: false,
+      autoCheckUpdates: true,
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',
@@ -349,7 +350,12 @@ function sanitizeModelRecord(
                     ...(typeof ch.description === 'string' && ch.description.trim()
                       ? { description: ch.description.trim().slice(0, 400) }
                       : {}),
-                    kind: ch.kind === 'viewer_spike' ? 'viewer_spike' : 'manual',
+                    kind:
+                      ch.kind === 'viewer_spike' ||
+                      ch.kind === 'goal_change' ||
+                      ch.kind === 'show_change'
+                        ? ch.kind
+                        : 'manual',
                     ...(typeof ch.viewers === 'number' &&
                     Number.isFinite(ch.viewers) &&
                     ch.viewers >= 0
@@ -546,6 +552,12 @@ function sanitizeModelRecord(
       : undefined,
     manualActivityStats,
     autoDvr: Boolean(m.autoDvr),
+    ...(m.dvrQualityCap === 'source' ||
+    m.dvrQualityCap === '1080p' ||
+    m.dvrQualityCap === '720p' ||
+    m.dvrQualityCap === '480p'
+      ? { dvrQualityCap: m.dvrQualityCap }
+      : {}),
     thumbnailPinned: Boolean(m.thumbnailPinned),
     ...(strikeScore !== 0 ? { strikeScore } : {}),
     ...(strikeHistory && strikeHistory.length > 0 ? { strikeHistory } : {}),
@@ -807,6 +819,10 @@ export function sanitizeAppData(raw: unknown): AppData {
       typeof settingsRaw.autoDropOfflineStreams === 'boolean'
         ? settingsRaw.autoDropOfflineStreams
         : false,
+    autoCheckUpdates:
+      typeof settingsRaw.autoCheckUpdates === 'boolean'
+        ? settingsRaw.autoCheckUpdates
+        : true,
     urlTemplates: {
       cbhours:
         typeof templatesRaw.cbhours === 'string' && templatesRaw.cbhours.trim()

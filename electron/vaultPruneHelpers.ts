@@ -1,0 +1,109 @@
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { isSystemOrHiddenVaultDir } from './snapshotRetention';
+import { HygieneSweepResult, VaultRecordingItem } from './types';
+
+export function sortAutoPruneCandidates(items: VaultRecordingItem[]): VaultRecordingItem[] {
+  const priorityBucket = (item: VaultRecordingItem): number => {
+    if (!item.isClip && item.backedUpToCloud) return 0; // 1. Backed-up full recordings first
+    if (!item.isClip) return 1;                          // 2. Unbacked full recordings
+    if (item.backedUpToCloud) return 2;                  // 3. Backed-up highlight clips
+    return 3;                                            // 4. Unbacked highlight clips last
+  };
+  return [...items]
+    .filter((r) => !r.isStarred)
+    .sort((a, b) => {
+      const bucketDiff = priorityBucket(a) - priorityBucket(b);
+      if (bucketDiff !== 0) return bucketDiff;
+      return Date.parse(a.createdAt) - Date.parse(b.createdAt);
+    });
+}
+
+/**
+ * Vault Hygiene Sweep: removes orphaned .meta.json sidecar files and .strip.jpg
+ * storyboards whose parent media files no longer exist, plus stale dead .staging/*.recording.ts
+ * files older than 7 days (never touching actively recording staging paths).
+ */
+export async function runVaultHygieneSweep(
+  vaultRoot: string,
+  activeStagingPaths: Set<string> = new Set(),
+  staleStagingAgeMs = 7 * 24 * 60 * 60 * 1000
+): Promise<HygieneSweepResult> {
+  const result: HygieneSweepResult = {
+    removedSidecars: 0,
+    removedStoryboards: 0,
+    removedStagingFiles: 0,
+    freedBytes: 0,
+  };
+  await fs.mkdir(vaultRoot, { recursive: true }).catch(() => {});
+  const rootEntries = await fs.readdir(vaultRoot, { withFileTypes: true }).catch(() => []);
+  const nowMs = Date.now();
+  const normalizedActive = new Set(Array.from(activeStagingPaths, (p) => path.resolve(p)));
+
+  for (const entry of rootEntries) {
+    if (!entry.isDirectory() || isSystemOrHiddenVaultDir(entry.name)) continue;
+    const baseDir = path.join(vaultRoot, entry.name);
+    const recordingsDir = path.join(baseDir, 'recordings');
+    const clipsDir = path.join(baseDir, 'clips');
+    const snapshotsDir = path.join(baseDir, 'snapshots');
+    const storyboardsDir = path.join(baseDir, '.storyboards');
+    const stagingDir = path.join(baseDir, '.staging');
+
+    // 1. Clean orphaned .meta.json files in recordings, clips, snapshots, and root
+    const metaScanDirs = [recordingsDir, clipsDir, snapshotsDir, baseDir];
+    const validRecordingNames = new Set<string>();
+    for (const dir of metaScanDirs) {
+      const files = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+      const fileSet = new Set(files.filter((f) => f.isFile()).map((f) => f.name));
+      for (const f of files) {
+        if (!f.isFile()) continue;
+        if ((dir === recordingsDir || dir === clipsDir) && /\.(mp4|mkv|webm)$/i.test(f.name)) {
+          validRecordingNames.add(f.name);
+        }
+        if (f.name.endsWith('.meta.json')) {
+          const parentName = f.name.slice(0, -'.meta.json'.length);
+          if (!fileSet.has(parentName)) {
+            const fp = path.join(dir, f.name);
+            const st = await fs.stat(fp).catch(() => null);
+            await fs.unlink(fp).catch(() => {});
+            result.removedSidecars += 1;
+            result.freedBytes += st?.size ?? 0;
+          }
+        }
+      }
+    }
+
+    // 2. Clean orphaned .strip.jpg storyboards whose video no longer exists (keep vodthumb_*)
+    const sbFiles = await fs.readdir(storyboardsDir, { withFileTypes: true }).catch(() => []);
+    for (const f of sbFiles) {
+      if (!f.isFile()) continue;
+      if (f.name.endsWith('.strip.jpg')) {
+        const videoName = f.name.slice(0, -'.strip.jpg'.length);
+        if (!validRecordingNames.has(videoName)) {
+          const fp = path.join(storyboardsDir, f.name);
+          const st = await fs.stat(fp).catch(() => null);
+          await fs.unlink(fp).catch(() => {});
+          result.removedStoryboards += 1;
+          result.freedBytes += st?.size ?? 0;
+        }
+      }
+    }
+
+    // 3. Clean stale dead .staging/*.recording.ts temp files >= 7d old
+    const stFiles = await fs.readdir(stagingDir, { withFileTypes: true }).catch(() => []);
+    for (const f of stFiles) {
+      if (!f.isFile() || !f.name.endsWith('.recording.ts')) continue;
+      const fp = path.resolve(path.join(stagingDir, f.name));
+      if (normalizedActive.has(fp)) continue;
+      const st = await fs.stat(fp).catch(() => null);
+      if (st && nowMs - st.mtimeMs >= staleStagingAgeMs) {
+        await fs.unlink(fp).catch(() => {});
+        await fs.unlink(`${fp}.meta.json`).catch(() => {});
+        result.removedStagingFiles += 1;
+        result.freedBytes += st.size;
+      }
+    }
+  }
+
+  return result;
+}

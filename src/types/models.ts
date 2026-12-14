@@ -133,6 +133,7 @@ export interface ModelRecord {
   activitySyncedAt?: string;
   manualActivityStats?: ManualActivityStats;
   autoDvr?: boolean;
+  dvrQualityCap?: DvrQualityCap;
   thumbnailPinned?: boolean;
   strikeScore?: number;
   strikeHistory?: ModelStrikeEntry[];
@@ -221,6 +222,7 @@ export interface AppSettings {
   defaultPromoThreshold?: number;
   defaultDemoThreshold?: number;
   autoDropOfflineStreams?: boolean;
+  autoCheckUpdates?: boolean;
   urlTemplates: UrlTemplates;
   liveFeed: LiveFeedConfig;
   themeMode?: ThemeMode;
@@ -362,7 +364,7 @@ export interface VaultMarker {
   endSec?: number;
   label: string;
   description?: string;
-  kind: 'manual' | 'viewer_spike';
+  kind: 'manual' | 'viewer_spike' | 'goal_change' | 'show_change';
   viewers?: number;
   createdAt: string;
 }
@@ -422,8 +424,20 @@ export interface ActiveRecordingStatus {
   status: 'starting' | 'recording' | 'finalizing';
 }
 
+export interface FinalizingDvrTask {
+  id: string;
+  username: string;
+  phase: 'probing' | 'remuxing' | 'transcoding' | 'storyboard';
+  progressPct: number;
+  outTimeSec: number;
+  durationSec: number;
+  speedText: string;
+  sourceSizeBytes: number;
+}
+
 export interface DvrStatusSnapshot {
   active: ActiveRecordingStatus[];
+  finalizingTasks?: FinalizingDvrTask[];
   recoveryInProgress: number;
   ffmpeg: FfmpegStatus;
   vaultFolder: string;
@@ -449,6 +463,7 @@ export interface DvrSyncPayload {
     username: string;
     tierId: string;
     autoDvr?: boolean;
+    dvrQualityCap?: DvrQualityCap;
     thumbnailPinned?: boolean;
     thumbnail?: string;
   }>;
@@ -477,6 +492,42 @@ export interface RecordingFinishedEvent {
   item?: VaultRecordingItem;
   discardedReason?: string;
   recovered?: boolean;
+  error?: string;
+}
+
+export interface HygieneSweepResult {
+  removedSidecars: number;
+  removedStoryboards: number;
+  removedStagingFiles: number;
+  freedBytes: number;
+}
+
+export interface GitHubUpdateCheckResult {
+  hasUpdate: boolean;
+  currentVersion: string;
+  latestVersion: string;
+  releaseTitle?: string;
+  releaseNotes?: string;
+  releaseUrl: string;
+  downloadUrl?: string;
+  publishedAt?: string;
+  checkedAt: string;
+  error?: string;
+}
+
+export type DiagnosticLogLevel = 'ERROR' | 'WARN' | 'INFO' | 'DEBUG';
+
+export interface DiagnosticLogInput {
+  level: DiagnosticLogLevel;
+  source: string;
+  event: string;
+  details?: unknown;
+}
+
+export interface DiagnosticExportResult {
+  canceled: boolean;
+  filePath?: string;
+  entryCount?: number;
   error?: string;
 }
 
@@ -624,6 +675,11 @@ export interface ElectronBridgeAPI {
   onRecordingFinished?: (callback: (event: RecordingFinishedEvent) => void) => () => void;
   onSnapshotCaptured?: (callback: (event: SnapshotCapturedEvent) => void) => () => void;
   onRecoveryNotice?: (callback: (message: string) => void) => () => void;
+  writeDiagnosticLog?: (entry: DiagnosticLogInput) => void;
+  exportDiagnosticLog?: () => Promise<DiagnosticExportResult>;
+  runVaultHygieneSweep?: () => Promise<HygieneSweepResult>;
+  checkForUpdates?: (manual?: boolean) => Promise<GitHubUpdateCheckResult>;
+  onUpdateStatusChanged?: (callback: (info: GitHubUpdateCheckResult) => void) => () => void;
 }
 
 declare global {

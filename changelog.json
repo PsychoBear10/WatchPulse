@@ -7,6 +7,26 @@
   },
   "releases": [
     {
+      "displayVersion": "v4.1.2",
+      "semver": "4.1.2",
+      "date": "2026-12-14",
+      "releaseType": "Multi-Source 4-Tracker Schedule & Activity Sync (Chaturfier Primary + WebCamStats + Statbate + Opportunistic CBExplorer)",
+      "summary": "Replaces the Cloudflare-blocked CBExplorer-only activity sync and removes the Verify CBExplorer Turnstile loop cleanly with a multi-source tracker engine using Chaturfier as primary timestamped session source, WebCamStats and Statbate as fallbacks and cross-verifiers, and CBExplorer silently skipped whenever Cloudflare 403 occurs.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.1 — preserves all watchlist models, historical presenceHours buckets, lastSeenLiveAt timestamps, strikes, Vault recordings, and settings.",
+      "changes": [
+        {
+          "category": "4-Source Activity & Schedule Verification Engine",
+          "items": [
+            "Switched primary timestamped session syncing to Chaturfier (chaturfier.com/api/sessions/overview/<user>/) returning exact UTC stream segments (public/private/hidden) with zero Cloudflare Turnstile barriers.",
+            "Added WebCamStats HTML parser (webcamstats.com/user-<user>.html) extracting CAL daily online minutes, 30-day totals, Last seen dates, and 7x24 UTC heatmap synthesis whenever primary session segments are unavailable, plus 30d hour cross-checking.",
+            "Added Statbate public room parser (plus.statbate.net/room/chaturbate/<user>) extracting lastSeenAt, live status, daysPerWeek, and usualHours window to prevent false Offline 1mo+ demotions via max(lastSeenAt) cross-verification.",
+            "Removed the looping Verify CBExplorer Electron popup and Chrome UA override; CBExplorer is now queried opportunistically and automatically muted for the session on Cloudflare 403 without warning spam.",
+            "Added model verification badge metadata (activityVerifiedSources, activitySyncSummary) surfaced in ActivityHeatmap Case Files alongside fast paced bulk sync (mode: 'fast') in LiveMonitorView."
+          ]
+        }
+      ]
+    },
+    {
       "displayVersion": "v4.1.1",
       "semver": "4.1.1",
       "date": "2026-12-14",
@@ -41,6 +61,12 @@
           "category": "GitHub Release Update Checker (PsychoBear10/WatchPulse)",
           "items": [
             "Added background & on-demand update checking against PsychoBear10/WatchPulse releases (electron/updateChecker.ts, electron/updateHelpers.ts) with strict GitHub URL allowlisting, toggleable startup check (autoCheckUpdates), a clickable Update pill in TopNav, and an Updates card in Settings -> General & Tray."
+          ]
+        },
+        {
+          "category": "CBExplorer Cloudflare Session Verification & Fail-Fast Sync",
+          "items": [
+            "Routed CBExplorer API requests through a persistent Chromium partition (persist:cbexplorer) with clean Chromium User-Agent & Referer headers, added an interactive Verify CBExplorer Session window (electron/main.ts -> cbexplorer:verifySession) surfaced in Live Options & Activity Heatmap when Cloudflare 403 challenges occur, and made batch 90d schedule sync fail fast & pace cleanly (350ms)."
           ]
         }
       ]

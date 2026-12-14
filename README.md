@@ -2,7 +2,7 @@
 ### The Private, Keyboard-First Chaturbate Cam Monitor, Auto-DVR & Watchlist Studio
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/Release-v4.1.1-brightgreen.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
+[![Latest Release](https://img.shields.io/badge/Release-v4.1.2-brightgreen.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows-blue.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
 
 > **WatchPulse** is a fast, clean, and completely private Windows desktop application designed to track your favorite Chaturbate models, record live streams automatically in the background (Auto-DVR), preview cams silently, manage recordings & external VODs (including native `mega.nz` embeds) in a built-in Local Vault, and organize models into custom playlists with easy hotkeys, strike reviews, and drag-and-drop boards.
@@ -15,10 +15,10 @@
 
 Getting started takes less than a minute:
 
-1. Go to the **[Latest Release (v4.1.1)](https://github.com/PsychoBear10/WatchPulse/releases/latest)**.
+1. Go to the **[Latest Release (v4.1.2)](https://github.com/PsychoBear10/WatchPulse/releases/latest)**.
 2. Download your preferred version:
-   - **`WatchPulse-4.1.1-Setup.exe`** *(Recommended)* — Quick installer with native app icons, desktop shortcut, window position memory, and seamless in-place updates.
-   - **`WatchPulse-4.1.1-Portable.exe`** — Portable version. Just double-click to run without installing anything.
+   - **`WatchPulse-4.1.2-Setup.exe`** *(Recommended)* — Quick installer with native app icons, desktop shortcut, window position memory, and seamless in-place updates.
+   - **`WatchPulse-4.1.2-Portable.exe`** — Portable version. Just double-click to run without installing anything.
 3. Open the app, paste a few model usernames or profile links, and you're ready to go!
 
 ---
@@ -27,7 +27,7 @@ Getting started takes less than a minute:
 
 ### 🏠 Home Case File Hub & Full Model Telemetry
 - **Default Home Directory (`Ctrl + H` / `Ctrl + 0`):** Launches into a visual 16:9 liquid-glass card grid with **Regular / Compact** density toggles, hover storyboard frame scrubbing, and quick `Live`, `Usual`, `Due`, and `DVR` filters (plus `Offline Longest` & `Newly Added` sorting).
-- **Model Telemetry Case File:** Click any card to view live room status, active DVR state, 30-day broadcast hours, peak schedule windows, confidence predictions, lifecycle/retention countdowns, strike ledger, and Vault storage stats—without visual clutter.
+- **Model Telemetry Case File:** Click any card to view live room status, active DVR state, 30-day broadcast hours, peak schedule windows, confidence predictions, lifecycle/retention countdowns, strike ledger, and Vault storage stats—backed by a **4-source schedule & activity verification engine** (Chaturfier, WebCamStats, Statbate, and opportunistic CBExplorer) that works seamlessly without Cloudflare Turnstile blockers.
 - **Workspace Memory:** Search queries, filters, sort dropdowns, Grid column counts, and collapsed sidebar tiers persist automatically as you switch tabs.
 
 ### 🔴 Real-Time Live Cam Monitor, Watch Wall & Background Stage

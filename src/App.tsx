@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, RotateCcw, X } from 'lucide-react';
 import { DeleteConfirmModal } from './components/modals/DeleteConfirmModal';
 import { ExportModal } from './components/modals/ExportModal';
 import { ImportModal } from './components/modals/ImportModal';
 import { ModelEditorModal } from './components/modals/ModelEditorModal';
 import { RecyclingBinModal } from './components/modals/RecyclingBinModal';
+import { ReleaseNotesModal } from './components/modals/ReleaseNotesModal';
 import { ScheduleMatrixModal } from './components/modals/ScheduleMatrixModal';
 import { SettingsModal, SettingsTab } from './components/modals/SettingsModal';
 import { TierManagerModal } from './components/modals/TierManagerModal';
@@ -19,6 +20,16 @@ import { PipWindowView } from './components/views/PipWindowView';
 import { RapidSorterView } from './components/views/RapidSorterView';
 import { AppProvider, useAppStore } from './store/useAppStore';
 import { ActiveView, ModelRecord } from './types/models';
+import { desktopBridge } from './services/bridge';
+
+const ACTIVE_VIEW_TELEMETRY_FEATURE: Record<ActiveView, string> = {
+  home: 'home',
+  live: 'liveMonitor',
+  sorter: 'rapidSorter',
+  kanban: 'kanban',
+  grid: 'dataGrid',
+  vault: 'vault',
+};
 
 const StudioShell: React.FC = () => {
   const {
@@ -29,6 +40,10 @@ const StudioShell: React.FC = () => {
     updateSettings,
     deleteModels,
     bulkUpdateModels,
+    updateInfo,
+    appInfo,
+    isCheckingUpdates,
+    checkForUpdates,
   } = useAppStore();
 
   const [activeView, setActiveView] = useState<ActiveView>('home');
@@ -39,6 +54,7 @@ const StudioShell: React.FC = () => {
   const [scheduleMatrixOpen, setScheduleMatrixOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [activeLiveModelId, setActiveLiveModelId] = useState<string | null>(null);
   const [backgroundStageEnabled, setBackgroundStageEnabled] = useState(false);
@@ -54,6 +70,24 @@ const StudioShell: React.FC = () => {
       setReturnViewFromLive(null);
     }
   }, [activeView, returnViewFromLive]);
+
+  useEffect(() => {
+    if (isLoaded) {
+      desktopBridge.markTelemetryFeature(ACTIVE_VIEW_TELEMETRY_FEATURE[activeView]);
+    }
+  }, [activeView, isLoaded]);
+
+  useEffect(() => {
+    const applyGpuDegraded = (degraded: boolean) => {
+      if (degraded) {
+        document.documentElement.setAttribute('data-gpu-degraded', 'true');
+      } else {
+        document.documentElement.removeAttribute('data-gpu-degraded');
+      }
+    };
+    void desktopBridge.getGpuDegradedStatus().then(applyGpuDegraded).catch(() => {});
+    return desktopBridge.onGpuDegradedChanged(applyGpuDegraded);
+  }, []);
 
   const backgroundStageModel: ModelRecord | null =
     backgroundStageEnabled && activeLiveModelId
@@ -77,6 +111,7 @@ const StudioShell: React.FC = () => {
     trashOpen ||
     scheduleMatrixOpen ||
     settingsOpen ||
+    releaseNotesOpen ||
     Boolean(editingModel) ||
     pendingDeleteModels.length > 0;
 
@@ -90,6 +125,21 @@ const StudioShell: React.FC = () => {
     setReturnViewFromLive(fromView);
     setActiveView('live');
   };
+
+  const openTriageDefault = () => {
+    setReturnViewFromLive(null);
+    updateSettings({ deckSourceFilter: '__due__' });
+    setActiveView('sorter');
+  };
+
+  const initialDeckResetDoneRef = useRef(false);
+  useEffect(() => {
+    if (!isLoaded || initialDeckResetDoneRef.current) return;
+    initialDeckResetDoneRef.current = true;
+    if (data.settings.deckSourceFilter !== '__due__') {
+      updateSettings({ deckSourceFilter: '__due__' });
+    }
+  }, [data.settings.deckSourceFilter, isLoaded, updateSettings]);
 
   const requestDeleteModels = (targets: ModelRecord[]) => {
     if (targets.length === 0) return;
@@ -114,8 +164,7 @@ const StudioShell: React.FC = () => {
         setActiveView('live');
       } else if (key === '2') {
         e.preventDefault();
-        setReturnViewFromLive(null);
-        setActiveView('sorter');
+        openTriageDefault();
       } else if (key === '3') {
         e.preventDefault();
         setReturnViewFromLive(null);
@@ -168,9 +217,14 @@ const StudioShell: React.FC = () => {
         onChangeView={(view) => {
           if (view !== 'live') {
             setReturnViewFromLive(null);
+            setReturnStageNonce(0);
           }
           if (view === 'vault') {
             setVaultModelFilter(null);
+          }
+          if (view === 'sorter') {
+            openTriageDefault();
+            return;
           }
           setActiveView(view);
         }}
@@ -189,6 +243,7 @@ const StudioShell: React.FC = () => {
           setActiveView('live');
         }}
         onStopBackgroundStage={() => setBackgroundStageEnabled(false)}
+        onOpenReleaseNotes={() => setReleaseNotesOpen(true)}
         onOpenImport={() => setImportOpen(true)}
         onOpenExport={() => setExportOpen(true)}
         onOpenTrash={() => setTrashOpen(true)}
@@ -204,6 +259,7 @@ const StudioShell: React.FC = () => {
             onOpenDataGrid={() => setActiveView('grid')}
             onOpenVisualBoard={() => setActiveView('kanban')}
             onSilentPreview={(model) => openBlendedLiveView(model, 'sorter')}
+            onEditModel={(model) => setEditingModelId(model.id)}
             onRequestDelete={requestDeleteModels}
           />
         )}
@@ -212,7 +268,7 @@ const StudioShell: React.FC = () => {
             onEditModel={(model) => setEditingModelId(model.id)}
             onSilentPreview={(model) => openBlendedLiveView(model, 'kanban')}
             onOpenImport={() => setImportOpen(true)}
-            onOpenTriageDeck={() => setActiveView('sorter')}
+            onOpenTriageDeck={openTriageDefault}
             onOpenDataGrid={() => setActiveView('grid')}
             onRequestDelete={requestDeleteModels}
             onJumpToDeckForTier={(tierId) => {
@@ -226,7 +282,7 @@ const StudioShell: React.FC = () => {
             onEditModel={(model) => setEditingModelId(model.id)}
             onSilentPreview={(model) => openBlendedLiveView(model, 'grid')}
             onOpenImport={() => setImportOpen(true)}
-            onOpenRapidSorter={() => setActiveView('sorter')}
+            onOpenRapidSorter={openTriageDefault}
             onOpenVisualBoard={() => setActiveView('kanban')}
             onRequestDelete={requestDeleteModels}
           />
@@ -246,6 +302,7 @@ const StudioShell: React.FC = () => {
               backgroundStageEnabled={backgroundStageEnabled}
               onSetBackgroundStage={setBackgroundStageEnabled}
               forceStageNonce={returnStageNonce}
+              onConsumeForceStage={() => setReturnStageNonce(0)}
               onEditModel={(model) => setEditingModelId(model.id)}
               onOpenTierManager={() => setTierManagerOpen(true)}
               onOpenImport={() => setImportOpen(true)}
@@ -326,6 +383,18 @@ const StudioShell: React.FC = () => {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         initialTab={settingsTab}
+        onOpenReleaseNotes={() => {
+          setSettingsOpen(false);
+          setReleaseNotesOpen(true);
+        }}
+      />
+      <ReleaseNotesModal
+        open={releaseNotesOpen}
+        onClose={() => setReleaseNotesOpen(false)}
+        updateInfo={updateInfo}
+        currentVersion={appInfo?.version || ''}
+        isCheckingUpdates={isCheckingUpdates}
+        onCheckAgain={() => void checkForUpdates(true)}
       />
       <ModelEditorModal
         model={editingModel}
@@ -335,6 +404,28 @@ const StudioShell: React.FC = () => {
           setEditingModelId(null);
           setVaultModelFilter(username.toLowerCase());
           setActiveView('vault');
+        }}
+        onOpenStageForModel={(targetModel) => {
+          setEditingModelId(null);
+          openBlendedLiveView(targetModel, activeView);
+        }}
+        stepperPosition={
+          editingModel && data.models.length > 1
+            ? {
+                index: Math.max(
+                  0,
+                  data.models.findIndex((m) => m.id === editingModel.id)
+                ),
+                total: data.models.length,
+              }
+            : null
+        }
+        onStepModel={(dir) => {
+          if (!editingModel || data.models.length <= 1) return;
+          const idx = data.models.findIndex((m) => m.id === editingModel.id);
+          if (idx < 0) return;
+          const nextIdx = (idx + dir + data.models.length) % data.models.length;
+          setEditingModelId(data.models[nextIdx].id);
         }}
       />
       <DeleteConfirmModal

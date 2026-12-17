@@ -196,6 +196,7 @@ export interface AppSettings {
   defaultDemoThreshold?: number;
   autoDropOfflineStreams?: boolean;
   autoCheckUpdates?: boolean;
+  telemetryEnabled?: boolean;
   urlTemplates: UrlTemplates;
   liveFeed: LiveFeedConfig;
   tray?: TraySettings;
@@ -352,6 +353,7 @@ export interface ActiveRecordingStatus {
   startedAt: string;
   durationSec: number;
   bytesWritten: number;
+  burnRateMbPerMin?: number;
   qualityLabel: string;
   isManual: boolean;
   hasAudio: boolean;
@@ -372,6 +374,7 @@ export interface FinalizingDvrTask {
 export interface DvrStatusSnapshot {
   active: ActiveRecordingStatus[];
   finalizingTasks?: FinalizingDvrTask[];
+  totalBurnRateMbPerMin?: number;
   recoveryInProgress: number;
   ffmpeg: FfmpegStatus;
   vaultFolder: string;

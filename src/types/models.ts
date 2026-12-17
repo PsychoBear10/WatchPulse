@@ -232,6 +232,7 @@ export interface AppSettings {
   defaultDemoThreshold?: number;
   autoDropOfflineStreams?: boolean;
   autoCheckUpdates?: boolean;
+  telemetryEnabled?: boolean;
   urlTemplates: UrlTemplates;
   liveFeed: LiveFeedConfig;
   themeMode?: ThemeMode;
@@ -428,6 +429,7 @@ export interface ActiveRecordingStatus {
   startedAt: string;
   durationSec: number;
   bytesWritten: number;
+  burnRateMbPerMin?: number;
   qualityLabel: string;
   isManual: boolean;
   hasAudio: boolean;
@@ -448,6 +450,7 @@ export interface FinalizingDvrTask {
 export interface DvrStatusSnapshot {
   active: ActiveRecordingStatus[];
   finalizingTasks?: FinalizingDvrTask[];
+  totalBurnRateMbPerMin?: number;
   recoveryInProgress: number;
   ffmpeg: FfmpegStatus;
   vaultFolder: string;
@@ -633,6 +636,9 @@ export interface ElectronBridgeAPI {
     newName: string;
   }) => Promise<RenameVaultItemResult>;
   deleteVaultItem?: (filePath: string) => Promise<boolean>;
+  deleteModelVaultFolder?: (
+    username: string
+  ) => Promise<{ deleted: boolean; freedBytes: number }>;
   pickExternalVodFile?: () => Promise<{
     canceled: boolean;
     filePath?: string;
@@ -694,6 +700,10 @@ export interface ElectronBridgeAPI {
     username: string;
     mode?: 'full' | 'fast';
   }) => Promise<MultiSourceModelTelemetry>;
+  markTelemetryFeature?: (feature: string) => void;
+  getGpuDegradedStatus?: () => Promise<boolean>;
+  onGpuDegradedChanged?: (callback: (degraded: boolean) => void) => () => void;
+  onWindowVisibilityChanged?: (callback: (visible: boolean) => void) => () => void;
 }
 
 declare global {

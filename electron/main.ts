@@ -32,10 +32,12 @@ import {
   parseWebCamStatsHtml,
 } from './multiSourceActivityHelpers';
 import { diagLog } from './diagnosticLogger';
+import { isGpuChildProcessCrash } from './gpuRecoveryHelpers';
 import { detectFfmpeg } from './ffmpegUtils';
 import { liveHlsRelay } from './liveHlsRelay';
 import { SnapshotManager } from './snapshotManager';
 import { JsonStorageService } from './storage';
+import { telemetryManager } from './telemetry';
 import { TrayManager } from './trayManager';
 import {
   AppData,
@@ -60,6 +62,7 @@ import { checkGitHubForUpdates } from './updateChecker';
 import {
   addManualMarkerToRecording,
   backfillMissingVaultStoryboards,
+  deleteModelVaultFolder,
   deleteVaultMediaFile,
   downloadExternalVodToVault,
   getDefaultVaultFolder,
@@ -191,6 +194,7 @@ if (process.platform === 'win32') {
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 let startedSilentlyInTray = false;
+let gpuProcessDegraded = false;
 
 function computeStartedSilentlyInTray(initialData: AppData | null): boolean {
   const argvLower = process.argv.map((arg) => arg.toLowerCase());
@@ -710,6 +714,7 @@ function createWindow(): void {
   mainWindow.once('ready-to-show', () => {
     if (startedSilentlyInTray && trayManager) {
       trayManager.hideToTray();
+      mainWindow?.webContents.send('window:visibility-change', false);
       return;
     }
     if (windowState.isMaximized) {
@@ -722,6 +727,24 @@ function createWindow(): void {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('window:fullscreen-change', true);
       }
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window:visibility-change', true);
+    }
+  });
+
+  mainWindow.on('show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window:visibility-change', true);
+      if (gpuProcessDegraded) {
+        mainWindow.webContents.send('app:gpuDegraded', true);
+      }
+    }
+  });
+
+  mainWindow.on('hide', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('window:visibility-change', false);
     }
   });
 
@@ -1104,10 +1127,20 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
     },
   });
 
+  let lastActiveDvrUsernames = new Set<string>();
   dvrManager = new DvrManager({
     resolveStream: resolveLiveStreamDirect,
     onStatusChanged: (status) => {
       sendToMainWindow('dvr:statusChanged', status);
+      const nextActiveDvr = new Set(
+        (status.active ?? []).map((item) => item.username).filter(Boolean)
+      );
+      for (const uname of nextActiveDvr) {
+        if (!lastActiveDvrUsernames.has(uname)) {
+          telemetryManager.markFeatureUsed('dvr');
+        }
+      }
+      lastActiveDvrUsernames = nextActiveDvr;
       const liveCount = Object.keys(latestSyncPayload?.liveRooms || {}).length;
       trayManager?.updateStatus(liveCount, status);
     },
@@ -1126,6 +1159,7 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
       dvrManager?.getFfmpegStatus() ?? { available: false, source: 'none' },
     resolveStream: resolveLiveStreamDirect,
     onCaptured: (evt) => {
+      telemetryManager.markFeatureUsed('snapshots');
       sendToMainWindow('vault:snapshotCaptured', evt);
     },
   });
@@ -1210,6 +1244,12 @@ function registerIpcHandlers(): void {
     const saved = await storageService.save(data);
     currentVaultRoot = resolveVaultRoot(saved.settings.dvr?.vaultFolder);
     registerExternalPathsFromAppData(saved);
+    telemetryManager.setEnabled(saved.settings.telemetryEnabled !== false);
+    telemetryManager.setTrackedModels(
+      saved.models
+        .filter((m) => !m.deletedAt)
+        .map((m) => m.username)
+    );
     if (saved.settings.tray && trayManager) {
       trayManager.updateTraySettings(saved.settings.tray);
     }
@@ -1227,6 +1267,12 @@ function registerIpcHandlers(): void {
       const saved = storageService.saveSync(data);
       currentVaultRoot = resolveVaultRoot(saved.settings.dvr?.vaultFolder);
       registerExternalPathsFromAppData(saved);
+      telemetryManager.setEnabled(saved.settings.telemetryEnabled !== false);
+      telemetryManager.setTrackedModels(
+        saved.models
+          .filter((m) => !m.deletedAt)
+          .map((m) => m.username)
+      );
       if (saved.settings.tray && trayManager) {
         trayManager.updateTraySettings(saved.settings.tray);
       }
@@ -1413,6 +1459,8 @@ function registerIpcHandlers(): void {
       platform: process.platform,
     };
   });
+
+  ipcMain.handle('app:getGpuDegradedStatus', (): boolean => gpuProcessDegraded);
 
   ipcMain.handle(
     'media:deleteThumbnail',
@@ -1680,6 +1728,7 @@ function registerIpcHandlers(): void {
       closePipWindow();
       return { isOpen: false, username: null };
     }
+    telemetryManager.markFeatureUsed('pip');
     return openPipWindow(params);
   });
 
@@ -1824,6 +1873,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('dvr:syncState', async (_event, payload: DvrSyncPayload) => {
     latestSyncPayload = payload;
+    telemetryManager.setTrackedModels(
+      (payload.models ?? []).map((m) => m.username)
+    );
     currentVaultRoot = resolveVaultRoot(payload.settings.dvr?.vaultFolder);
     if (payload.settings.tray && trayManager) {
       trayManager.updateTraySettings(payload.settings.tray);
@@ -2085,6 +2137,21 @@ function registerIpcHandlers(): void {
     const root = currentVaultRoot || getDefaultVaultFolder();
     return deleteVaultMediaFile(filePath, root);
   });
+
+  ipcMain.handle(
+    'vault:deleteModelFolder',
+    async (_event, username: string): Promise<{ deleted: boolean; freedBytes: number }> => {
+      const root = currentVaultRoot || getDefaultVaultFolder();
+      if (dvrManager) {
+        try {
+          await dvrManager.stopRecording(username, true);
+        } catch {
+          // ignore if no active session
+        }
+      }
+      return deleteModelVaultFolder(username, root);
+    }
+  );
 
   ipcMain.handle('dialog:pickExternalVodFile', async () => {
     const win = BrowserWindow.getFocusedWindow() ?? mainWindow;
@@ -2355,6 +2422,12 @@ function registerIpcHandlers(): void {
     return res;
   });
 
+  ipcMain.on('telemetry:markFeature', (_event, feature: unknown) => {
+    if (typeof feature === 'string') {
+      telemetryManager.markFeatureUsed(feature);
+    }
+  });
+
   ipcMain.handle(
     'app:checkForUpdates',
     async (_event, manual?: boolean): Promise<GitHubUpdateCheckResult> => {
@@ -2579,11 +2652,24 @@ if (!gotSingleInstanceLock) {
     });
     app.on('child-process-gone', (_event, details) => {
       diagLog.error('main', 'Child process gone', details);
+      if (isGpuChildProcessCrash(details)) {
+        gpuProcessDegraded = true;
+        sendToMainWindow('app:gpuDegraded', true);
+      }
     });
 
     registerMediaProtocol();
     registerIpcHandlers();
     const initialData = storageService ? await storageService.load() : null;
+    if (storageService && initialData) {
+      const expiredUsers = storageService.consumeExpiredTrashUsernames();
+      if (expiredUsers.length > 0) {
+        const vaultRoot = resolveVaultRoot(initialData.settings?.dvr?.vaultFolder);
+        for (const uname of expiredUsers) {
+          void deleteModelVaultFolder(uname, vaultRoot);
+        }
+      }
+    }
     startedSilentlyInTray = computeStartedSilentlyInTray(initialData);
     diagLog.info('app', 'App ready', {
       version: app.getVersion(),
@@ -2594,6 +2680,12 @@ if (!gotSingleInstanceLock) {
     if (initialData) {
       await initBackgroundManagers(initialData);
     }
+    telemetryManager.init({
+      telemetryEnabled: initialData?.settings?.telemetryEnabled,
+      trackedModels: (initialData?.models ?? [])
+        .filter((m) => !m.deletedAt)
+        .map((m) => m.username),
+    });
     createWindow();
 
     if (initialData?.settings?.autoCheckUpdates !== false) {
@@ -2622,11 +2714,16 @@ app.on('before-quit', (event) => {
   snapshotManager?.stop();
   externalVodProxy.close();
   vodDownloadManager?.stopAll();
-  if (dvrManager && dvrManager.getActiveCount() > 0 && !isFinalizingQuit) {
+  const needsDvrFinalize = Boolean(dvrManager && dvrManager.getActiveCount() > 0);
+  const needsTelemetryFlush = telemetryManager.shouldFlushOnQuit();
+  if ((needsDvrFinalize || needsTelemetryFlush) && !isFinalizingQuit) {
     event.preventDefault();
     isFinalizingQuit = true;
     trayManager?.setQuitting(true);
-    void dvrManager.stopAllAndFinalize(15_000).finally(async () => {
+    void Promise.allSettled([
+      needsDvrFinalize && dvrManager ? dvrManager.stopAllAndFinalize(15_000) : Promise.resolve(),
+      needsTelemetryFlush ? telemetryManager.flushSessionEnd(2_000) : Promise.resolve(),
+    ]).finally(async () => {
       await diagLog.flushNow();
       liveHlsRelay.dispose();
       trayManager?.destroy();
@@ -2634,6 +2731,7 @@ app.on('before-quit', (event) => {
     });
     return;
   }
+  telemetryManager.stopTimers();
   void diagLog.flushNow();
   liveHlsRelay.dispose();
   trayManager?.setQuitting(true);

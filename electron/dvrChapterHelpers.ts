@@ -27,65 +27,54 @@ export interface LiveChapterTransitionResult {
 }
 
 /**
- * Emits a chapter marker when live room show status changes (rate-limited >= 60s)
- * or when roomSubject updates meaningfully (rate-limited >= 180s).
+ * Automatic goal_change and show_change chapters are disabled per user request;
+ * live auto-chapters are strictly limited to viewer_spike (handled in DvrManager).
  */
 export function detectLiveChapterTransition(
   input: LiveChapterTransitionInput
 ): LiveChapterTransitionResult {
-  const normPrevShow = (input.prevShowType || 'public').trim().toLowerCase();
   const normNextShow = (input.nextShowType || 'public').trim().toLowerCase();
-  const normPrevSub = normalizeRoomSubjectForChapter(input.prevSubject);
   const normNextSub = normalizeRoomSubjectForChapter(input.nextSubject);
-
-  let nextGoalAt = input.lastGoalChapterAtSec;
-  let nextShowAt = input.lastShowChapterAtSec;
-
-  if (
-    input.prevShowType !== undefined &&
-    normNextShow !== normPrevShow &&
-    input.offsetSec - input.lastShowChapterAtSec >= 60
-  ) {
-    nextShowAt = input.offsetSec;
-    return {
-      marker: {
-        kind: 'show_change',
-        label: `Show: ${normNextShow.toUpperCase()}`,
-        description: `Transitioned from ${normPrevShow} to ${normNextShow}`,
-      },
-      nextSubject: normNextSub || input.prevSubject,
-      nextShowType: normNextShow,
-      nextGoalChapterAtSec: nextGoalAt,
-      nextShowChapterAtSec: nextShowAt,
-    };
-  }
-
-  if (
-    input.prevSubject !== undefined &&
-    normNextSub.length >= 6 &&
-    normNextSub.toLowerCase() !== normPrevSub.toLowerCase() &&
-    input.offsetSec - input.lastGoalChapterAtSec >= 180
-  ) {
-    nextGoalAt = input.offsetSec;
-    const clipped =
-      normNextSub.length > 72 ? `${normNextSub.slice(0, 69).trim()}...` : normNextSub;
-    return {
-      marker: {
-        kind: 'goal_change',
-        label: `Goal: ${clipped}`,
-        description: normNextSub,
-      },
-      nextSubject: normNextSub,
-      nextShowType: normNextShow,
-      nextGoalChapterAtSec: nextGoalAt,
-      nextShowChapterAtSec: nextShowAt,
-    };
-  }
-
   return {
     nextSubject: normNextSub || input.prevSubject,
     nextShowType: normNextShow,
-    nextGoalChapterAtSec: nextGoalAt,
-    nextShowChapterAtSec: nextShowAt,
+    nextGoalChapterAtSec: input.lastGoalChapterAtSec,
+    nextShowChapterAtSec: input.lastShowChapterAtSec,
   };
+}
+
+export interface BurnRateSample {
+  atMs: number;
+  bytes: number;
+}
+
+const MEGABYTE = 1024 * 1024;
+
+/**
+ * Computes rolling write burn-rate in MB/min from recent byte-offset samples.
+ */
+export function computeRollingBurnRateMbPerMin(
+  samples: BurnRateSample[],
+  nowMs: number,
+  fallbackElapsedSec: number,
+  totalBytes: number
+): number {
+  const windowSamples = samples.filter(
+    (s) => Number.isFinite(s.atMs) && Number.isFinite(s.bytes) && nowMs - s.atMs <= 60_000
+  );
+  if (windowSamples.length >= 2) {
+    const oldest = windowSamples[0];
+    const newest = windowSamples[windowSamples.length - 1];
+    const dtSec = (newest.atMs - oldest.atMs) / 1000;
+    const dBytes = newest.bytes - oldest.bytes;
+    if (dtSec >= 3 && dBytes >= 0) {
+      const mbPerMin = (dBytes / MEGABYTE / dtSec) * 60;
+      return Math.round(mbPerMin * 10) / 10;
+    }
+  }
+  if (fallbackElapsedSec >= 2 && totalBytes > 0) {
+    const mbPerMin = (totalBytes / MEGABYTE / fallbackElapsedSec) * 60;
+    return Math.round(mbPerMin * 10) / 10;
+  }
+  return 0;
 }

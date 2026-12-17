@@ -26,6 +26,7 @@ import {
   ViewerTimelinePoint,
 } from './types';
 import {
+  deleteModelVaultFolder as deleteModelVaultFolderCore,
   runVaultHygieneSweep as runVaultHygieneSweepCore,
   sortAutoPruneCandidates,
 } from './vaultPruneHelpers';
@@ -1809,5 +1810,19 @@ export async function runVaultHygieneSweep(
 ): Promise<HygieneSweepResult> {
   const result = await runVaultHygieneSweepCore(vaultRoot, activeStagingPaths, staleStagingAgeMs);
   diagLog.info('vault', 'Completed Vault Hygiene Sweep', result);
+  return result;
+}
+
+export async function deleteModelVaultFolder(
+  username: string,
+  vaultRoot: string
+): Promise<{ deleted: boolean; freedBytes: number }> {
+  const result = await deleteModelVaultFolderCore(username, vaultRoot);
+  if (result.deleted) {
+    diagLog.info('vault', 'Deleted model Vault folder after permanent trash prune', {
+      username,
+      freedBytes: result.freedBytes,
+    });
+  }
   return result;
 }

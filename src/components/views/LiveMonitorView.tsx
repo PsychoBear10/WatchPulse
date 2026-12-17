@@ -10,6 +10,7 @@ import {
   Circle,
   Clock,
   EyeOff,
+  FileText,
   LayoutGrid,
   Lock,
   Maximize2,
@@ -72,6 +73,7 @@ interface LiveMonitorViewProps {
   backgroundStageEnabled?: boolean;
   onSetBackgroundStage?: (enabled: boolean) => void;
   forceStageNonce?: number;
+  onConsumeForceStage?: () => void;
   onEditModel: (model: ModelRecord) => void;
   onOpenFeedSettings?: () => void;
   onOpenTierManager: () => void;
@@ -180,6 +182,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   backgroundStageEnabled = false,
   onSetBackgroundStage,
   forceStageNonce = 0,
+  onConsumeForceStage,
   onEditModel,
   onOpenTierManager,
   onJumpToResortDue,
@@ -225,13 +228,19 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   );
   const collapsedTiers = useMemo(() => new Set(collapsedTierIds), [collapsedTierIds]);
 
+  const readBaseLayoutMode = (): MonitorLayoutMode => {
+    const saved = readPersistedViewState<MonitorLayoutMode>('live.layoutMode', 'grid');
+    return saved === 'single' ? 'grid' : saved;
+  };
   const [layoutMode, setLayoutModeState] = useState<MonitorLayoutMode>(() =>
-    returnLabel ? 'single' : readPersistedViewState<MonitorLayoutMode>('live.layoutMode', 'grid')
+    returnLabel || backgroundStageEnabled ? 'single' : readBaseLayoutMode()
   );
   const setLayoutMode = (next: React.SetStateAction<MonitorLayoutMode>) => {
     setLayoutModeState((prev) => {
       const resolved = typeof next === 'function' ? next(prev) : next;
-      writePersistedViewState('live.layoutMode', resolved);
+      if (resolved !== 'single') {
+        writePersistedViewState('live.layoutMode', resolved);
+      }
       return resolved;
     });
   };
@@ -254,6 +263,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const videoOnly = true;
   const reloadToken = 0;
   const [capturingSnapshot, setCapturingSnapshot] = useState(false);
+  const [capturingWallSnapUser, setCapturingWallSnapUser] = useState<string | null>(null);
   const [pipState, setPipState] = useState<PipState>({
     isOpen: false,
     username: null,
@@ -266,13 +276,16 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     });
   }, []);
 
-  const handleToggleStagePip = async (modelUsername?: string) => {
+  const handleToggleStagePip = async (
+    modelUsername?: string,
+    mutedOverride?: boolean
+  ) => {
     const target = modelUsername || activeModel?.username;
     if (!target) return;
     try {
       const next = await desktopBridge.togglePip({
         username: target,
-        muted: stageMuted,
+        muted: mutedOverride ?? stageMuted,
         videoOnly,
         embedTemplate: data.settings.urlTemplates.livePreview,
       });
@@ -308,8 +321,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   useEffect(() => {
     if (forceStageNonce > 0) {
       setLayoutMode('single');
+      onConsumeForceStage?.();
     }
-  }, [forceStageNonce]);
+  }, [forceStageNonce, onConsumeForceStage]);
 
   // Auto-collapse sidebar in Watch Wall for theater-style viewing
   useEffect(() => {
@@ -2193,7 +2207,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                           )}
 
                           {/* Status Badges Top-Left */}
-                          <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1.5 pointer-events-none max-w-[calc(100%-1rem)]">
+                          <div className="absolute top-2 left-2 flex flex-wrap items-center gap-1.5 pointer-events-none max-w-[calc(100%-3rem)]">
                             {statusMeta ? (
                               <span
                                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border backdrop-blur-sm ${statusMeta.badgeClass}`}
@@ -2254,6 +2268,42 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             )}
                           </div>
 
+                          {/* Isolated Top-Right Record Button */}
+                          {live && desktopBridge.isElectron() && (() => {
+                            const rec = activeRecordingsByUsername[model.username.toLowerCase()];
+                            return (
+                              <div
+                                className="absolute top-2 right-2 z-10"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (rec) void stopRecording(model.username);
+                                    else void startManualRecording(model.username);
+                                  }}
+                                  title={
+                                    rec
+                                      ? `Recording Audio+Video (${Math.floor(rec.durationSec / 60)}m). Click to stop & save MP4.`
+                                      : 'Start Audio+Video MP4 Recording'
+                                  }
+                                  className={`p-1 rounded-md border transition-opacity ${
+                                    rec
+                                      ? 'bg-rose-600 text-white border-rose-300 opacity-100 animate-pulse'
+                                      : 'bg-black/70 text-rose-300 hover:text-white hover:bg-rose-600/70 border-white/15 opacity-0 group-hover:opacity-100 focus:opacity-100'
+                                  }`}
+                                >
+                                  <Circle
+                                    className={`w-3 h-3 ${
+                                      rec ? 'fill-white' : 'fill-rose-400'
+                                    }`}
+                                  />
+                                </button>
+                              </div>
+                            );
+                          })()}
+
                           {/* Card Quick-Action Overlay Bottom-Right */}
                           <div
                             className="absolute bottom-2 right-2 flex flex-wrap items-center justify-end gap-1 max-w-[calc(100%-1rem)]"
@@ -2296,35 +2346,6 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                                 Wall
                               </button>
                             )}
-                            {live && desktopBridge.isElectron() && (() => {
-                              const rec = activeRecordingsByUsername[model.username.toLowerCase()];
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    if (rec) void stopRecording(model.username);
-                                    else void startManualRecording(model.username);
-                                  }}
-                                  title={
-                                    rec
-                                      ? `Recording Audio+Video (${Math.floor(rec.durationSec / 60)}m). Click to stop & save MP4.`
-                                      : 'Start Audio+Video MP4 Recording'
-                                  }
-                                  className={`p-1 rounded-md border transition-opacity ${
-                                    rec
-                                      ? 'bg-rose-600 text-white border-rose-300 opacity-100 animate-pulse'
-                                      : 'bg-black/70 text-rose-300 hover:text-white hover:bg-rose-600/70 border-white/15 opacity-0 group-hover:opacity-100 focus:opacity-100'
-                                  }`}
-                                >
-                                  <Circle
-                                    className={`w-3 h-3 ${
-                                      rec ? 'fill-white' : 'fill-rose-400'
-                                    }`}
-                                  />
-                                </button>
-                              );
-                            })()}
                             {live && (
                               <button
                                 type="button"
@@ -2409,31 +2430,16 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                               )}
                             </button>
 
-                            <select
-                              value={model.tierId}
-                              onChange={(e) =>
-                                moveModelToTier(model.id, e.target.value)
-                              }
-                              className="max-w-[95px] bg-black/50 border border-white/10 rounded px-1.5 py-0.5 text-[10px] text-slate-200 shrink-0 opacity-0 group-hover:opacity-100 focus:opacity-100 focus:outline-none focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400/40 transition-opacity"
+                            <button
+                              type="button"
+                              onClick={() => onEditModel(model)}
+                              title="Open Case File"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-medium bg-white/[0.06] hover:bg-indigo-500/25 text-slate-200 border border-white/10 hover:border-indigo-400/45 shrink-0 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-all"
                             >
-                              <option value="inbox">{data.inbox.name}</option>
-                              {sortedTiers.map((t) => (
-                                <option key={t.id} value={t.id}>
-                                  {t.name}
-                                </option>
-                              ))}
-                            </select>
+                              <FileText className="w-3 h-3 text-cyan-300" />
+                              Case File
+                            </button>
                           </div>
-
-                          {live?.roomSubject ? (
-                            <p className="text-[11px] text-slate-400 truncate">
-                              {live.roomSubject}
-                            </p>
-                          ) : (
-                            <p className="text-[11px] font-mono text-slate-500 truncate">
-                              @{model.username}
-                            </p>
-                          )}
                         </div>
                       </div>
                     );
@@ -2723,44 +2729,58 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             )}
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
-                            <select
-                              value={model.tierId}
-                              onChange={(e) =>
-                                moveModelToTier(model.id, e.target.value)
-                              }
-                              className={`watch-wall-tile-select bg-black/50 border border-white/10 rounded px-1 sm:px-1.5 py-0.5 text-[10px] text-slate-200 focus:outline-none focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400/40 truncate ${
-                                wallCols === 4
-                                  ? 'max-w-[50px] sm:max-w-[65px] md:max-w-[85px]'
-                                  : 'max-w-[60px] sm:max-w-[85px]'
-                              }`}
-                            >
-                              <option value="inbox">{data.inbox.name}</option>
-                              {sortedTiers.map((t) => (
-                                <option key={t.id} value={t.id}>
-                                  {t.name}
-                                </option>
-                              ))}
-                            </select>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                recordModelStrike(model.id, { delta: 1, source: 'wall' })
-                              }
-                              title="Log +1 Positive Strike"
-                              className="p-1 rounded text-emerald-300 hover:bg-emerald-500/20 shrink-0"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                recordModelStrike(model.id, { delta: -1, source: 'wall' })
-                              }
-                              title="Log -1 Negative Strike"
-                              className="p-1 rounded text-rose-300 hover:bg-rose-500/20 shrink-0"
-                            >
-                              <Minus className="w-3 h-3" />
-                            </button>
+                            {tileLive && desktopBridge.isElectron() && (
+                              <button
+                                type="button"
+                                disabled={
+                                  capturingWallSnapUser === model.username.toLowerCase()
+                                }
+                                onClick={async () => {
+                                  const key = model.username.toLowerCase();
+                                  if (capturingWallSnapUser === key) return;
+                                  setCapturingWallSnapUser(key);
+                                  try {
+                                    await captureStreamSnapshot(model.username);
+                                  } finally {
+                                    setCapturingWallSnapUser((prev) =>
+                                      prev === key ? null : prev
+                                    );
+                                  }
+                                }}
+                                title="Capture instant Snapshot into Vault"
+                                className="p-1 rounded text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-45 shrink-0"
+                              >
+                                <Camera
+                                  className={`w-3 h-3 ${
+                                    capturingWallSnapUser === model.username.toLowerCase()
+                                      ? 'animate-pulse'
+                                      : ''
+                                  }`}
+                                />
+                              </button>
+                            )}
+                            {tileLive && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleToggleStagePip(model.username, false)
+                                }
+                                title={
+                                  pipState.isOpen &&
+                                  pipState.username === model.username.toLowerCase()
+                                    ? 'Close Picture-in-Picture window'
+                                    : 'Open floating Picture-in-Picture window with audio'
+                                }
+                                className={`p-1 rounded shrink-0 transition-colors ${
+                                  pipState.isOpen &&
+                                  pipState.username === model.username.toLowerCase()
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'text-indigo-300 hover:text-white hover:bg-indigo-500/25'
+                                }`}
+                              >
+                                <PictureInPicture2 className="w-3 h-3" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => {

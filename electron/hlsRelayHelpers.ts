@@ -12,10 +12,79 @@ export const CHATURBATE_RELAY_HEADERS = {
 
 export const LL_HLS_RELOAD_PARAMS = ['_HLS_msn', '_HLS_part', '_HLS_skip'] as const;
 
+function isPrivateOrReservedIpv4Octets(a: number, b: number): boolean {
+  if (a === 0) return true; // 0.0.0.0/8 unspecified
+  if (a === 10) return true; // 10.0.0.0/8 RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / IMDS
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+  if (a >= 224) return true; // multicast & reserved/broadcast
+  return false;
+}
+
+function isBlockedRelayHostname(rawHostname: string): boolean {
+  const host = rawHostname.replace(/^\[|\]$/g, '').trim().toLowerCase().replace(/\.$/, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  // Canonical dotted IPv4 check (Node URL already normalizes hex/octal/integer IPv4 to dotted quad)
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (ipv4Match) {
+    const octets = ipv4Match.slice(1).map((part) => Number.parseInt(part, 10));
+    if (octets.some((n) => n < 0 || n > 255)) return true;
+    return isPrivateOrReservedIpv4Octets(octets[0], octets[1]);
+  }
+
+  // Integer / hex-only bare hostnames if not normalized by URL parser
+  if (/^(?:\d+|0x[0-9a-f]+)$/i.test(host)) {
+    return true;
+  }
+
+  // IPv6 loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10), and IPv4-mapped (::ffff:...)
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    if (/^(?:0{1,4}:){7}0{0,3}[01]$/.test(host)) return true;
+    const mappedHex = /(?:^|:)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mappedHex) {
+      const hi = Number.parseInt(mappedHex[1], 16);
+      const lo = Number.parseInt(mappedHex[2], 16);
+      const a = (hi >> 8) & 0xff;
+      const b = hi & 0xff;
+      const c = (lo >> 8) & 0xff;
+      const d = lo & 0xff;
+      if (!Number.isNaN(c) && !Number.isNaN(d) && isPrivateOrReservedIpv4Octets(a, b)) {
+        return true;
+      }
+    }
+    const mappedDot = /(?:^|:)ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (mappedDot) {
+      const octets = mappedDot.slice(1).map((part) => Number.parseInt(part, 10));
+      if (isPrivateOrReservedIpv4Octets(octets[0], octets[1])) return true;
+    }
+    const firstHextet = host.split(':')[0] || '';
+    if (/^(?:fc|fd)[0-9a-f]{0,2}$/.test(firstHextet)) return true;
+    if (/^fe[89ab][0-9a-f]?$/.test(firstHextet)) return true;
+  }
+
+  return false;
+}
+
 export function isSafeHttpOrHttpsUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (isBlockedRelayHostname(parsed.hostname)) return false;
+    return true;
   } catch {
     return false;
   }

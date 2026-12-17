@@ -1,5 +1,6 @@
 import {
   ActivitySyncSourceId,
+  LiveRoomInfo,
   ModelRecord,
   MultiSourceModelTelemetry,
   TierDefinition,
@@ -1148,5 +1149,79 @@ export function computeWatchlistScheduleMatrix(
       expectedModelCount: upcomingModels.length,
       models: upcomingModels,
     },
+  };
+}
+
+export interface TopNavModelMetrics {
+  totalCount: number;
+  new3dCount: number;
+  active7dCount: number;
+  active7dPct: number;
+}
+
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Computes the compact TopNav watchlist summary:
+ *  - totalCount: total active tracked models
+ *  - new3dCount: models added in the last 3 days across any tier/playlist
+ *  - active7dCount / active7dPct: models seen live or with logged presence in the last 7 days
+ */
+export function computeTopNavModelMetrics(
+  models: ModelRecord[],
+  liveRoomsByUsername: Record<string, LiveRoomInfo>,
+  nowMs = Date.now()
+): TopNavModelMetrics {
+  const totalCount = models.length;
+  const cutoff3dMs = nowMs - THREE_DAYS_MS;
+  const cutoff7dMs = nowMs - SEVEN_DAYS_MS;
+  const maxFutureSlotMs = nowMs + 3_600_000;
+
+  let new3dCount = 0;
+  let active7dCount = 0;
+
+  for (const model of models) {
+    const createdMs = Date.parse(model.createdAt);
+    if (Number.isFinite(createdMs) && createdMs >= cutoff3dMs) {
+      new3dCount += 1;
+    }
+
+    const uname = (model.username || '').trim().toLowerCase();
+    if (uname && liveRoomsByUsername[uname]) {
+      active7dCount += 1;
+      continue;
+    }
+
+    const lastSeenMs = model.lastSeenLiveAt ? Date.parse(model.lastSeenLiveAt) : NaN;
+    if (Number.isFinite(lastSeenMs) && lastSeenMs >= cutoff7dMs) {
+      active7dCount += 1;
+      continue;
+    }
+
+    let seenInBuckets = false;
+    if (model.presenceHours) {
+      for (const [key, val] of Object.entries(model.presenceHours)) {
+        if (!val || val <= 0) continue;
+        const slotMs = Date.parse(`${key}:00:00`);
+        if (Number.isFinite(slotMs) && slotMs >= cutoff7dMs && slotMs <= maxFutureSlotMs) {
+          seenInBuckets = true;
+          break;
+        }
+      }
+    }
+    if (seenInBuckets) {
+      active7dCount += 1;
+    }
+  }
+
+  const active7dPct =
+    totalCount > 0 ? Math.round((active7dCount / totalCount) * 100) : 0;
+
+  return {
+    totalCount,
+    new3dCount,
+    active7dCount,
+    active7dPct,
   };
 }

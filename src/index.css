@@ -1046,3 +1046,44 @@
     animation: none !important;
   }
 }
+
+/* Pause background aura compositing while hidden/minimized in System Tray */
+.aura-paused .aura-node {
+  animation-play-state: paused !important;
+  will-change: auto !important;
+}
+
+/* Automatic safe fallback if Chromium's GPU child process crashes (exitCode 34, etc.) */
+[data-gpu-degraded="true"] {
+  --glass-bg: rgba(12, 16, 26, 0.96);
+  --glass-card-bg: rgba(16, 21, 34, 0.95);
+  --glass-card-hover: rgba(24, 31, 48, 0.98);
+}
+
+[data-theme="grey"][data-gpu-degraded="true"] {
+  --glass-bg: rgba(26, 31, 42, 0.97);
+  --glass-card-bg: rgba(31, 37, 50, 0.96);
+  --glass-card-hover: rgba(44, 51, 68, 0.98);
+}
+
+[data-theme="light"][data-gpu-degraded="true"] {
+  --glass-bg: rgba(255, 255, 255, 0.96);
+  --glass-card-bg: rgba(255, 255, 255, 0.97);
+  --glass-card-hover: #FFFFFF;
+}
+
+[data-gpu-degraded="true"] * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-gpu-degraded="true"] .aura-node,
+[data-gpu-degraded="true"] .animate-pulse {
+  animation: none !important;
+  will-change: auto !important;
+  mix-blend-mode: normal !important;
+}
+
+[data-gpu-degraded="true"] .aura-container {
+  opacity: 0.45 !important;
+}

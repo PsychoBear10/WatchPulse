@@ -165,6 +165,7 @@ export function createDefaultAppData(): AppData {
       defaultDemoThreshold: 3,
       autoDropOfflineStreams: false,
       autoCheckUpdates: true,
+      telemetryEnabled: true,
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',
@@ -733,6 +734,15 @@ export const desktopBridge = {
     return false;
   },
 
+  async deleteModelVaultFolder(
+    username: string
+  ): Promise<{ deleted: boolean; freedBytes: number }> {
+    if (window.electronAPI?.deleteModelVaultFolder) {
+      return window.electronAPI.deleteModelVaultFolder(username);
+    }
+    return { deleted: false, freedBytes: 0 };
+  },
+
   async pickExternalVodFile(): Promise<{
     canceled: boolean;
     filePath?: string;
@@ -982,5 +992,34 @@ export const desktopBridge = {
         summary: '4-source schedule sync requires the desktop app.',
       },
     };
+  },
+
+  markTelemetryFeature(feature: string): void {
+    try {
+      window.electronAPI?.markTelemetryFeature?.(feature);
+    } catch {
+      // ignore
+    }
+  },
+
+  async getGpuDegradedStatus(): Promise<boolean> {
+    if (window.electronAPI?.getGpuDegradedStatus) {
+      return Boolean(await window.electronAPI.getGpuDegradedStatus());
+    }
+    return false;
+  },
+
+  onGpuDegradedChanged(callback: (degraded: boolean) => void): (() => void) {
+    if (window.electronAPI?.onGpuDegradedChanged) {
+      return window.electronAPI.onGpuDegradedChanged(callback);
+    }
+    return () => {};
+  },
+
+  onWindowVisibilityChanged(callback: (visible: boolean) => void): (() => void) {
+    if (window.electronAPI?.onWindowVisibilityChanged) {
+      return window.electronAPI.onWindowVisibilityChanged(callback);
+    }
+    return () => {};
   },
 };

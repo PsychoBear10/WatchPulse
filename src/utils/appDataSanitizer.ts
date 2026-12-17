@@ -141,6 +141,10 @@ export function sanitizeClientSettings(
       typeof settingsRaw.autoCheckUpdates === 'boolean'
         ? settingsRaw.autoCheckUpdates
         : fallbackSettings.autoCheckUpdates ?? true,
+    telemetryEnabled:
+      typeof settingsRaw.telemetryEnabled === 'boolean'
+        ? settingsRaw.telemetryEnabled
+        : fallbackSettings.telemetryEnabled ?? true,
     urlTemplates: {
       cbhours: sanitizeHttpTemplate(templatesRaw.cbhours, DEFAULT_URL_TEMPLATES.cbhours),
       cbexplorer: sanitizeHttpTemplate(templatesRaw.cbexplorer, DEFAULT_URL_TEMPLATES.cbexplorer),

@@ -71,7 +71,11 @@ import {
 } from '../../utils/vodChapters';
 import { evaluateVaultStorageHealth } from '../../utils/vaultStorageHealth';
 import { useChunkedRenderLimit, usePersistedState } from '../../utils/viewState';
-import { useStoryboardStripProbe } from '../common/StoryboardHoverPreview';
+import {
+  StoryboardHoverOverlay,
+  buildVaultScrubByUserMap,
+  useStoryboardStripProbe,
+} from '../common/StoryboardHoverPreview';
 import { ModelAvatar } from '../common/ModelAvatar';
 
 interface LocalVaultViewProps {
@@ -736,6 +740,10 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
   const [batchMode, setBatchMode] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
+  const [dirScrubHover, setDirScrubHover] = useState<{
+    username: string;
+    ratio: number;
+  } | null>(null);
 
   // Player & Clip Trimmer Overlay
   const [activeVideo, setActiveVideo] = useState<VaultRecordingItem | null>(null);
@@ -966,6 +974,15 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
 
     return buckets;
   }, [data.inbox.color, data.inbox.name, data.models, modelMap, tierMap, vaultData]);
+
+  const vaultScrubByUser = useMemo(
+    () =>
+      buildVaultScrubByUserMap(
+        vaultData?.recordings ?? [],
+        vaultData?.snapshots ?? []
+      ),
+    [vaultData]
+  );
 
   const filteredDirectoryBuckets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -3152,6 +3169,20 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                       {/* Big Hero Avatar Thumbnail matching Card Style */}
                       <div
                         onClick={() => handleOpenModelVault(bucket.username)}
+                        onMouseMove={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          if (rect.width <= 0) return;
+                          const ratio = Math.min(
+                            0.99,
+                            Math.max(0, (e.clientX - rect.left) / rect.width)
+                          );
+                          setDirScrubHover({ username: bucket.username, ratio });
+                        }}
+                        onMouseLeave={() =>
+                          setDirScrubHover((prev) =>
+                            prev?.username === bucket.username ? null : prev
+                          )
+                        }
                         className="relative aspect-video bg-black/60 cursor-pointer overflow-hidden"
                       >
                         {bucket.heroThumbnail ? (
@@ -3172,6 +3203,24 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                             </span>
                           </div>
                         )}
+
+                        {(() => {
+                          const scrub = vaultScrubByUser.get(
+                            bucket.username.toLowerCase()
+                          );
+                          if (!scrub) return null;
+                          return (
+                            <StoryboardHoverOverlay
+                              storyboardUrl={scrub.storyboardUrl}
+                              snapshotUrls={scrub.snapshotUrls}
+                              hoverRatio={
+                                dirScrubHover?.username === bucket.username
+                                  ? dirScrubHover.ratio
+                                  : null
+                              }
+                            />
+                          );
+                        })()}
 
                         {/* Top-Left Overlay Badges */}
                         <div className="absolute top-2.5 left-2.5 flex flex-wrap items-center gap-1.5">

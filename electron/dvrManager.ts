@@ -24,7 +24,10 @@ import {
   ViewerTimelinePoint,
 } from './types';
 import { diagLog } from './diagnosticLogger';
-import { detectLiveChapterTransition } from './dvrChapterHelpers';
+import {
+  BurnRateSample,
+  computeRollingBurnRateMbPerMin,
+} from './dvrChapterHelpers';
 import {
   buildVaultMediaUrl,
   formatLocalRecordingBaseName,
@@ -52,6 +55,7 @@ interface ActiveSession {
   proc: ChildProcess;
   status: 'starting' | 'recording' | 'finalizing';
   bytesWritten: number;
+  rateSamples: BurnRateSample[];
   lastBytesGrewAtMs: number;
   lastTickMs: number;
   awaySinceMs: number | null;
@@ -60,10 +64,6 @@ interface ActiveSession {
   viewerPeak: number;
   lastBaselineViewers: number;
   lastSpikeAtSec: number;
-  lastSubject?: string;
-  lastShowType?: string;
-  lastGoalChapterAtSec: number;
-  lastShowChapterAtSec: number;
   stderrTail: string;
   hasAudio: boolean;
   relayToken?: string;
@@ -187,6 +187,19 @@ export class DvrManager {
     return out;
   }
 
+  private recordByteSample(session: ActiveSession, bytes: number, nowMs: number): void {
+    const samples = session.rateSamples;
+    const prev = samples[samples.length - 1];
+    if (!prev || nowMs - prev.atMs >= 1500) {
+      samples.push({ atMs: nowMs, bytes });
+    } else if (bytes > prev.bytes) {
+      prev.bytes = bytes;
+    }
+    while (samples.length > 0 && nowMs - samples[0].atMs > 65_000) {
+      samples.shift();
+    }
+  }
+
   async getStatusSnapshot(): Promise<DvrStatusSnapshot> {
     const vaultRoot = resolveVaultRoot(this.latestPayload?.settings.dvr.vaultFolder);
     const now = Date.now();
@@ -200,6 +213,7 @@ export class DvrManager {
     }
 
     const active: ActiveRecordingStatus[] = [];
+    let totalBurnRate = 0;
     for (const s of this.sessions.values()) {
       let bytes = s.bytesWritten;
       try {
@@ -212,12 +226,20 @@ export class DvrManager {
       } catch {
         // ignore if finalizing
       }
+      this.recordByteSample(s, bytes, now);
+      const durationSec = Math.max(0, Math.round((now - s.startedAtMs) / 1000));
+      const burnRateMbPerMin =
+        s.status === 'recording'
+          ? computeRollingBurnRateMbPerMin(s.rateSamples, now, durationSec, bytes)
+          : 0;
+      totalBurnRate += burnRateMbPerMin;
       active.push({
         username: s.username,
         tierId: s.tierId,
         startedAt: s.startedAtIso,
-        durationSec: Math.max(0, Math.round((now - s.startedAtMs) / 1000)),
+        durationSec,
         bytesWritten: bytes,
+        burnRateMbPerMin,
         qualityLabel: s.qualityLabel,
         isManual: s.isManual,
         hasAudio: s.hasAudio,
@@ -228,6 +250,7 @@ export class DvrManager {
     return {
       active,
       finalizingTasks: Array.from(this.finalizingTasks.values()),
+      totalBurnRateMbPerMin: Math.round(totalBurnRate * 10) / 10,
       recoveryInProgress: this.recoveryInProgress,
       ffmpeg: this.ffmpegStatus,
       vaultFolder: vaultRoot,
@@ -309,31 +332,6 @@ export class DvrManager {
           session.lastBaselineViewers === 0
             ? viewers
             : Math.round(session.lastBaselineViewers * 0.7 + viewers * 0.3);
-
-        // Auto-chapter on significant goal subject or show transitions
-        const transition = detectLiveChapterTransition({
-          offsetSec,
-          prevSubject: session.lastSubject,
-          nextSubject: live.roomSubject,
-          prevShowType: session.lastShowType,
-          nextShowType: live.currentShow,
-          lastGoalChapterAtSec: session.lastGoalChapterAtSec,
-          lastShowChapterAtSec: session.lastShowChapterAtSec,
-        });
-        session.lastSubject = transition.nextSubject;
-        session.lastShowType = transition.nextShowType;
-        session.lastGoalChapterAtSec = transition.nextGoalChapterAtSec;
-        session.lastShowChapterAtSec = transition.nextShowChapterAtSec;
-        if (transition.marker) {
-          session.markers.push({
-            id: `chg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            offsetSec,
-            label: transition.marker.label,
-            description: transition.marker.description,
-            kind: transition.marker.kind,
-            createdAt: new Date().toISOString(),
-          });
-        }
 
         // Trust active socket if bytes are flowing; only start away countdown on explicit non-public show OR true stall
         const isValidShow =
@@ -420,6 +418,7 @@ export class DvrManager {
               this.failureCooldowns.delete(session.username);
             }
           }
+          this.recordByteSample(session, st.size, now);
         } catch {
           // ignore if file not yet flushed
         }
@@ -737,6 +736,7 @@ export class DvrManager {
         proc,
         status: 'recording',
         bytesWritten: 0,
+        rateSamples: [{ atMs: startedAtMs, bytes: 0 }],
         lastBytesGrewAtMs: startedAtMs,
         lastTickMs: startedAtMs,
         awaySinceMs: null,
@@ -750,8 +750,6 @@ export class DvrManager {
         viewerPeak: resolved.numViewers ?? 0,
         lastBaselineViewers: resolved.numViewers ?? 0,
         lastSpikeAtSec: -999,
-        lastGoalChapterAtSec: -999,
-        lastShowChapterAtSec: -999,
         stderrTail: '',
         hasAudio: true,
         relayToken: relayHandle.token,

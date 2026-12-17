@@ -175,6 +175,10 @@ const electronAPI = {
   }): Promise<RenameVaultItemResult> => ipcRenderer.invoke('vault:renameClip', params),
   deleteVaultItem: (filePath: string): Promise<boolean> =>
     ipcRenderer.invoke('vault:deleteItem', filePath),
+  deleteModelVaultFolder: (
+    username: string
+  ): Promise<{ deleted: boolean; freedBytes: number }> =>
+    ipcRenderer.invoke('vault:deleteModelFolder', username),
   pickExternalVodFile: (): Promise<{ canceled: boolean; filePath?: string; fileName?: string }> =>
     ipcRenderer.invoke('dialog:pickExternalVodFile'),
   resolveExternalVodStream: (url: string): Promise<ExternalVodResolveResult> =>
@@ -271,6 +275,23 @@ const electronAPI = {
     username: string;
     mode?: 'full' | 'fast';
   }): Promise<MultiSourceModelTelemetry> => ipcRenderer.invoke('activity:fetchModelSources', params),
+  markTelemetryFeature: (feature: string): void => {
+    ipcRenderer.send('telemetry:markFeature', feature);
+  },
+  getGpuDegradedStatus: (): Promise<boolean> =>
+    ipcRenderer.invoke('app:getGpuDegradedStatus'),
+  onGpuDegradedChanged: (callback: (degraded: boolean) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, degraded: boolean) =>
+      callback(Boolean(degraded));
+    ipcRenderer.on('app:gpuDegraded', handler);
+    return () => ipcRenderer.removeListener('app:gpuDegraded', handler);
+  },
+  onWindowVisibilityChanged: (callback: (visible: boolean) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, visible: boolean) =>
+      callback(Boolean(visible));
+    ipcRenderer.on('window:visibility-change', handler);
+    return () => ipcRenderer.removeListener('window:visibility-change', handler);
+  },
 };
 
 contextBridge.exposeInMainWorld('electronAPI', electronAPI);

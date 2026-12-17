@@ -219,6 +219,7 @@ export function createDefaultAppData(): AppData {
       defaultDemoThreshold: 3,
       autoDropOfflineStreams: false,
       autoCheckUpdates: true,
+      telemetryEnabled: true,
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',
@@ -834,6 +835,10 @@ export function sanitizeAppData(raw: unknown): AppData {
       typeof settingsRaw.autoCheckUpdates === 'boolean'
         ? settingsRaw.autoCheckUpdates
         : true,
+    telemetryEnabled:
+      typeof settingsRaw.telemetryEnabled === 'boolean'
+        ? settingsRaw.telemetryEnabled
+        : true,
     urlTemplates: {
       cbhours:
         typeof templatesRaw.cbhours === 'string' && templatesRaw.cbhours.trim()
@@ -1149,6 +1154,7 @@ export class JsonStorageService {
   private writeQueue: Promise<void> = Promise.resolve();
   private writeSeq = 0;
   private lastSyncSeq = 0;
+  private expiredTrashUsernames: string[] = [];
 
   constructor(
     private readonly userDataDir: string,
@@ -1160,6 +1166,33 @@ export class JsonStorageService {
 
   public getDataFilePath(): string {
     return this.filePath;
+  }
+
+  public consumeExpiredTrashUsernames(): string[] {
+    const out = [...this.expiredTrashUsernames];
+    this.expiredTrashUsernames = [];
+    return out;
+  }
+
+  private captureExpiredTrash(raw: unknown, cleaned: AppData): void {
+    if (!isRecord(raw) || !Array.isArray(raw.trashedModels)) return;
+    const surviving = new Set<string>();
+    for (const m of cleaned.models) {
+      if (m.username) surviving.add(m.username.trim().toLowerCase());
+    }
+    for (const m of cleaned.trashedModels ?? []) {
+      if (m.username) surviving.add(m.username.trim().toLowerCase());
+    }
+    const expiredSet = new Set<string>();
+    for (const item of raw.trashedModels) {
+      if (!isRecord(item) || typeof item.username !== 'string') continue;
+      const uname = item.username.trim();
+      if (!uname) continue;
+      if (!surviving.has(uname.toLowerCase())) {
+        expiredSet.add(uname);
+      }
+    }
+    this.expiredTrashUsernames = Array.from(expiredSet);
   }
 
   private async isValidJsonFile(targetPath: string): Promise<boolean> {
@@ -1252,7 +1285,9 @@ export class JsonStorageService {
     try {
       const content = await fs.readFile(this.filePath, 'utf-8');
       const parsed = JSON.parse(content);
-      return sanitizeAppData(parsed);
+      const cleaned = sanitizeAppData(parsed);
+      this.captureExpiredTrash(parsed, cleaned);
+      return cleaned;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code === 'ENOENT') {
@@ -1277,6 +1312,7 @@ export class JsonStorageService {
         const backupContent = await fs.readFile(this.backupPath, 'utf-8');
         const parsedBackup = JSON.parse(backupContent);
         const repaired = sanitizeAppData(parsedBackup);
+        this.captureExpiredTrash(parsedBackup, repaired);
         await this.writePrimaryOnly(repaired).catch(() => {});
         return repaired;
       } catch {

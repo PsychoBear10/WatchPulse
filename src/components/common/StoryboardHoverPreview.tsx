@@ -1,4 +1,50 @@
 import React, { useEffect, useState } from 'react';
+import { VaultRecordingItem, VaultSnapshotItem } from '../../types/models';
+
+export interface VaultScrubEntry {
+  storyboardUrl?: string;
+  snapshotUrls: string[];
+}
+
+/**
+ * Builds a lowercase-username lookup mapping each model to her newest
+ * storyboard strip URL and chronological snapshot URLs for hover scrubbing.
+ */
+export function buildVaultScrubByUserMap(
+  recordings: VaultRecordingItem[],
+  snapshots: VaultSnapshotItem[]
+): Map<string, VaultScrubEntry> {
+  const out = new Map<string, VaultScrubEntry>();
+  const snapsByUser = new Map<string, VaultSnapshotItem[]>();
+  for (const s of snapshots) {
+    const k = s.username.toLowerCase();
+    const list = snapsByUser.get(k) || [];
+    list.push(s);
+    snapsByUser.set(k, list);
+  }
+  for (const [k, list] of snapsByUser.entries()) {
+    const urls = [...list]
+      .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
+      .map((s) => s.mediaUrl)
+      .filter(Boolean);
+    if (urls.length > 0) {
+      out.set(k, { snapshotUrls: urls });
+    }
+  }
+  const recsSorted = [...recordings].sort(
+    (a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)
+  );
+  for (const r of recsSorted) {
+    if (!r.storyboardUrl) continue;
+    const k = r.username.toLowerCase();
+    const existing = out.get(k) || { snapshotUrls: [] };
+    if (!existing.storyboardUrl) {
+      existing.storyboardUrl = r.storyboardUrl;
+      out.set(k, existing);
+    }
+  }
+  return out;
+}
 
 const stripTileCountCache = new Map<string, number>();
 

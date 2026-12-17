@@ -149,18 +149,18 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
   return (
     <div
       className={`rounded-xl border border-white/10 bg-black/25 ${
-        compact ? 'p-3 space-y-2.5' : 'p-4 space-y-3.5'
+        compact ? 'px-3 py-2 space-y-2' : 'p-4 space-y-3.5'
       }`}
     >
       {/* Header + Net Meter */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <Scale className="w-4 h-4 text-indigo-300 shrink-0" />
-          <span className="text-xs font-semibold text-white">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Scale className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+          <span className="text-xs font-semibold text-white whitespace-nowrap">
             Standing &amp; Strikes
           </span>
           <span
-            className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
+            className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border shrink-0 ${
               netScore >= promoThreshold
                 ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50'
                 : netScore <= -demoThreshold

@@ -374,8 +374,17 @@ export function resolveModelTierReview(
   settings?: Partial<Pick<AppSettings, 'defaultPromoThreshold' | 'defaultDemoThreshold'>>
 ): ModelRecord {
   const nowIso = verdict.nowIso ?? new Date().toISOString();
-  const thresholds = resolveTierStrikeThresholds(model.tierId, tiers, inboxConfig, settings);
-  const curTier = tiers.find((t) => t.id === model.tierId);
+  const validTierIds = new Set<string>(['inbox', ...tiers.map((t) => t.id)]);
+  const safeCurrentTierId = validTierIds.has(model.tierId) ? model.tierId : 'inbox';
+  const pickValidTier = (...candidates: Array<string | undefined>): string => {
+    for (const cand of candidates) {
+      if (cand && validTierIds.has(cand)) return cand;
+    }
+    return safeCurrentTierId;
+  };
+
+  const thresholds = resolveTierStrikeThresholds(safeCurrentTierId, tiers, inboxConfig, settings);
+  const curTier = tiers.find((t) => t.id === safeCurrentTierId);
   const fromTierName = curTier?.name || inboxConfig?.name || 'Unsorted';
 
   const getTierLabel = (tid: string) => {
@@ -383,7 +392,7 @@ export function resolveModelTierReview(
     return tiers.find((t) => t.id === tid)?.name || 'Unknown Playlist';
   };
 
-  let nextTierId = model.tierId;
+  let nextTierId = safeCurrentTierId;
   let nextScore = 0;
   let summary = '';
   let kind: PendingTierReviewKind =
@@ -391,17 +400,17 @@ export function resolveModelTierReview(
     ((model.strikeScore ?? 0) >= 0 ? 'promotion' : 'demotion');
 
   if (verdict.action === 'approve') {
-    const fallbackTarget = getAdjacentTierTarget(model.tierId, kind, tiers, inboxConfig);
-    nextTierId =
-      verdict.targetTierId ||
-      model.pendingTierReview?.suggestedTierId ||
-      fallbackTarget?.id ||
-      model.tierId;
+    const fallbackTarget = getAdjacentTierTarget(safeCurrentTierId, kind, tiers, inboxConfig);
+    nextTierId = pickValidTier(
+      verdict.targetTierId,
+      model.pendingTierReview?.suggestedTierId,
+      fallbackTarget?.id
+    );
     nextScore = 0;
     const destName = getTierLabel(nextTierId);
     summary = `${kind === 'promotion' ? 'Promoted' : 'Demoted'}: ${fromTierName} -> ${destName}`;
   } else if (verdict.action === 'custom_tier') {
-    nextTierId = verdict.targetTierId || model.tierId;
+    nextTierId = pickValidTier(verdict.targetTierId);
     nextScore = 0;
     summary = `Moved (${fromTierName} -> ${getTierLabel(nextTierId)})`;
   } else if (verdict.action === 'retain_probation') {

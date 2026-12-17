@@ -71,7 +71,7 @@ export const RecyclingBinModal: React.FC<RecyclingBinModalProps> = ({
       open={open}
       onClose={handleClose}
       title={`Recycling Bin (${trashed.length})`}
-      subtitle={`Deleted models are retained for ${retentionDays} days, then permanently purged along with local data.`}
+      subtitle={`Deleted models are retained for ${retentionDays} days, then permanently purged along with local data and Vault media folders.`}
       maxWidthClass="max-w-3xl"
       footer={
         <div className="w-full flex items-center justify-between gap-3">
@@ -80,7 +80,7 @@ export const RecyclingBinModal: React.FC<RecyclingBinModalProps> = ({
               <div className="flex items-center gap-2 text-xs">
                 <span className="text-rose-300 font-medium inline-flex items-center gap-1">
                   <AlertTriangle className="w-3.5 h-3.5" />
-                  Permanently purge all {trashed.length} item(s)?
+                  Permanently purge all {trashed.length} item(s) + Vault folders?
                 </span>
                 <button
                   type="button"

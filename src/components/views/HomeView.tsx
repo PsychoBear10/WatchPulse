@@ -30,7 +30,10 @@ import {
   formatRelativeAge,
 } from '../../utils/review';
 import { useChunkedRenderLimit, usePersistedState } from '../../utils/viewState';
-import { StoryboardHoverOverlay } from '../common/StoryboardHoverPreview';
+import {
+  StoryboardHoverOverlay,
+  buildVaultScrubByUserMap,
+} from '../common/StoryboardHoverPreview';
 
 interface HomeViewProps {
   onOpenCaseFile: (modelId: string) => void;
@@ -136,38 +139,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
     return out;
   }, [vaultSnapshots]);
 
-  const vaultScrubByUser = useMemo(() => {
-    const out = new Map<string, { storyboardUrl?: string; snapshotUrls: string[] }>();
-    const snapsByUser = new Map<string, VaultSnapshotItem[]>();
-    for (const s of vaultSnapshots) {
-      const k = s.username.toLowerCase();
-      const list = snapsByUser.get(k) || [];
-      list.push(s);
-      snapsByUser.set(k, list);
-    }
-    for (const [k, list] of snapsByUser.entries()) {
-      const urls = [...list]
-        .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
-        .map((s) => s.mediaUrl)
-        .filter(Boolean);
-      if (urls.length > 0) {
-        out.set(k, { snapshotUrls: urls });
-      }
-    }
-    const recsSorted = [...vaultRecordings].sort(
-      (a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)
-    );
-    for (const r of recsSorted) {
-      if (!r.storyboardUrl) continue;
-      const k = r.username.toLowerCase();
-      const existing = out.get(k) || { snapshotUrls: [] };
-      if (!existing.storyboardUrl) {
-        existing.storyboardUrl = r.storyboardUrl;
-        out.set(k, existing);
-      }
-    }
-    return out;
-  }, [vaultRecordings, vaultSnapshots]);
+  const vaultScrubByUser = useMemo(
+    () => buildVaultScrubByUserMap(vaultRecordings, vaultSnapshots),
+    [vaultRecordings, vaultSnapshots]
+  );
 
   const tiersById = useMemo(() => {
     const map = new Map<

@@ -25,6 +25,7 @@ import {
   FALLBACK_APP_VERSION,
   formatWatchPulseVersionBadge,
 } from '../utils/appVersion';
+import { computeTopNavModelMetrics } from '../utils/activityStats';
 import { WatchPulseLogo } from './common/WatchPulseLogo';
 
 interface TopNavProps {
@@ -33,6 +34,7 @@ interface TopNavProps {
   backgroundStageModel?: { id: string; username: string; displayName: string } | null;
   onReturnToBackgroundStage?: () => void;
   onStopBackgroundStage?: () => void;
+  onOpenReleaseNotes?: () => void;
   onOpenImport?: () => void;
   onOpenExport?: () => void;
   onOpenTrash: () => void;
@@ -45,6 +47,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   backgroundStageModel,
   onReturnToBackgroundStage,
   onStopBackgroundStage,
+  onOpenReleaseNotes,
   onOpenTrash,
   onOpenSettings,
 }) => {
@@ -121,9 +124,8 @@ export const TopNav: React.FC<TopNavProps> = ({
     };
   }, [dvrPopoverOpen]);
 
-  const totalCount = data.models.length;
-  const inboxCount = data.models.filter((m) => m.tierId === 'inbox').length;
-  const watchlistedCount = data.models.filter((m) => m.cbexplorerAdded).length;
+  const navMetrics = computeTopNavModelMetrics(data.models, liveRoomsByUsername);
+  const totalBurnRate = dvrStatus?.totalBurnRateMbPerMin ?? 0;
   const trashedCount = data.trashedModels?.length ?? 0;
   const liveCount = Object.keys(liveRoomsByUsername).length;
   const activeTheme = data.settings.themeMode || 'dark';
@@ -217,16 +219,19 @@ export const TopNav: React.FC<TopNavProps> = ({
                 {formatWatchPulseVersionBadge(appVersion)}
               </span>
             </div>
-            <div className="text-[10px] text-slate-400 flex items-center gap-1.5 whitespace-nowrap truncate">
-              <span>{totalCount}</span>
-              <span className="text-slate-400">•</span>
-              <span>{inboxCount} new</span>
-              {totalCount > 0 && (
+            <div
+              className="text-[10px] text-slate-400 flex items-center gap-1.5 whitespace-nowrap truncate"
+              title={`${navMetrics.totalCount} active models · ${navMetrics.new3dCount} added in last 3 days · ${navMetrics.active7dCount}/${navMetrics.totalCount} (${navMetrics.active7dPct}%) active in last 7 days`}
+            >
+              <span>{navMetrics.totalCount} tracked</span>
+              <span className="text-slate-500">•</span>
+              <span>{navMetrics.new3dCount} new</span>
+              {navMetrics.totalCount > 0 && (
                 <>
-                  <span className="text-slate-400">•</span>
+                  <span className="text-slate-500">•</span>
                   <span className="text-emerald-400/90 inline-flex items-center gap-0.5">
                     <CheckCircle2 className="w-2.5 h-2.5" />
-                    {watchlistedCount}/{totalCount}
+                    {navMetrics.active7dPct}% active 7d
                   </span>
                 </>
               )}
@@ -237,8 +242,12 @@ export const TopNav: React.FC<TopNavProps> = ({
         {updateInfo?.hasUpdate && (
           <button
             type="button"
-            onClick={() => void desktopBridge.openExternal(updateInfo.releaseUrl)}
-            title={`WatchPulse v${updateInfo.latestVersion} available on GitHub — click to open release`}
+            onClick={() =>
+              onOpenReleaseNotes
+                ? onOpenReleaseNotes()
+                : void desktopBridge.openExternal(updateInfo.releaseUrl)
+            }
+            title={`WatchPulse v${updateInfo.latestVersion} available — click to view release notes`}
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30 transition-all shadow-[0_0_12px_rgba(16,185,129,0.25)] cursor-pointer shrink-0"
           >
             <Download className="w-3 h-3 text-emerald-300" />
@@ -353,6 +362,7 @@ export const TopNav: React.FC<TopNavProps> = ({
                     (dvrStatus?.active.length ?? 0) > 0
                       ? `REC (${dvrStatus?.active.length})`
                       : '',
+                    totalBurnRate > 0 ? `${totalBurnRate.toFixed(1)} MB/m` : '',
                     finalizingTasks.length > 0
                       ? `REMUX (${finalizingTasks.length})`
                       : '',
@@ -373,9 +383,17 @@ export const TopNav: React.FC<TopNavProps> = ({
             {dvrPopoverOpen && (
               <div className="absolute right-0 mt-2 w-80 liquid-panel rounded-2xl border border-white/15 p-3 shadow-2xl z-50 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-white">
-                    Background Monitor ({activeMonitorCount} active)
-                  </span>
+                  <div className="min-w-0">
+                    <span className="text-xs font-semibold text-white">
+                      Background Monitor ({activeMonitorCount} active)
+                    </span>
+                    {totalBurnRate > 0 && (
+                      <div className="text-[10px] font-mono text-rose-300">
+                        Write Burn: {totalBurnRate.toFixed(1)} MB/min (~
+                        {((totalBurnRate * 60) / 1024).toFixed(2)} GB/hr)
+                      </div>
+                    )}
+                  </div>
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
@@ -429,8 +447,12 @@ export const TopNav: React.FC<TopNavProps> = ({
                           </div>
                           <div className="text-[10px] font-mono text-slate-400">
                             {Math.floor(rec.durationSec / 60)}m {rec.durationSec % 60}s ·{' '}
-                            {(rec.bytesWritten / (1024 * 1024)).toFixed(1)} MB ·{' '}
-                            {rec.qualityLabel} · Audio ✓
+                            {(rec.bytesWritten / (1024 * 1024)).toFixed(1)} MB
+                            {typeof rec.burnRateMbPerMin === 'number' &&
+                            rec.burnRateMbPerMin > 0
+                              ? ` (${rec.burnRateMbPerMin.toFixed(1)} MB/m)`
+                              : ''}{' '}
+                            · {rec.qualityLabel}
                           </div>
                         </div>
                         <button

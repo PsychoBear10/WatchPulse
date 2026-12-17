@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   Clock,
   ExternalLink,
+  FileText,
   FolderOpen,
   Image as ImageIcon,
   Keyboard,
@@ -29,7 +31,11 @@ import {
   VaultRecordingItem,
   VaultSnapshotItem,
 } from '../../types/models';
-import { StoryboardHoverOverlay } from '../common/StoryboardHoverPreview';
+import {
+  StoryboardHoverOverlay,
+  buildVaultScrubByUserMap,
+} from '../common/StoryboardHoverPreview';
+import { computeActivitySummary } from '../../utils/activityStats';
 import { isEditableTarget } from '../../utils/hotkeys';
 import {
   DEFAULT_REVIEW_SPREAD_DAYS,
@@ -37,11 +43,10 @@ import {
   formatRelativeAge,
 } from '../../utils/review';
 import { normalizeExternalUrl, sanitizeUsername } from '../../utils/sanitizer';
-import { resolveMediaSrc } from '../../utils/media';
+import { getAvatarGradient, getInitials, resolveMediaSrc } from '../../utils/media';
 import { ActivityHeatmap } from '../common/ActivityHeatmap';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
-import { ModelAvatar } from '../common/ModelAvatar';
 import { TierReviewVerdictPanel } from '../common/TierReviewVerdictPanel';
 import { computePendingReviewForScore } from '../../utils/strikes';
 import { TagInput } from '../common/TagInput';
@@ -53,6 +58,7 @@ interface RapidSorterViewProps {
   onOpenDataGrid: () => void;
   onOpenVisualBoard?: () => void;
   onSilentPreview: (model: ModelRecord) => void;
+  onEditModel?: (model: ModelRecord) => void;
   onRequestDelete: (models: ModelRecord[]) => void;
 }
 
@@ -74,6 +80,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
   onOpenDataGrid,
   onOpenVisualBoard,
   onSilentPreview,
+  onEditModel,
   onRequestDelete,
 }) => {
   const {
@@ -84,6 +91,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     markModelReviewed,
     updateModel,
     toggleCbexplorer,
+    toggleModelAutoDvr,
     updateSettings,
     loadDemoModels,
     notify,
@@ -142,35 +150,27 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     };
   }, [data.settings.dvr?.vaultFolder]);
 
-  const vaultScrubByUser = useMemo(() => {
-    const out = new Map<string, { storyboardUrl?: string; snapshotUrls: string[] }>();
-    const snapsByUser = new Map<string, VaultSnapshotItem[]>();
+  const vaultScrubByUser = useMemo(
+    () => buildVaultScrubByUserMap(vaultRecordings, vaultSnapshots),
+    [vaultRecordings, vaultSnapshots]
+  );
+
+  const vaultCountsByUser = useMemo(() => {
+    const counts = new Map<string, { recs: number; clips: number; snaps: number }>();
+    for (const r of vaultRecordings) {
+      const k = r.username.toLowerCase();
+      const entry = counts.get(k) || { recs: 0, clips: 0, snaps: 0 };
+      if (r.isClip) entry.clips += 1;
+      else entry.recs += 1;
+      counts.set(k, entry);
+    }
     for (const s of vaultSnapshots) {
       const k = s.username.toLowerCase();
-      const list = snapsByUser.get(k) || [];
-      list.push(s);
-      snapsByUser.set(k, list);
+      const entry = counts.get(k) || { recs: 0, clips: 0, snaps: 0 };
+      entry.snaps += 1;
+      counts.set(k, entry);
     }
-    for (const [k, list] of snapsByUser.entries()) {
-      const urls = [...list]
-        .sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0))
-        .map((s) => s.mediaUrl)
-        .filter(Boolean);
-      if (urls.length > 0) out.set(k, { snapshotUrls: urls });
-    }
-    const recsSorted = [...vaultRecordings].sort(
-      (a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)
-    );
-    for (const r of recsSorted) {
-      if (!r.storyboardUrl) continue;
-      const k = r.username.toLowerCase();
-      const existing = out.get(k) || { snapshotUrls: [] };
-      if (!existing.storyboardUrl) {
-        existing.storyboardUrl = r.storyboardUrl;
-        out.set(k, existing);
-      }
-    }
-    return out;
+    return counts;
   }, [vaultRecordings, vaultSnapshots]);
 
   const sortedTiers = useMemo(
@@ -523,6 +523,12 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
         return;
       }
 
+      if (keyUpper === 'K' || e.key === 'Enter') {
+        e.preventDefault();
+        handleAssignTier(activeModel.tierId, activeTierMeta?.color || '#10B981');
+        return;
+      }
+
       const matchedTier = sortedTiers.find(
         (t) => t.hotkey && t.hotkey.toUpperCase() === keyUpper
       );
@@ -542,6 +548,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     activeModel,
+    activeTierMeta?.color,
     data.inbox.color,
     data.inbox.hotkey,
     deckHistory.length,
@@ -663,6 +670,31 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
         </div>
 
         <div className="flex items-center gap-2">
+          <div className="hidden md:flex items-center p-0.5 rounded-xl bg-white/[0.04] border border-white/10">
+            <button
+              type="button"
+              onClick={onOpenDataGrid}
+              title="Open Data Grid table for bulk editing & sorting (Ctrl+4)"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] transition-colors"
+            >
+              <Table2 className="w-3.5 h-3.5 text-indigo-400" />
+              <span>Grid</span>
+              {showHints && <kbd className="kbd-cap text-[9px]">Ctrl+4</kbd>}
+            </button>
+            {onOpenVisualBoard && (
+              <button
+                type="button"
+                onClick={onOpenVisualBoard}
+                title="Open Visual Board for column-based organization (Ctrl+3)"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] transition-colors"
+              >
+                <LayoutGrid className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Board</span>
+                {showHints && <kbd className="kbd-cap text-[9px]">Ctrl+3</kbd>}
+              </button>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={onOpenImport}
@@ -688,14 +720,18 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
           <button
             type="button"
             onClick={() => setShowInspector((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.04] border border-white/10 text-slate-300 hover:text-white hover:bg-white/[0.09] transition-colors"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors ${
+              showInspector
+                ? 'bg-indigo-600/25 border-indigo-400/45 text-white'
+                : 'bg-white/[0.04] border-white/10 text-slate-300 hover:text-white hover:bg-white/[0.09]'
+            }`}
           >
             {showInspector ? (
               <PanelRightClose className="w-3.5 h-3.5" />
             ) : (
               <PanelRightOpen className="w-3.5 h-3.5" />
             )}
-            Quick Edit
+            Inspector
           </button>
         </div>
       </div>
@@ -703,31 +739,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
       {/* Main Split Stage */}
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         {/* Center Deck Stage */}
-        <div className="flex-1 flex flex-col items-center justify-between p-6 overflow-y-auto relative">
-          <div className="w-full flex flex-wrap items-center justify-start gap-2 shrink-0 mb-2">
-            <button
-              type="button"
-              onClick={onOpenDataGrid}
-              title="Open Data Grid table for bulk editing & multi-column sorting (Ctrl+4)"
-              className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-medium bg-[#131722] hover:bg-[#191F2E] text-slate-200 hover:text-white border border-white/10 hover:border-indigo-400/40 shadow-md transition-all active:scale-95"
-            >
-              <Table2 className="w-3.5 h-3.5 text-indigo-400" />
-              <span>Open Data Grid</span>
-              {showHints && <kbd className="kbd-cap text-[10px]">Ctrl+4</kbd>}
-            </button>
-            {onOpenVisualBoard && (
-              <button
-                type="button"
-                onClick={onOpenVisualBoard}
-                title="Open Visual Board for column-based tier organization (Ctrl+3)"
-                className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-medium bg-[#131722] hover:bg-[#191F2E] text-slate-200 hover:text-white border border-white/10 hover:border-indigo-400/40 shadow-md transition-all active:scale-95"
-              >
-                <LayoutGrid className="w-3.5 h-3.5 text-indigo-400" />
-                <span>Open Visual Board</span>
-                {showHints && <kbd className="kbd-cap text-[10px]">Ctrl+3</kbd>}
-              </button>
-            )}
-          </div>
+        <div className="flex-1 flex flex-col items-center justify-between p-4 sm:p-5 overflow-y-auto relative">
           {!activeModel ? (
             <div className="my-auto max-w-md text-center space-y-4 p-8 rounded-2xl liquid-card-3d">
               <div className="w-14 h-14 mx-auto rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center">
@@ -829,229 +841,60 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                 </>
               )}
             </div>
-          ) : (
-            <div className="w-full max-w-2xl my-auto flex flex-col items-center gap-5">
-              {/* Stacked Card Container */}
-              <div className="relative w-full">
-                {nextModel && (
+          ) : (() => {
+            const activeKey = activeModel.username.toLowerCase();
+            const liveRoom = liveRoomsByUsername[activeKey];
+            const isLive = Boolean(liveRoom);
+            const st = reviewHelper.getStatus(activeModel, isLive);
+            const scrub = vaultScrubByUser.get(activeKey);
+            const vCounts = vaultCountsByUser.get(activeKey) ?? {
+              recs: 0,
+              clips: 0,
+              snaps: 0,
+            };
+            const activitySummary = computeActivitySummary(activeModel);
+            const basePoster =
+              resolveMediaSrc(activeModel.thumbnail) || scrub?.snapshotUrls[0] || '';
+
+            return (
+              <div className="w-full max-w-4xl my-auto flex flex-col items-center gap-3.5">
+                {/* Stacked Two-Column Decision Card */}
+                <div className="relative w-full">
+                  {nextModel && (
+                    <div
+                      aria-hidden="true"
+                      className="absolute inset-x-4 -bottom-2 h-full rounded-2xl liquid-card-3d opacity-55 pointer-events-none"
+                    />
+                  )}
+
                   <div
-                    aria-hidden="true"
-                    className="absolute inset-x-4 -bottom-2.5 h-full rounded-2xl liquid-card-3d opacity-60 pointer-events-none"
-                  />
-                )}
-
-                <div
-                  key={activeModel.id}
-                  className="relative rounded-2xl liquid-card-3d p-6 space-y-5 animate-card-enter transition-shadow"
-                  style={
-                    flashColor
-                      ? {
-                          boxShadow: `0 0 0 2px ${flashColor}, 0 24px 60px -12px ${flashColor}55`,
-                        }
-                      : undefined
-                  }
-                >
-                  {/* Card Header: Avatar + Identity + Current Tier + Delete */}
-                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-                    <div className="flex items-center gap-4 min-w-0">
-                      <ModelAvatar
-                        username={activeModel.username}
-                        displayName={activeModel.displayName}
-                        thumbnail={activeModel.thumbnail}
-                        size="xl"
-                        accentColor={activeTierMeta?.color}
-                      />
-                      <div className="min-w-0 space-y-1.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-medium border"
-                            style={{
-                              backgroundColor: `${activeTierMeta?.color ?? '#94A3B8'}18`,
-                              borderColor: `${activeTierMeta?.color ?? '#94A3B8'}45`,
-                              color: activeTierMeta?.color ?? '#E2E8F0',
-                            }}
-                          >
-                            <span
-                              className="w-1.5 h-1.5 rounded-full"
-                              style={{ backgroundColor: activeTierMeta?.color }}
-                            />
-                            {activeTierMeta?.name}
-                          </span>
-
-                          {activeModel.tierId === 'inbox' &&
-                            (activeModel.autoDemotedFromTierName ||
-                              activeModel.autoDemotedFromTierId) &&
-                            (() => {
-                              const prevTier = activeModel.autoDemotedFromTierId
-                                ? data.tiers.find((t) => t.id === activeModel.autoDemotedFromTierId)
-                                : undefined;
-                              const prevName =
-                                prevTier?.name || activeModel.autoDemotedFromTierName;
-                              if (!prevName) return null;
-                              return (
-                                <>
-                                  <span
-                                    title={
-                                      activeModel.autoDemotedAt
-                                        ? `Auto-demoted to Unsorted from ${prevName} on ${new Date(activeModel.autoDemotedAt).toLocaleDateString()}`
-                                        : `Previously in ${prevName}`
-                                    }
-                                    className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-200 border border-amber-400/35"
-                                  >
-                                    {prevTier?.color && (
-                                      <span
-                                        className="w-1.5 h-1.5 rounded-full"
-                                        style={{ backgroundColor: prevTier.color }}
-                                      />
-                                    )}
-                                    Previously: {prevName}
-                                  </span>
-                                  {prevTier && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleAssignTier(prevTier.id, prevTier.color)}
-                                      title={`Restore @${activeModel.username} back to ${prevTier.name}`}
-                                      className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/45 transition-colors cursor-pointer"
-                                    >
-                                      <RotateCcw className="w-2.5 h-2.5" />
-                                      Restore to {prevTier.name}
-                                    </button>
-                                  )}
-                                </>
-                              );
-                            })()}
-
-                          {skippedIds.includes(activeModel.id) && (
-                            <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                              Skipped earlier
-                            </span>
-                          )}
-
-                          {liveRoomsByUsername[activeModel.username.toLowerCase()] ? (
-                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
-                              <Radio className="w-2.5 h-2.5 animate-pulse" />
-                              LIVE · {liveRoomsByUsername[activeModel.username.toLowerCase()].numUsers.toLocaleString()}
-                            </span>
-                          ) : (() => {
-                            const st = reviewHelper.getStatus(activeModel, false);
-                            if (!st.offlineBadge) return null;
-                            return st.offlineBadge === 'red' ? (
-                              <span
-                                title={`Offline for ${st.daysOffline ?? 30}+ days (over 1 month)`}
-                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/25 text-rose-300 border border-rose-500/40 shadow-sm"
-                              >
-                                <Clock className="w-2.5 h-2.5 text-rose-400" />
-                                {st.offlineBadgeLabel}
-                              </span>
-                            ) : (
-                              <span
-                                title={`Offline for ${st.daysOffline ?? 14} days (over 2 weeks)`}
-                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-pink-500/25 text-pink-300 border border-pink-400/40 shadow-sm"
-                              >
-                                <Clock className="w-2.5 h-2.5 text-pink-400" />
-                                {st.offlineBadgeLabel}
-                              </span>
-                            );
-                          })()}
-
-                          {(() => {
-                            const st = reviewHelper.getStatus(activeModel);
-                            if (!st.isDueForReview) return null;
-                            return (
-                              <span
-                                title={`Due for periodic re-sort (reviewed ${st.daysSinceReview}d ago, target ${st.effectiveCadenceDays}d with random spread)`}
-                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-500/35 shadow-sm"
-                              >
-                                <Clock className="w-2.5 h-2.5" />
-                                Re-sort Due
-                              </span>
-                            );
-                          })()}
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2.5">
-                          <h2 className="text-2xl font-bold tracking-tight text-white truncate break-words">
-                            {activeModel.displayName || activeModel.username}
-                          </h2>
-                          {(() => {
-                            const isLive = Boolean(liveRoomsByUsername[activeModel.username.toLowerCase()]);
-                            const st = reviewHelper.getStatus(activeModel, isLive);
-                            if (!st.offlineBadge) return null;
-                            return st.offlineBadge === 'red' ? (
-                              <span
-                                title={`Offline for ${st.daysOffline ?? 30}+ days (over 1 month)`}
-                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-rose-500/20 text-rose-200 border border-rose-400/35 shadow-sm"
-                              >
-                                <Clock className="w-3 h-3 text-rose-300" />
-                                {st.offlineBadgeLabel}
-                              </span>
-                            ) : (
-                              <span
-                                title={`Offline for ${st.daysOffline ?? 14} days (over 2 weeks)`}
-                                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-xs font-semibold bg-pink-500/20 text-pink-200 border border-pink-400/35 shadow-sm"
-                              >
-                                <Clock className="w-3 h-3 text-pink-300" />
-                                {st.offlineBadgeLabel}
-                              </span>
-                            );
-                          })()}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-indigo-300/90 min-w-0">
-                          <span
-                            className="truncate max-w-[200px] sm:max-w-xs md:max-w-sm"
-                            title={`@${activeModel.username}`}
-                          >
-                            @{activeModel.username}
-                          </span>
-                          <span className="text-slate-400 font-sans shrink-0">•</span>
-                          <span className="font-sans text-[11px] text-slate-400 shrink-0">
-                            Reviewed {formatRelativeAge(activeModel.lastReviewedAt || activeModel.updatedAt)}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => onSilentPreview(activeModel)}
-                        title="Open Silent Live View (muted)"
-                        className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-indigo-600/30 text-slate-200 border border-white/10 hover:border-indigo-400/50 transition-colors"
-                      >
-                        <MonitorPlay className="w-3.5 h-3.5 text-indigo-300" />
-                        Silent View
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleDeleteCurrent}
-                        title="Delete model"
-                        className="p-2 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 border border-white/[0.08] transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Hover-to-Scrub Vault Storyboard / Snapshot Preview */}
-                  {(() => {
-                    const scrub = vaultScrubByUser.get(activeModel.username.toLowerCase());
-                    const hasPreview =
-                      Boolean(scrub?.storyboardUrl) ||
-                      (scrub?.snapshotUrls.length ?? 0) > 1 ||
-                      Boolean(activeModel.thumbnail);
-                    if (!hasPreview || !scrub) return null;
-                    const basePoster =
-                      resolveMediaSrc(activeModel.thumbnail) || scrub.snapshotUrls[0] || '';
-                    return (
+                    key={activeModel.id}
+                    className="relative rounded-2xl liquid-card-3d p-3.5 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch animate-card-enter transition-shadow"
+                    style={
+                      flashColor
+                        ? {
+                            boxShadow: `0 0 0 2px ${flashColor}, 0 24px 60px -12px ${flashColor}55`,
+                          }
+                        : undefined
+                    }
+                  >
+                    {/* LEFT COLUMN: True 16:9 Media / Storyboard Scrub + Compact Links Bar */}
+                    <div className="lg:col-span-5 flex flex-col justify-between gap-2.5">
                       <div
                         onMouseMove={(e) => {
+                          if (!scrub) return;
                           const rect = e.currentTarget.getBoundingClientRect();
                           if (rect.width <= 0) return;
-                          const ratio = Math.min(0.99, Math.max(0, (e.clientX - rect.left) / rect.width));
+                          const ratio = Math.min(
+                            0.99,
+                            Math.max(0, (e.clientX - rect.left) / rect.width)
+                          );
                           setCardScrubRatio(ratio);
                         }}
                         onMouseLeave={() => setCardScrubRatio(null)}
-                        className="relative aspect-video w-full max-h-48 rounded-xl bg-black/60 border border-white/10 overflow-hidden group cursor-ew-resize"
+                        className={`relative aspect-video w-full rounded-xl bg-black/70 border border-white/10 overflow-hidden group ${
+                          scrub ? 'cursor-ew-resize' : ''
+                        }`}
                       >
                         {basePoster ? (
                           <img
@@ -1059,179 +902,410 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                             alt={activeModel.username}
                             className="w-full h-full object-cover"
                           />
-                        ) : null}
-                        <StoryboardHoverOverlay
-                          storyboardUrl={scrub.storyboardUrl}
-                          snapshotUrls={scrub.snapshotUrls}
-                          hoverRatio={cardScrubRatio}
-                          label={scrub.storyboardUrl ? 'Vault Storyboard Scrub' : undefined}
-                        />
-                        {cardScrubRatio === null && (
-                          <div className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md text-[10px] font-medium bg-black/75 text-slate-200 border border-white/10 backdrop-blur-sm">
+                        ) : (
+                          <div
+                            className={`w-full h-full bg-gradient-to-br ${getAvatarGradient(
+                              activeModel.username
+                            )} flex items-center justify-center`}
+                          >
+                            <span className="text-4xl font-bold text-white/85 tracking-wider">
+                              {getInitials(activeModel.displayName || activeModel.username)}
+                            </span>
+                          </div>
+                        )}
+
+                        {scrub && (
+                          <StoryboardHoverOverlay
+                            storyboardUrl={scrub.storyboardUrl}
+                            snapshotUrls={scrub.snapshotUrls}
+                            hoverRatio={cardScrubRatio}
+                            label={scrub.storyboardUrl ? 'Vault Storyboard' : undefined}
+                          />
+                        )}
+
+                        {/* Top-Left Live / Offline Badge */}
+                        <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5 pointer-events-none">
+                          {liveRoom ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/90 text-white shadow">
+                              <Radio className="w-2.5 h-2.5 animate-pulse" />
+                              LIVE · {liveRoom.numUsers.toLocaleString()}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-black/75 text-slate-300 border border-white/15">
+                              OFFLINE
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Top-Right Scrub Hint */}
+                        {scrub && cardScrubRatio === null && (
+                          <div className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md text-[10px] font-medium bg-black/75 text-slate-200 border border-white/10 backdrop-blur-sm pointer-events-none">
                             {scrub.storyboardUrl
-                              ? 'Hover to scrub Vault storyboard'
-                              : `Hover to browse ${Math.min(8, scrub.snapshotUrls.length)} Vault snaps`}
+                              ? 'Hover scrub'
+                              : `${Math.min(8, scrub.snapshotUrls.length)} snaps`}
+                          </div>
+                        )}
+
+                        {/* Bottom Quick Controls Overlay */}
+                        <div className="absolute inset-x-0 bottom-0 p-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onSilentPreview(activeModel)}
+                            title="Open Silent Live Stage (muted)"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600/90 hover:bg-indigo-500 text-white shadow transition-colors"
+                          >
+                            <MonitorPlay className="w-3.5 h-3.5" />
+                            <span>Watch Live</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleModelAutoDvr(activeModel.id)}
+                            title="Toggle Auto-DVR when Public Live"
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                              activeModel.autoDvr
+                                ? 'bg-rose-600/85 border-rose-300/60 text-white'
+                                : 'bg-black/65 border-white/20 text-slate-200 hover:bg-black/85'
+                            }`}
+                          >
+                            <Radio
+                              className={`w-3 h-3 ${
+                                activeModel.autoDvr ? 'animate-pulse text-white' : 'text-rose-400'
+                              }`}
+                            />
+                            <span>{activeModel.autoDvr ? 'DVR ON' : 'Auto-DVR'}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Compact Links Bar anchored cleanly under preview */}
+                      <div className="px-2.5 py-1.5 rounded-xl bg-black/25 border border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                          Links
+                        </span>
+                        <LinkPillGroup
+                          username={activeModel.username}
+                          originalLink={activeModel.originalLink}
+                          customLinks={activeModel.customLinks}
+                          variant="compact"
+                          showOpenAll
+                        />
+                      </div>
+                    </div>
+
+                    {/* RIGHT COLUMN: Uniform-Footprint Identity, Telemetry, Watchlist & Strikes */}
+                    <div className="lg:col-span-7 flex flex-col justify-between gap-2.5 min-w-0">
+                      <div className="space-y-2.5">
+                        {/* Identity & Top Actions */}
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <h2 className="text-lg sm:text-xl font-bold tracking-tight text-white truncate">
+                                {activeModel.displayName || activeModel.username}
+                              </h2>
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border shrink-0"
+                                style={{
+                                  backgroundColor: `${activeTierMeta?.color ?? '#94A3B8'}18`,
+                                  borderColor: `${activeTierMeta?.color ?? '#94A3B8'}45`,
+                                  color: activeTierMeta?.color ?? '#E2E8F0',
+                                }}
+                              >
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full"
+                                  style={{ backgroundColor: activeTierMeta?.color }}
+                                />
+                                {activeTierMeta?.name}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono text-indigo-300/90">
+                              <span>@{activeModel.username}</span>
+                              <span className="text-slate-500 font-sans">•</span>
+                              <span className="font-sans text-[11px] text-slate-400">
+                                Reviewed{' '}
+                                {formatRelativeAge(
+                                  activeModel.lastReviewedAt || activeModel.updatedAt
+                                )}
+                              </span>
+
+                              {!isLive && st.offlineBadge && (
+                                <span
+                                  title={`Offline for ${st.daysOffline ?? 14}+ days`}
+                                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold border ${
+                                    st.offlineBadge === 'red'
+                                      ? 'bg-rose-500/20 text-rose-200 border-rose-400/40'
+                                      : 'bg-pink-500/20 text-pink-200 border-pink-400/40'
+                                  }`}
+                                >
+                                  <Clock className="w-2.5 h-2.5" />
+                                  {st.offlineBadgeLabel}
+                                </span>
+                              )}
+
+                              {st.isDueForReview && (
+                                <span
+                                  title={`Due for periodic re-sort (reviewed ${st.daysSinceReview}d ago)`}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold bg-amber-500/20 text-amber-200 border border-amber-500/35"
+                                >
+                                  <Clock className="w-2.5 h-2.5" />
+                                  Re-sort Due
+                                </span>
+                              )}
+
+                              {skippedIds.includes(activeModel.id) && (
+                                <span className="px-2 py-0.5 rounded-full text-[10px] font-sans font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  Skipped earlier
+                                </span>
+                              )}
+
+                              {activeModel.tierId === 'inbox' &&
+                                (activeModel.autoDemotedFromTierName ||
+                                  activeModel.autoDemotedFromTierId) &&
+                                (() => {
+                                  const prevTier = activeModel.autoDemotedFromTierId
+                                    ? data.tiers.find((t) => t.id === activeModel.autoDemotedFromTierId)
+                                    : undefined;
+                                  const prevName =
+                                    prevTier?.name || activeModel.autoDemotedFromTierName;
+                                  if (!prevName) return null;
+                                  return (
+                                    <>
+                                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold bg-amber-500/15 text-amber-200 border border-amber-400/35">
+                                        Previously: {prevName}
+                                      </span>
+                                      {prevTier && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleAssignTier(prevTier.id, prevTier.color)}
+                                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/45 transition-colors"
+                                        >
+                                          <RotateCcw className="w-2.5 h-2.5" />
+                                          Restore to {prevTier.name}
+                                        </button>
+                                      )}
+                                    </>
+                                  );
+                                })()}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {onEditModel && (
+                              <button
+                                type="button"
+                                onClick={() => onEditModel(activeModel)}
+                                title="Open Full Case File"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-indigo-500/20 text-slate-200 border border-white/10 hover:border-indigo-400/40 transition-colors"
+                              >
+                                <FileText className="w-3.5 h-3.5 text-cyan-300" />
+                                <span>Case File</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleDeleteCurrent}
+                              title="Delete model"
+                              className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 border border-white/[0.08] transition-colors"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Uniform 4-Metric Telemetry Strip */}
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-center">
+                          <div className="px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.07] min-w-0">
+                            <div className="text-[10px] text-slate-400">30d Hours</div>
+                            <div className="text-xs font-mono font-semibold text-white mt-0.5">
+                              {activitySummary.tracked30DayHours.toFixed(1)}h
+                            </div>
+                          </div>
+                          <div className="px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.07] min-w-0">
+                            <div className="text-[10px] text-slate-400">Active Days</div>
+                            <div className="text-xs font-mono font-semibold text-white mt-0.5">
+                              {activitySummary.activeDaysLast30} / 30d
+                            </div>
+                          </div>
+                          <div className="px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.07] min-w-0">
+                            <div className="text-[10px] text-slate-400">Vault Media</div>
+                            <div className="text-xs font-mono font-semibold text-indigo-300 mt-0.5">
+                              {vCounts.recs + vCounts.clips}v · {vCounts.snaps}s
+                            </div>
+                          </div>
+                          <div className="px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.07] min-w-0">
+                            <div className="text-[10px] text-slate-400">Peak Window</div>
+                            <div
+                              className="text-[11px] font-mono font-semibold text-emerald-300 mt-0.5 truncate"
+                              title={activitySummary.peakWindowLabel || 'Not synced'}
+                            >
+                              {activitySummary.peakWindowLabel || 'Not synced'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Tags & Notes (if present) */}
+                        {(activeModel.notes.trim() || activeModel.tags.length > 0) && (
+                          <div className="space-y-1.5">
+                            {activeModel.tags.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {activeModel.tags.map((tag) => (
+                                  <span
+                                    key={tag}
+                                    className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-indigo-500/12 text-indigo-200 border border-indigo-500/25"
+                                  >
+                                    #{tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {activeModel.notes.trim() && (
+                              <p className="text-xs text-slate-300 leading-relaxed bg-white/[0.03] border border-white/[0.06] rounded-xl px-2.5 py-1.5 line-clamp-2 whitespace-pre-wrap">
+                                {activeModel.notes}
+                              </p>
+                            )}
                           </div>
                         )}
                       </div>
-                    );
-                  })()}
 
-                  {/* Prominent CBExplorer Watchlist Switch */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-                    <CbexplorerToggle
-                      checked={activeModel.cbexplorerAdded}
-                      onToggle={() => toggleCbexplorer(activeModel.id)}
-                    />
-                    <div className="text-[11px] text-slate-500">
-                      {nextModel ? (
-                        <span>
-                          Up next:{' '}
-                          <span
-                            className="text-slate-300 font-mono truncate inline-block max-w-[140px] sm:max-w-[200px] align-bottom"
-                            title={`@${nextModel.username}`}
-                          >
-                            @{nextModel.username}
-                          </span>
-                        </span>
-                      ) : (
-                        <span>Last card in queue</span>
-                      )}
-                    </div>
-                  </div>
+                      {/* Uniform Bottom Control Slot: Watchlist + Standing/Strikes */}
+                      <div className="space-y-2 pt-0.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <CbexplorerToggle
+                            checked={activeModel.cbexplorerAdded}
+                            onToggle={() => toggleCbexplorer(activeModel.id)}
+                          />
 
-                  {/* Promotion / Demotion Review Panel when flagged */}
-                  {(activeModel.pendingTierReview ||
-                    hasPendingStrikeReview(activeModel) ||
-                    (activeModel.strikeScore ?? 0) !== 0) && (
-                    <TierReviewVerdictPanel
-                      model={activeModel}
-                      compact
-                      onVerdictComplete={() => {
-                        setSessionSorted((n) => n + 1);
-                        setSessionSortedIds((prev) =>
-                          prev.includes(activeModel.id) ? prev : [...prev, activeModel.id]
-                        );
-                      }}
-                    />
-                  )}
-
-                  {/* Compact Inline Profile Links */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-white/[0.06]">
-                    <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
-                      Links
-                    </span>
-                    <LinkPillGroup
-                      username={activeModel.username}
-                      originalLink={activeModel.originalLink}
-                      customLinks={activeModel.customLinks}
-                      variant="compact"
-                      showOpenAll
-                    />
-                  </div>
-
-                  {/* Notes & Tags Preview */}
-                  {(activeModel.notes.trim() || activeModel.tags.length > 0) && (
-                    <div className="space-y-2.5 pt-1">
-                      {activeModel.tags.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {activeModel.tags.map((tag) => (
-                            <span
-                              key={tag}
-                              className="px-2 py-0.5 rounded-md text-xs font-medium bg-indigo-500/12 text-indigo-200 border border-indigo-500/25"
-                            >
-                              #{tag}
+                          {!(
+                            activeModel.pendingTierReview ||
+                            hasPendingStrikeReview(activeModel) ||
+                            (activeModel.strikeScore ?? 0) !== 0
+                          ) && (
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-[11px] font-medium bg-black/25 text-slate-400 border border-white/[0.07]">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/75" />
+                              Standing: Clean (0)
                             </span>
-                          ))}
+                          )}
                         </div>
-                      )}
-                      {activeModel.notes.trim() && (
-                        <p className="text-xs text-slate-300 leading-relaxed bg-white/[0.03] border border-white/[0.06] rounded-xl px-3.5 py-2.5 whitespace-pre-wrap">
-                          {activeModel.notes}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
 
-              {/* Dynamic Tier Action Deck */}
-              <div className="w-full space-y-3">
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  {sortedTiers.length === 0 ? (
+                        {(activeModel.pendingTierReview ||
+                          hasPendingStrikeReview(activeModel) ||
+                          (activeModel.strikeScore ?? 0) !== 0) && (
+                          <TierReviewVerdictPanel
+                            model={activeModel}
+                            compact
+                            onVerdictComplete={() => {
+                              setSessionSorted((n) => n + 1);
+                              setSessionSortedIds((prev) =>
+                                prev.includes(activeModel.id) ? prev : [...prev, activeModel.id]
+                              );
+                            }}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Sticky Bottom Hotkey Action Dock */}
+                <div className="w-full space-y-2.5 pt-1">
+                  <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
-                      onClick={onOpenTierManager}
-                      className="px-4 py-2.5 rounded-xl text-xs font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/35 hover:bg-indigo-500/25 transition-colors"
+                      onClick={() =>
+                        handleAssignTier(
+                          activeModel.tierId,
+                          activeTierMeta?.color || '#10B981'
+                        )
+                      }
+                      title="Keep in current playlist and mark reviewed (K or Enter)"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-100 border border-emerald-400/45 transition-all active:scale-[0.98]"
                     >
-                      + Create Custom Tiers in Tier Manager
+                      <Check className="w-3.5 h-3.5 text-emerald-300" />
+                      <span>Keep</span>
+                      {showHints && <kbd className="kbd-cap ml-0.5">K</kbd>}
                     </button>
-                  ) : (
-                    sortedTiers.map((tier) => (
+
+                    {sortedTiers.length === 0 ? (
                       <button
-                        key={tier.id}
                         type="button"
-                        onClick={() => handleAssignTier(tier.id, tier.color)}
-                        className="group relative inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-[#161B28] hover:bg-[#1E2436] text-slate-100 border transition-all active:scale-[0.98]"
-                        style={{
-                          borderColor: `${tier.color}55`,
-                        }}
+                        onClick={onOpenTierManager}
+                        className="px-4 py-2 rounded-xl text-xs font-medium bg-indigo-500/15 text-indigo-200 border border-indigo-500/35 hover:bg-indigo-500/25 transition-colors"
+                      >
+                        + Create Custom Tiers in Tier Manager
+                      </button>
+                    ) : (
+                      sortedTiers.map((tier) => (
+                        <button
+                          key={tier.id}
+                          type="button"
+                          onClick={() => handleAssignTier(tier.id, tier.color)}
+                          className={`group relative inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold border transition-all active:scale-[0.98] ${
+                            activeModel.tierId === tier.id
+                              ? 'bg-[#1E2538] text-white ring-1 ring-white/20'
+                              : 'bg-[#161B28] hover:bg-[#1E2436] text-slate-100'
+                          }`}
+                          style={{
+                            borderColor: `${tier.color}55`,
+                          }}
+                        >
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: tier.color }}
+                          />
+                          <span>{tier.name}</span>
+                          {showHints && tier.hotkey && (
+                            <kbd className="kbd-cap ml-0.5">{tier.hotkey}</kbd>
+                          )}
+                        </button>
+                      ))
+                    )}
+
+                    {sourceFilter !== 'inbox' && (
+                      <button
+                        type="button"
+                        onClick={() => handleAssignTier('inbox', data.inbox.color)}
+                        className="inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium bg-[#141822] hover:bg-[#1C2130] text-slate-300 border border-white/15 transition-all"
                       >
                         <span
-                          className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{ backgroundColor: tier.color }}
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: data.inbox.color }}
                         />
-                        <span>{tier.name}</span>
-                        {showHints && tier.hotkey && (
-                          <kbd className="kbd-cap ml-0.5">{tier.hotkey}</kbd>
+                        <span>{data.inbox.name}</span>
+                        {showHints && data.inbox.hotkey && (
+                          <kbd className="kbd-cap">{data.inbox.hotkey}</kbd>
                         )}
                       </button>
-                    ))
-                  )}
+                    )}
 
-                  {sourceFilter !== 'inbox' && (
                     <button
                       type="button"
-                      onClick={() => handleAssignTier('inbox', data.inbox.color)}
-                      className="inline-flex items-center gap-2 px-3 py-2.5 rounded-xl text-xs font-medium bg-[#141822] hover:bg-[#1C2130] text-slate-300 border border-white/15 transition-all"
+                      onClick={handleSkip}
+                      className="inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium bg-white/[0.04] hover:bg-white/[0.09] text-slate-300 border border-white/10 transition-all active:scale-[0.98]"
                     >
-                      <span
-                        className="w-2 h-2 rounded-full"
-                        style={{ backgroundColor: data.inbox.color }}
-                      />
-                      <span>{data.inbox.name}</span>
-                      {showHints && data.inbox.hotkey && (
-                        <kbd className="kbd-cap">{data.inbox.hotkey}</kbd>
-                      )}
+                      <SkipForward className="w-3.5 h-3.5" />
+                      <span>Skip</span>
+                      {showHints && <kbd className="kbd-cap">Space</kbd>}
                     </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={handleSkip}
-                    className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-medium bg-white/[0.04] hover:bg-white/[0.09] text-slate-300 border border-white/10 transition-all active:scale-[0.98]"
-                  >
-                    <SkipForward className="w-3.5 h-3.5" />
-                    <span>Skip</span>
-                    {showHints && <kbd className="kbd-cap">Space</kbd>}
-                  </button>
-                </div>
-
-                {showHints && (
-                  <div className="flex items-center justify-center gap-3 text-[11px] text-slate-500">
-                    <span className="inline-flex items-center gap-1">
-                      <Keyboard className="w-3.5 h-3.5" />
-                      Press tier hotkeys to sort
-                    </span>
-                    <span>•</span>
-                    <span>Space: Skip</span>
-                    <span>•</span>
-                    <span>Z / Backspace: Undo</span>
                   </div>
-                )}
+
+                  {showHints && (
+                    <div className="flex items-center justify-center gap-3 text-[11px] text-slate-500">
+                      <span className="inline-flex items-center gap-1">
+                        <Keyboard className="w-3.5 h-3.5" />
+                        Tier keys: Move
+                      </span>
+                      <span>•</span>
+                      <span>K / Enter: Keep Reviewed</span>
+                      <span>•</span>
+                      <span>Space: Skip</span>
+                      <span>•</span>
+                      <span>Z / Backspace: Undo</span>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* Right Quick-Edit Panel — 3D Opaque Liquid Glass Floating (Overlay Drawer on <= 1024px) */}
@@ -1246,7 +1320,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
             <aside className="absolute inset-y-0 right-0 z-30 w-80 max-w-[calc(100%-1.5rem)] my-2 mr-2.5 mb-2.5 rounded-2xl liquid-sidebar-3d flex flex-col min-h-0 overflow-hidden shadow-2xl xl:relative xl:inset-auto xl:z-10 xl:w-80 2xl:w-96 xl:shrink-0 xl:shadow-none transition-all duration-300">
               <div className="px-4 py-3 border-b border-white/[0.08] bg-white/[0.02] backdrop-blur-md flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Quick-Edit Card
+                  Inspector &amp; Heatmap
                 </span>
                 <div className="flex items-center gap-2">
                   <span className="text-[10px] text-slate-500 hidden sm:inline">

@@ -46,10 +46,15 @@ import {
   buildPresenceHoursFromCbexplorerStreams,
   buildPresenceHoursFromMultiSource,
   computeActivitySummary,
+  computeTopNavModelMetrics,
   computeWatchlistScheduleMatrix,
   getUsuallyLiveNowMeta,
   recordPresenceTick,
 } from '../src/utils/activityStats';
+import {
+  buildTierPeerHoursIndex,
+  computeCaseFileAnalytics,
+} from '../src/utils/caseFileAnalytics';
 import {
   buildTierOrderMap,
   compareMonitorTierPriority,
@@ -109,6 +114,7 @@ import {
   parseVersionTuple,
 } from '../electron/updateHelpers';
 import {
+  computeRollingBurnRateMbPerMin,
   detectLiveChapterTransition,
   normalizeRoomSubjectForChapter,
 } from '../electron/dvrChapterHelpers';
@@ -117,6 +123,7 @@ import {
   getStoryboardTileCount,
 } from '../electron/ffmpegProgressHelpers';
 import {
+  deleteModelVaultFolder,
   runVaultHygieneSweep,
   sortAutoPruneCandidates,
 } from '../electron/vaultPruneHelpers';
@@ -133,6 +140,19 @@ import {
   parseStatbateRoomHtml,
   parseWebCamStatsHtml,
 } from '../electron/multiSourceActivityHelpers';
+import { isGpuChildProcessCrash } from '../electron/gpuRecoveryHelpers';
+import {
+  TELEMETRY_APP_TOKEN,
+  bucketModelCount,
+  buildTelemetryPayload,
+  detectBuildType,
+  hashTrackedModels,
+  inferCountryFromTimezoneAndLocale,
+  sanitizeFeatureCounts,
+  sanitizeTelemetryFeatures,
+  sanitizeTrackedModels,
+  shouldSendTelemetryPing,
+} from '../electron/telemetryHelpers';
 
 test('sanitizeUsername extracts clean handle from URLs, handles, and extensions', () => {
   assert.equal(sanitizeUsername('https://chaturbate.com/seduza_hyun/'), 'seduza_hyun');
@@ -3326,7 +3346,7 @@ test('v4.1.1 FFmpeg progress parser, 20-tile storyboard thresholds, and auto-cha
   assert.equal(updates[0].bytes, 10485760);
   assert.equal(updates[0].speedText, '12.4x');
 
-  // Auto-chapter show transition rate-limited >= 60s, goal transition >= 180s
+  // goal_change and show_change transitions are suppressed (viewer_spike only)
   assert.equal(normalizeRoomSubjectForChapter('  Goal:   Cumshow  '), 'Goal: Cumshow');
   const showChange = detectLiveChapterTransition({
     offsetSec: 120,
@@ -3337,8 +3357,7 @@ test('v4.1.1 FFmpeg progress parser, 20-tile storyboard thresholds, and auto-cha
     lastGoalChapterAtSec: 0,
     lastShowChapterAtSec: 0,
   });
-  assert.equal(showChange.marker?.kind, 'show_change');
-  assert.equal(showChange.marker?.label, 'Show: PRIVATE');
+  assert.equal(showChange.marker, undefined);
 
   const throttledGoal = detectLiveChapterTransition({
     offsetSec: 100,
@@ -3360,8 +3379,7 @@ test('v4.1.1 FFmpeg progress parser, 20-tile storyboard thresholds, and auto-cha
     lastGoalChapterAtSec: 0,
     lastShowChapterAtSec: 0,
   });
-  assert.equal(validGoal.marker?.kind, 'goal_change');
-  assert.equal(validGoal.marker?.label, 'Goal: New Goal 500 Tokens');
+  assert.equal(validGoal.marker, undefined);
 });
 
 test('v4.1.1 smart auto-prune priority order, vault hygiene sweep, and DVR quality cap sanitization', async () => {
@@ -3620,4 +3638,466 @@ test('v4.1.2 4-source activity parsers, cross-verification merge, WebCamStats he
     clientSan.models[0].activitySyncSummary,
     'Verified: Chaturfier (12 segs) + Statbate'
   );
+});
+
+test('v4.1.3 DVR burn rate (MB/min) and TopNav 3d/7d model metrics', () => {
+  const nowMs = Date.parse('2026-12-16T12:00:00.000Z');
+  // 30 MB written over 60 seconds -> 30.0 MB/min
+  const rate = computeRollingBurnRateMbPerMin(
+    [
+      { atMs: nowMs - 60_000, bytes: 0 },
+      { atMs: nowMs - 30_000, bytes: 15 * 1024 * 1024 },
+      { atMs: nowMs, bytes: 30 * 1024 * 1024 },
+    ],
+    nowMs,
+    60,
+    30 * 1024 * 1024
+  );
+  assert.equal(rate, 30);
+
+  // Fallback before multiple samples arrive
+  const fallbackRate = computeRollingBurnRateMbPerMin(
+    [{ atMs: nowMs - 500, bytes: 0 }],
+    nowMs,
+    30,
+    10 * 1024 * 1024
+  );
+  assert.equal(fallbackRate, 20);
+
+  const models: ModelRecord[] = [
+    {
+      id: 'm_new_live',
+      username: 'new_live',
+      displayName: 'New Live',
+      originalLink: 'https://chaturbate.com/new_live/',
+      tierId: 't1',
+      order: 0,
+      cbexplorerAdded: false,
+      thumbnail: '',
+      notes: '',
+      tags: [],
+      customLinks: [],
+      createdAt: new Date(nowMs - 2 * 24 * 3600_000).toISOString(), // within 3d
+      updatedAt: new Date(nowMs).toISOString(),
+    },
+    {
+      id: 'm_old_active_7d',
+      username: 'old_active',
+      displayName: 'Old Active',
+      originalLink: 'https://chaturbate.com/old_active/',
+      tierId: 't2',
+      order: 1,
+      cbexplorerAdded: true,
+      thumbnail: '',
+      notes: '',
+      tags: [],
+      customLinks: [],
+      createdAt: new Date(nowMs - 20 * 24 * 3600_000).toISOString(),
+      updatedAt: new Date(nowMs - 4 * 24 * 3600_000).toISOString(),
+      lastSeenLiveAt: new Date(nowMs - 4 * 24 * 3600_000).toISOString(), // within 7d
+    },
+    {
+      id: 'm_stale',
+      username: 'stale_model',
+      displayName: 'Stale',
+      originalLink: 'https://chaturbate.com/stale_model/',
+      tierId: 'inbox',
+      order: 2,
+      cbexplorerAdded: false,
+      thumbnail: '',
+      notes: '',
+      tags: [],
+      customLinks: [],
+      createdAt: new Date(nowMs - 45 * 24 * 3600_000).toISOString(),
+      updatedAt: new Date(nowMs - 25 * 24 * 3600_000).toISOString(),
+      lastSeenLiveAt: new Date(nowMs - 25 * 24 * 3600_000).toISOString(),
+    },
+    {
+      id: 'm_bucket_7d',
+      username: 'bucket_active',
+      displayName: 'Bucket Active',
+      originalLink: 'https://chaturbate.com/bucket_active/',
+      tierId: 't1',
+      order: 3,
+      cbexplorerAdded: false,
+      thumbnail: '',
+      notes: '',
+      tags: [],
+      customLinks: [],
+      createdAt: new Date(nowMs - 1 * 24 * 3600_000).toISOString(), // within 3d regardless of tier
+      updatedAt: new Date(nowMs).toISOString(),
+      presenceHours: { '2026-12-14T15': 45 },
+    },
+  ];
+
+  const metrics = computeTopNavModelMetrics(
+    models,
+    { new_live: { username: 'new_live', currentShow: 'public', numUsers: 500 } },
+    nowMs
+  );
+  assert.equal(metrics.totalCount, 4);
+  assert.equal(metrics.new3dCount, 2);
+  assert.equal(metrics.active7dCount, 3);
+  assert.equal(metrics.active7dPct, 75);
+});
+
+test('v4.1.3 deleteModelVaultFolder removes only sanitized target folder safely', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'watchpulse-prune-folder-'));
+  try {
+    const modelDir = path.join(tmpRoot, 'alice_cam');
+    const keepDir = path.join(tmpRoot, 'bob_cam');
+    await fs.mkdir(path.join(modelDir, 'recordings'), { recursive: true });
+    await fs.mkdir(path.join(keepDir, 'snapshots'), { recursive: true });
+    await fs.writeFile(path.join(modelDir, 'recordings', 'rec.mp4'), '1234567890');
+    await fs.writeFile(path.join(keepDir, 'snapshots', 'snap.jpg'), 'abc');
+
+    const res = await deleteModelVaultFolder('@Alice_Cam', tmpRoot);
+    assert.equal(res.deleted, true);
+    assert.equal(res.freedBytes, 10);
+
+    await assert.rejects(() => fs.stat(modelDir));
+    const kept = await fs.stat(keepDir);
+    assert.equal(kept.isDirectory(), true);
+
+    const blockedEmpty = await deleteModelVaultFolder('', tmpRoot);
+    assert.equal(blockedEmpty.deleted, false);
+    const blockedTraversal = await deleteModelVaultFolder('../', tmpRoot);
+    assert.equal(blockedTraversal.deleted, false);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('v4.1.3 FBI Case File analytics computes archetype, momentum, consistency, benchmark & flags', () => {
+  const now = new Date('2026-12-16T15:00:00.000');
+  const nowMs = now.getTime();
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const formatKey = (dt: Date) =>
+    `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}T${pad2(dt.getHours())}`;
+
+  // Build nocturnal presence clustered 00:00-02:00 with recent 7d surge
+  const presence: Record<string, number> = {};
+  for (let daysAgo = 0; daysAgo < 5; daysAgo += 1) {
+    const dt = new Date(nowMs - daysAgo * 24 * 3600_000);
+    dt.setHours(1, 0, 0, 0);
+    presence[formatKey(dt)] = 60;
+    dt.setHours(2, 0, 0, 0);
+    presence[formatKey(dt)] = 60;
+  }
+  for (let daysAgo = 15; daysAgo < 18; daysAgo += 1) {
+    const dt = new Date(nowMs - daysAgo * 24 * 3600_000);
+    dt.setHours(1, 0, 0, 0);
+    presence[formatKey(dt)] = 30;
+  }
+
+  const tier: TierDefinition = {
+    id: 'p1',
+    name: 'Priority 1',
+    order: 0,
+    color: '#10B981',
+    hotkey: '1',
+  };
+
+  const subject: ModelRecord = {
+    id: 'mdl_abc123',
+    username: 'nocturnal_star',
+    displayName: 'Nocturnal Star',
+    originalLink: 'https://chaturbate.com/nocturnal_star/',
+    tierId: 'p1',
+    order: 0,
+    cbexplorerAdded: true,
+    thumbnail: '',
+    notes: '',
+    tags: [],
+    customLinks: [],
+    createdAt: new Date(nowMs - 40 * 24 * 3600_000).toISOString(),
+    updatedAt: new Date(nowMs).toISOString(),
+    lastSeenLiveAt: new Date(nowMs - 2 * 3600_000).toISOString(),
+    presenceHours: presence,
+    activitySyncedAt: new Date(nowMs - 3600_000).toISOString(),
+    activityVerifiedSources: ['chaturfier', 'webcamstats'],
+    pendingTierReview: {
+      kind: 'promotion',
+      triggeredAt: new Date(nowMs - 3600_000).toISOString(),
+      strikeScoreAtTrigger: 3,
+      fromTierId: 'p1',
+      suggestedTierId: 'p0',
+    },
+  };
+
+  const quietPeer: ModelRecord = {
+    ...subject,
+    id: 'mdl_peer2',
+    username: 'quiet_peer',
+    presenceHours: {},
+    pendingTierReview: undefined,
+  };
+
+  const result = computeCaseFileAnalytics({
+    model: subject,
+    allModels: [subject, quietPeer],
+    tier,
+    inboxName: 'Unsorted',
+    staleOfflineDays: 30,
+    defaultReviewCadenceDays: 14,
+    reviewSpreadDays: 7,
+    isLiveNow: false,
+    vaultStats: {
+      vaultFolder: 'C:/Vault',
+      vaultBytesUsed: 500 * 1024 * 1024,
+      freeDiskBytes: 50 * 1024 * 1024 * 1024,
+      recordings: [
+        {
+          id: 'r1',
+          username: 'nocturnal_star',
+          fileName: 'rec1.mp4',
+          filePath: 'C:/Vault/nocturnal_star/recordings/rec1.mp4',
+          mediaUrl: 'local-media://vault?path=rec1.mp4',
+          sizeBytes: 400 * 1024 * 1024,
+          durationSec: 600,
+          createdAt: new Date(nowMs - 3600_000).toISOString(),
+          isClip: false,
+          isRecovered: false,
+          isStarred: false,
+          backedUpToCloud: false,
+          markers: [],
+        },
+      ],
+      snapshots: [],
+    },
+    nowMs,
+  });
+
+  assert.equal(result.caseCode, 'MDL-ABC123');
+  assert.ok(result.archetypeTag.startsWith('NOCTURNAL'));
+  assert.equal(result.momentumTone, 'surge');
+  assert.ok(result.consistencyPct >= 70);
+  assert.equal(result.tierRank, 1);
+  assert.equal(result.tierPeerCount, 2);
+  assert.equal(result.unbackedRecordingsCount, 1);
+  assert.ok(result.intelFlags.some((f) => f.code === 'PROMO REVIEW READY'));
+  assert.ok(result.intelFlags.some((f) => f.code === 'UNBACKED VAULT MEDIA'));
+});
+
+test('telemetry module country inference, bucketing, payload sanitization, and opt-out gates', () => {
+  // 1. Local timezone & locale country inference
+  assert.deepEqual(inferCountryFromTimezoneAndLocale('Asia/Kolkata', 'en-US'), {
+    country: 'IN',
+    countryName: 'India',
+  });
+  assert.deepEqual(inferCountryFromTimezoneAndLocale('America/New_York', 'en-GB'), {
+    country: 'US',
+    countryName: 'United States',
+  });
+  assert.deepEqual(inferCountryFromTimezoneAndLocale('Etc/Unknown', 'pt-BR'), {
+    country: 'BR',
+    countryName: 'Brazil',
+  });
+  assert.deepEqual(inferCountryFromTimezoneAndLocale('UTC', 'es-419'), {
+    country: 'ZZ',
+    countryName: 'Unknown',
+  });
+
+  // 2. Model count bucketing
+  assert.equal(bucketModelCount(-3), '0');
+  assert.equal(bucketModelCount(0), '0');
+  assert.equal(bucketModelCount(1), '1-10');
+  assert.equal(bucketModelCount(10), '1-10');
+  assert.equal(bucketModelCount(11), '11-50');
+  assert.equal(bucketModelCount(50), '11-50');
+  assert.equal(bucketModelCount(51), '51-200');
+  assert.equal(bucketModelCount(200), '51-200');
+  assert.equal(bucketModelCount(201), '200+');
+
+  // 3. Build type detection (strictly portable vs installed)
+  assert.equal(
+    detectBuildType({ portableExecutableDir: 'D:\\Apps' }),
+    'portable'
+  );
+  assert.equal(
+    detectBuildType({ portableExecutableFile: 'D:\\Apps\\WatchPulse.exe' }),
+    'portable'
+  );
+  assert.equal(detectBuildType({}), 'installed');
+
+  // 4. Feature frequency, tracked models sanitization, and payload building
+  assert.deepEqual(
+    sanitizeTelemetryFeatures(['vault', 'liveMonitor', 'vault', 'seduza_hyun', 'dvr', 'pip']),
+    ['dvr', 'liveMonitor', 'pip', 'vault']
+  );
+  assert.deepEqual(
+    sanitizeFeatureCounts({ liveMonitor: 14, dvr: 3, unknown_feat: 99, kanban: 0 }),
+    { liveMonitor: 14, dvr: 3 }
+  );
+  assert.deepEqual(
+    sanitizeTrackedModels(['Alice_01', 'bob', 'alice_01', '  charlie! ', '']),
+    ['alice_01', 'bob', 'charlie']
+  );
+  assert.equal(
+    hashTrackedModels(['alice', 'bob']),
+    hashTrackedModels(['alice', 'bob'])
+  );
+
+  const startupPayload = buildTelemetryPayload({
+    installId: '550e8400-e29b-41d4-a716-446655440000',
+    event: 'startup',
+    version: '4.1.4',
+    timezone: 'Europe/London',
+    locale: 'en-GB',
+    platform: 'win32',
+    arch: 'x64',
+    osRelease: '10.0.26300',
+    modelCount: 104,
+    sessionMinutes: 42,
+    featureCounts: { liveMonitor: 5, dvr: 2 },
+    trackedModels: ['Model_B', 'model_a', 'model_b'],
+  });
+  assert.equal(startupPayload.token, TELEMETRY_APP_TOKEN);
+  assert.equal(startupPayload.buildType, 'installed');
+  assert.equal(startupPayload.country, 'GB');
+  assert.equal(startupPayload.countryName, 'United Kingdom');
+  assert.equal(startupPayload.modelCount, 104);
+  assert.equal(startupPayload.modelCountBucket, '51-200');
+  assert.equal(startupPayload.sessionMinutes, 0);
+  assert.deepEqual(startupPayload.featureCounts, { liveMonitor: 5, dvr: 2 });
+  assert.deepEqual(startupPayload.features, ['dvr', 'liveMonitor']);
+  assert.deepEqual(startupPayload.trackedModels, ['model_a', 'model_b']);
+
+  const endPayload = buildTelemetryPayload({
+    installId: '550e8400-e29b-41d4-a716-446655440000',
+    event: 'session_end',
+    version: '4.1.4',
+    timezone: 'Asia/Tokyo',
+    locale: 'ja-JP',
+    platform: 'win32',
+    arch: 'x64',
+    osRelease: '10.0.26300',
+    portableExecutableDir: 'E:\\Portable',
+    modelCount: 250,
+    sessionMinutes: 17.6,
+    features: ['vault', 'snapshots', 'rapidSorter'],
+  });
+  assert.equal(endPayload.buildType, 'portable');
+  assert.equal(endPayload.modelCount, 250);
+  assert.equal(endPayload.modelCountBucket, '200+');
+  assert.equal(endPayload.sessionMinutes, 18);
+  assert.deepEqual(endPayload.features, ['rapidSorter', 'snapshots', 'vault']);
+  assert.equal(endPayload.trackedModels, undefined);
+
+  // 5. Opt-out & dev gating + settings sanitization
+  assert.equal(shouldSendTelemetryPing({ telemetryEnabled: false, isPackaged: true }), false);
+  assert.equal(shouldSendTelemetryPing({ telemetryEnabled: true, isPackaged: false }), false);
+  assert.equal(
+    shouldSendTelemetryPing({ telemetryEnabled: true, isPackaged: false, forceInDev: true }),
+    true
+  );
+  assert.equal(shouldSendTelemetryPing({ telemetryEnabled: undefined, isPackaged: true }), true);
+
+  const serverDefault = sanitizeAppData({});
+  assert.equal(serverDefault.settings.telemetryEnabled, true);
+  const serverOptOut = sanitizeAppData({ settings: { telemetryEnabled: false } });
+  assert.equal(serverOptOut.settings.telemetryEnabled, false);
+
+  const clientOptOut = sanitizeClientSettings({ telemetryEnabled: false });
+  assert.equal(clientOptOut.telemetryEnabled, false);
+  const clientDefault = sanitizeClientSettings({});
+  assert.equal(clientDefault.telemetryEnabled, true);
+});
+
+test('v4.1.5: deleted target playlist guard, HLS SSRF blocking, and Case File peer index', () => {
+  // 1. Deleted target playlist guard on strike verdict approval
+  const tiers: TierDefinition[] = [
+    { id: 't1', name: 'Priority 1', color: '#10b981', hotkey: '1', order: 0 },
+    { id: 't2', name: 'Priority 2', color: '#0ea5e9', hotkey: '2', order: 1 },
+  ];
+  const pendingDeletedTarget: ModelRecord = {
+    id: 'm_del',
+    username: 'deleted_target_test',
+    displayName: 'deleted_target_test',
+    originalLink: 'https://chaturbate.com/deleted_target_test',
+    tierId: 't2',
+    order: 0,
+    tags: [],
+    notes: '',
+    cbexplorerAdded: true,
+    addedAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-10T00:00:00.000Z',
+    strikeScore: 3,
+    pendingTierReview: {
+      kind: 'promotion',
+      triggeredAt: '2026-12-10T00:00:00.000Z',
+      fromTierId: 't2',
+      suggestedTierId: 'deleted-tier-999',
+      strikeScoreAtTrigger: 3,
+    },
+  };
+  const resolvedApprove = resolveModelTierReview(pendingDeletedTarget, { action: 'approve' }, tiers);
+  assert.equal(resolvedApprove.tierId, 't1');
+
+  const resolvedCustomMissing = resolveModelTierReview(
+    pendingDeletedTarget,
+    { action: 'custom_tier', targetTierId: 'nonexistent-tier' },
+    tiers
+  );
+  assert.equal(resolvedCustomMissing.tierId, 't2');
+
+  // 2. HLS SSRF guard blocks loopback, private, metadata, credentials & canonical bypasses
+  const blockedUrls = [
+    'http://localhost:8080/live.m3u8',
+    'http://sub.localhost/live.m3u8',
+    'http://printer.local/live.m3u8',
+    'http://127.0.0.1/live.m3u8',
+    'http://[::1]/live.m3u8',
+    'http://[::ffff:127.0.0.1]/live.m3u8',
+    'http://2130706433/live.m3u8',
+    'http://0177.0.0.1/live.m3u8',
+    'http://0x7f.0.0.1/live.m3u8',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://10.0.0.5/live.m3u8',
+    'http://192.168.1.1/live.m3u8',
+    'http://172.16.5.4/live.m3u8',
+    'http://0.0.0.0/live.m3u8',
+    'https://user@127.0.0.1/live.m3u8',
+  ];
+  for (const url of blockedUrls) {
+    assert.equal(isSafeHttpOrHttpsUrl(url), false, `Expected SSRF URL to be blocked: ${url}`);
+  }
+  assert.equal(isSafeHttpOrHttpsUrl('https://edge.live.mmcdn.com/hls/stream.m3u8'), true);
+
+  // 3. Memoized tier peer index matches unindexed Case File rank & keeps archetype tag clean
+  const peerLow: ModelRecord = {
+    ...pendingDeletedTarget,
+    id: 'm_low',
+    username: 'peer_low',
+    presenceHours: { '2026-12-12T22': 60 },
+  };
+  const peerHigh: ModelRecord = {
+    ...pendingDeletedTarget,
+    id: 'm_high',
+    username: 'peer_high',
+    presenceHours: { '2026-12-12T22': 60, '2026-12-13T22': 60, '2026-12-14T22': 60 },
+  };
+  const idx = buildTierPeerHoursIndex([peerLow, peerHigh]);
+  const analytics = computeCaseFileAnalytics({
+    model: peerLow,
+    allModels: [peerLow, peerHigh],
+    tier: tiers[1],
+    inboxName: 'Unsorted',
+    staleOfflineDays: 30,
+    defaultReviewCadenceDays: 14,
+    reviewSpreadDays: 7,
+    isLiveNow: false,
+    tierPeerHoursIndex: idx,
+    nowMs: Date.parse('2026-12-16T12:00:00Z'),
+  });
+  assert.equal(analytics.tierRank, 2);
+  assert.equal(analytics.tierPeerCount, 2);
+  assert.ok(!analytics.archetypeTag.includes('–'));
+
+  // 4. GPU child process crash detector
+  assert.equal(isGpuChildProcessCrash({ type: 'GPU', reason: 'crashed' }), true);
+  assert.equal(isGpuChildProcessCrash({ type: 'GPU', reason: 'killed' }), true);
+  assert.equal(isGpuChildProcessCrash({ type: 'GPU', reason: 'clean-exit' }), false);
+  assert.equal(isGpuChildProcessCrash({ type: 'Utility', reason: 'crashed' }), false);
+  assert.equal(isGpuChildProcessCrash(undefined), false);
 });

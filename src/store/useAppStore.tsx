@@ -1280,6 +1280,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     [commitData, notify]
   );
 
+  const purgeUnreferencedVaultFolders = useCallback(
+    (removed: ModelRecord[], surviving: ModelRecord[]) => {
+      const normalizeSegment = (u: string) =>
+        String(u || '')
+          .trim()
+          .toLowerCase()
+          .replace(/^@+/, '')
+          .replace(/[^a-z0-9._-]/g, '_');
+      const survivingSegments = new Set(surviving.map((m) => normalizeSegment(m.username)));
+      const deletedFolders = new Set<string>();
+      for (const m of removed) {
+        const seg = normalizeSegment(m.username);
+        if (seg && !survivingSegments.has(seg) && !deletedFolders.has(seg)) {
+          deletedFolders.add(seg);
+          void desktopBridge.deleteModelVaultFolder(m.username);
+        }
+      }
+    },
+    []
+  );
+
   const permanentlyDeleteTrashed = useCallback(
     (ids: string[]) => {
       if (ids.length === 0) return;
@@ -1312,6 +1333,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           }
         }
       }
+
+      purgeUnreferencedVaultFolders(targets, [...current.models, ...remainingTrash]);
       // Scrub permanently deleted IDs from undo history so Ctrl+Z never resurrects purged models
       const purgedUndoStack = undoStackRef.current.map((entry) => ({
         ...entry,
@@ -1333,7 +1356,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         'info'
       );
     },
-    [commitData, notify]
+    [commitData, notify, purgeUnreferencedVaultFolders]
   );
 
   const emptyTrash = useCallback(() => {
@@ -1358,6 +1381,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     }
     const purgedIds = new Set(allTrashed.map((m) => m.id));
     if (purgedIds.size > 0) {
+      purgeUnreferencedVaultFolders(allTrashed, current.models);
       const purgedUndoStack = undoStackRef.current.map((entry) => ({
         ...entry,
         previousModels: entry.previousModels.filter((m) => !purgedIds.has(m.id)),

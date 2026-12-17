@@ -64,6 +64,7 @@ interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   initialTab?: SettingsTab;
+  onOpenReleaseNotes?: () => void;
 }
 
 const DraftNumberInput: React.FC<{
@@ -231,6 +232,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
   initialTab = 'general',
+  onOpenReleaseNotes,
 }) => {
   const {
     data,
@@ -1213,6 +1215,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </label>
 
+                <label className="flex items-start justify-between gap-4 cursor-pointer pt-2 border-t border-white/[0.06]">
+                  <div>
+                    <span className="text-xs font-medium text-white block">
+                      Anonymous Usage Analytics
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      Helps improve WatchPulse.
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={data.settings.telemetryEnabled !== false}
+                    onChange={(e) => updateSettings({ telemetryEnabled: e.target.checked })}
+                    className="mt-1 accent-indigo-500"
+                  />
+                </label>
+
                 {updateInfo?.error && (
                   <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-400/30 text-[11px] text-rose-200">
                     Update check error: {updateInfo.error}
@@ -1244,18 +1263,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
 
                   {updateInfo?.hasUpdate ? (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void desktopBridge.openExternal(
-                          updateInfo.downloadUrl || updateInfo.releaseUrl
-                        )
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-100"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Download v{updateInfo.latestVersion}
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {onOpenReleaseNotes && (
+                        <button
+                          type="button"
+                          onClick={onOpenReleaseNotes}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/40 text-indigo-100"
+                        >
+                          View Release Notes
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void desktopBridge.openExternal(
+                            updateInfo.downloadUrl || updateInfo.releaseUrl
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-100"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Download v{updateInfo.latestVersion}
+                      </button>
+                    </div>
                   ) : (
                     <button
                       type="button"
@@ -1448,7 +1478,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">
-                    Stream Quality Cap
+                    Stream Quality Cap &amp; Est. Burn Rate
                   </label>
                   <select
                     value={dvrCfg.qualityCap}
@@ -1457,11 +1487,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     }
                     className="studio-input text-xs"
                   >
-                    <option value="source">Source / Best Available</option>
-                    <option value="1080p">1080p Max (Recommended)</option>
-                    <option value="720p">720p Max (Space Saver)</option>
-                    <option value="480p">480p Max (Ultra Light)</option>
+                    <option value="source">
+                      Source / Best (~35–60 MB/min · ~2.1–3.6 GB/hr)
+                    </option>
+                    <option value="1080p">
+                      1080p Max (~25–45 MB/min · ~1.5–2.7 GB/hr)
+                    </option>
+                    <option value="720p">
+                      720p Max (~12–22 MB/min · ~0.7–1.3 GB/hr)
+                    </option>
+                    <option value="480p">
+                      480p Max (~6–11 MB/min · ~0.35–0.65 GB/hr)
+                    </option>
                   </select>
+                  <p className="text-[10px] text-slate-500 mt-1">
+                    Actual MB/min depends on streamer bitrate; live burn rate displays in the TopNav DVR monitor.
+                  </p>
                 </div>
 
                 <div>

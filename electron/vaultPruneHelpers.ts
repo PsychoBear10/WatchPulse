@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { isSystemOrHiddenVaultDir } from './snapshotRetention';
+import { isSystemOrHiddenVaultDir, sanitizeVaultSegment } from './snapshotRetention';
 import { HygieneSweepResult, VaultRecordingItem } from './types';
 
 export function sortAutoPruneCandidates(items: VaultRecordingItem[]): VaultRecordingItem[] {
@@ -106,4 +106,48 @@ export async function runVaultHygieneSweep(
   }
 
   return result;
+}
+
+async function computeDirSizeBytes(dirPath: string): Promise<number> {
+  let total = 0;
+  const entries = await fs.readdir(dirPath, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      total += await computeDirSizeBytes(full);
+    } else if (entry.isFile()) {
+      const st = await fs.stat(full).catch(() => null);
+      total += st?.size ?? 0;
+    }
+  }
+  return total;
+}
+
+/**
+ * Safely deletes a single model's Vault folder (<vaultRoot>/<sanitizedUsername>)
+ * when the model is permanently purged from Recycling Bin or expires automatically.
+ */
+export async function deleteModelVaultFolder(
+  username: string,
+  vaultRoot: string
+): Promise<{ deleted: boolean; freedBytes: number }> {
+  const segment = sanitizeVaultSegment(username);
+  if (!segment || segment === 'unknown_model' || isSystemOrHiddenVaultDir(segment)) {
+    return { deleted: false, freedBytes: 0 };
+  }
+  const resolvedRoot = path.resolve(vaultRoot);
+  const targetDir = path.resolve(path.join(resolvedRoot, segment));
+  const rel = path.relative(resolvedRoot, targetDir);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return { deleted: false, freedBytes: 0 };
+  }
+
+  const st = await fs.stat(targetDir).catch(() => null);
+  if (!st || !st.isDirectory()) {
+    return { deleted: false, freedBytes: 0 };
+  }
+
+  const freedBytes = await computeDirSizeBytes(targetDir);
+  await fs.rm(targetDir, { recursive: true, force: true });
+  return { deleted: true, freedBytes };
 }

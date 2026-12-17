@@ -39,7 +39,7 @@ Getting started takes less than a minute:
 - **Auto-Updated Card Avatars & Pin Lock:** Promotes fresh live snapshots as model cover cards across your catalogue, or lock your favorite image permanently with 1-click **Primary Thumbnail Pinning**.
 - **Protected Favorites:** **Pinned** and **Starred** snapshots are automatically excluded from rolling retention caps so your best shots are never rotated out.
 
-### 3. Your Own Model-Wise Media Catalogue & Local Vault (`Ctrl + 5`)
+### 3. Your Own Model-Wise Media Catalogue & Local Vault 
 - **Model-First Media Directory:** Every model you track gets her own clean liquid-glass Vault card showing her hero thumbnail, 20-tile hover storyboard scrub preview, total storage used, `Rec · Clips · Snaps` counts, and pulsing `● REC` status.
 - **Dedicated Per-Model Workspace:** Click any model to open her personal media library organized into four clean tabs:
   - **Recordings:** Full DVR captures with live finalization status, renaming, and scene chapter lists.
@@ -49,7 +49,7 @@ Getting started takes less than a minute:
 - **Smooth Dual-Handle Clip Trimmer & Ranged Chapters:** Add `Start → End` Video Chapters with scene descriptions, step frame-by-frame, preview **20-tile hover storyboards**, and export highlight clips using **Instant Copy** (lossless, near-zero CPU) or optional exact re-encoding.
 - **Batch Cleanup, Purge Queue & Cloud Backup Tracking:** Multi-select items for batch *Star / Unstar* or *Delete Unstarred*, mark items as **Backed Up**, export/link portable `.chapters.json` datafiles alongside cloud links, and let WatchPulse's **4-tier Smart Auto-Prune** + **Vault Hygiene Sweep** protect clips and starred media while keeping disk space healthy.
 
-### 4. Multi-Cam Watch Wall, Live Monitor & Background Stage (`Ctrl + 1`)
+### 4. Multi-Cam Watch Wall, Live Monitor & Background Stage 
 - **Real-Time Live Status:** Direct integration with Chaturbate's native roomlist API plus automated direct verification so you know the moment your tracked models go live, private, or offline.
 - **24-Stream Multi-Cam Watch Wall:** Monitor up to 24 active streams simultaneously with hardware-safe decoder protections, **Auto-Drop Offline** (automatically clearing finished rooms), instant **Vault Snapshot**, and unmuted **Picture-in-Picture (PiP)** tile buttons.
 - **Background Stage Audio (`Keep in Bg`):** Keep a Stage stream playing smoothly with audio while browsing your Vault or Case Files, with **Back / Next** cycling and a quick-return Stage pill in the top bar.

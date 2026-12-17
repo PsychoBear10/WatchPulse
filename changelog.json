@@ -7,6 +7,113 @@
   },
   "releases": [
     {
+      "displayVersion": "v4.1.5",
+      "semver": "4.1.5",
+      "date": "2026-12-16",
+      "releaseType": "Compact Uniform Triage Card, Case File Clipping & Perf Fix, Default Review Queue & Security Hardening",
+      "summary": "Refines the Triage decision card into a tighter uniform two-column layout across models with and without strike records, always opens Triage to Review Queue (Due + Strikes) by default, fixes Case File Stream Pattern KPI text clipping while memoizing tier peer benchmarks, upgrades the dynamic multi-node Floating Aura background for zero-lag GPU rendering, and resolves edge-case stability and HLS relay security issues.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.4 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Dynamic Multi-Node Aura Background & GPU-Safe Compositing",
+          "items": [
+            "Upgraded the dynamic FloatingAuraBackground to pre-softened radial gradient mesh orbs (Electric Cyan, Royal Azure, Cosmic Violet, Neon Magenta, Emerald Aurora, and Central Mesh Nexus + specular top rim) with smooth 22s–32s GPU-accelerated harmonic drift and theme-tuned palettes across Dark, Grey, and Light modes.",
+            "Eliminated software compositing lag by removing heavy full-viewport CSS blur passes, automatically pausing aura animations when minimized to the System Tray, and switching cleanly to GPU-safe low-blur mode if Chromium's GPU process resets."
+          ]
+        },
+        {
+          "category": "Triage Decision Card Uniform Layout & Default Review Queue",
+          "items": [
+            "Tightened the Triage decision card container (max-w-4xl) and relocated stats (30d Hours, Active Days, Vault Media, Peak Window) into the right column alongside a clean Standing indicator when unflagged so models with and without strike records share uniform card dimensions without empty voids or overlapping elements.",
+            "Ensured navigating to Triage from TopNav, Data Grid, Visual Board, Ctrl+2, or app startup always opens Review Queue (Due + Strikes) as the default deck while retaining intentional one-shot Jump to Deck for Tier links from Board."
+          ]
+        },
+        {
+          "category": "Case File KPI Clipping Fix & Benchmark Caching",
+          "items": [
+            "Fixed text truncation and edge clipping in the Case File KPI strip (Stream Pattern / WEEKEND SURGE) by removing redundant peak-time suffixes, tightening subtext copy, and allowing clean wrapping with min-w-0.",
+            "Added buildTierPeerHoursIndex memoization in CaseFileAnalytics + ModelEditorModal so stepping through Case Files avoids rescanning 2,000+ peer activity buckets on every transition."
+          ]
+        },
+        {
+          "category": "Stability & Security Hardening",
+          "items": [
+            "Validated target playlist existence in resolveModelTierReview so deleted playlists never orphan a model onto a nonexistent tierId during strike verdict approval.",
+            "Hardened isSafeHttpOrHttpsUrl in electron/hlsRelayHelpers.ts to block localhost, loopback, private RFC1918 ranges, link-local/IMDS (169.254.*), IPv4-mapped IPv6, integer/octal/hex IP literals, and credentialed URLs inside HLS manifests."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.1.4",
+      "semver": "4.1.4",
+      "date": "2026-12-16",
+      "releaseType": "Triage Two-Column Overhaul, Case File UI Polish, Live Grid Cleanup & Watch Wall Snap/PiP",
+      "summary": "Rebuilds the Triage screen into a two-column decision card with true 16:9 Vault storyboard scrubbing (fixing image stretch distortion), adds a one-keypress Keep hotkey, de-jargonizes Case File labels with clean tab names, isolates the Grid Record toggle to top-right while replacing the footer goal line & hover playlist picker with Case File, and upgrades Watch Wall tile headers with direct Snap and unmuted PiP controls.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.3 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Triage Two-Column Decision Card & Storyboard Scrub Fix",
+          "items": [
+            "Rebuilt RapidSorterView into a two-column (5/7 split) decision card paired with a single-row Deck toolbar housing Grid (Ctrl+4) and Board (Ctrl+3) toggles.",
+            "Fixed the Vault Storyboard Scrub horizontal stretch bug by using a true unconstrained 16:9 aspect-video container in the Left Visual Column alongside Watch Live, Auto-DVR, and 30d activity micro-metrics.",
+            "Eliminated the duplicate Offline 2w+/1mo+ badge in the card header, added a Case File button, and added a Keep (K / Enter) review confirmation hotkey."
+          ]
+        },
+        {
+          "category": "Model Case File Terminology & Layout Polish",
+          "items": [
+            "Replaced synthetic Case IDs (CASE #MDL-...) and FBI roleplay jargon across headers, banners, alerts, and controls with clean WatchPulse terminology (removed all 'Intel' wording).",
+            "Renamed the 4 Case File tabs cleanly without truncation to Overview, Activity, Performance Strikes, and Media Analytics & Links.",
+            "Renamed Evidence Vault buttons to Vault, Latest Captured Evidence to Latest Snaps, Intel Tags to Tags, removed the Portrait browse button under thumbnails, and formatted live counts as 'Online · Public (X viewers)'."
+          ]
+        },
+        {
+          "category": "Live Grid & Watch Wall UI Cleanup",
+          "items": [
+            "Isolated the Live Grid tile Record toggle strictly to the top-right corner (top-2 right-2), removed the bottom Goal/room-subject line, and swapped the hover playlist dropdown for a Case File button.",
+            "Removed inline +/- strike buttons and the playlist dropdown from Watch Wall tile headers, replacing them with instant Vault Snapshot and unmuted PiP (audio ON) buttons beside Maximize and Hide."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.1.3",
+      "semver": "4.1.3",
+      "date": "2026-12-16",
+      "releaseType": "Analytical FBI-Dossier Case Files, Live DVR Burn-Rate, In-App Release Notes Viewer, Vault Hover Scrub & Stage Fix",
+      "summary": "Reimagines Model Case Files into an analytical 4-tab FBI-style dossier with computed Archetypes, 7d vs 30d momentum, Consistency Index, Tier Benchmarks, automated Intel Flags, and Case Stepper; adds live MB/min DVR burn-rate telemetry, an in-app GitHub Release Notes viewer, Vault Directory storyboard scrubbing, strict viewer-spike-only auto-chapters, permanent trash cascade Vault deletion, TopNav 3d/7d activity metrics, and Stage layout persistence fixes.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.2 — preserves all watchlist models, historical presenceHours buckets, strike ledgers, External VODs/chapters, Vault recordings, and settings.",
+      "changes": [
+        {
+          "category": "Analytical FBI-Dossier Case File UI & Intel Engine",
+          "items": [
+            "Rebuilt ModelEditorModal into a two-column FBI dossier with a Subject Classification header banner (SUBJECT // @handle, CASE #MDL-..., Tier, Online Status, Prev/Next Case Stepper, and urgent action ribbons).",
+            "Added Left Subject Portrait & Immediate Auto-Saved Field Controls rail (Classification Tier, Auto-DVR + Quality Cap, Intel Tags, Watchlisted flag, Vault footprint summary, and Open Stage / Evidence Vault quick jumps).",
+            "Created pure caseFileAnalytics intelligence helper computing Behavioral Archetypes, 7d vs 30d Momentum deltas, Schedule Consistency Index, Tier Benchmark ranks, 4-source verification status, and automated Intel Flags (Hiatus countdown, Unbacked Vault alerts).",
+            "Split right pane cleanly into 4 analytical tabs: 01 // Overview & Field Notes (with latest 4 Evidence thumbnails clickable into Vault), 02 // Surveillance & Patterns (heatmap + momentum + 4-source cross-check), 03 // Conduct & Verdict Log, and 04 // Evidence & External VOD."
+          ]
+        },
+        {
+          "category": "Live DVR Burn-Rate, Viewer-Spike Chapters & Trash Cascade Cleanup",
+          "items": [
+            "Added rolling write burn-rate indicators (MB/min per active stream and total combined MB/min) in DvrManager displayed inside TopNav Background Monitor alongside typical quality-cap burn estimates in Settings.",
+            "Limited automatic live chapter emission strictly to viewer_spike (removing goal_change and show_change auto-chapters while preserving legacy chapter compatibility).",
+            "Added safe deleteModelVaultFolder cascade removal when permanently deleting trashed models, emptying Recycling Bin, or purging expired 45-day trash on startup (stopping active DVR first and verifying normalized username isolation)."
+          ]
+        },
+        {
+          "category": "Navigation, TopNav Header Stats, In-App Updater & Vault Scrubbing",
+          "items": [
+            "Added ReleaseNotesModal opened directly from TopNav Update pill or Settings -> Updates showing changelog notes, installed vs latest version comparison, and direct installer links.",
+            "Wired StoryboardHoverOverlay onto Vault Model Directory cards using shared buildVaultScrubByUserMap helper.",
+            "Revamped TopNav header stats via computeTopNavModelMetrics to display total tracked models, newly added in last 3 days (any tier), and 7-day active percentage.",
+            "Fixed Live Stage mode sticking across tab switches by never saving 'single' as the default browse layout and consuming forceStageNonce cleanly unless Keep in Bg is enabled."
+          ]
+        }
+      ]
+    },
+    {
       "displayVersion": "v4.1.2",
       "semver": "4.1.2",
       "date": "2026-12-14",

@@ -113,13 +113,24 @@ export function resolveTierStrikeThresholds(
   };
 }
 
+export function isTopPlaylistTier(
+  tierId: string,
+  tiers: TierDefinition[]
+): boolean {
+  if (!tierId || tierId === 'inbox' || tiers.length === 0) return false;
+  const sorted = [...tiers].sort((a, b) => a.order - b.order);
+  return sorted[0]?.id === tierId;
+}
+
 export function clampStrikeScore(
   score: unknown,
-  thresholdsOrMax: number | TierStrikeThresholds = STRIKE_THRESHOLD
+  thresholdsOrMax: number | TierStrikeThresholds = STRIKE_THRESHOLD,
+  positiveUncapped = false
 ): number {
   if (typeof score !== 'number' || !Number.isFinite(score)) return 0;
-  const maxPos =
-    typeof thresholdsOrMax === 'number'
+  const maxPos = positiveUncapped
+    ? 9999
+    : typeof thresholdsOrMax === 'number'
       ? Math.max(1, Math.round(thresholdsOrMax))
       : thresholdsOrMax.promoThreshold;
   const maxNeg =
@@ -195,8 +206,9 @@ export function computePendingReviewForScore(
   settings?: Partial<Pick<AppSettings, 'defaultPromoThreshold' | 'defaultDemoThreshold'>>
 ): PendingTierReview | undefined {
   const thresholds = resolveTierStrikeThresholds(tierId, tiers, inboxConfig, settings);
-  const clamped = clampStrikeScore(score, thresholds);
-  if (clamped >= thresholds.promoThreshold) {
+  const topPlaylist = isTopPlaylistTier(tierId, tiers);
+  const clamped = clampStrikeScore(score, thresholds, topPlaylist);
+  if (clamped >= thresholds.promoThreshold && !topPlaylist) {
     const target = getAdjacentTierTarget(tierId, 'promotion', tiers, inboxConfig);
     if (!target) return undefined;
     if (
@@ -263,8 +275,9 @@ export function applyModelStrike(
 ): ModelRecord {
   const nowIso = params.nowIso ?? new Date().toISOString();
   const thresholds = resolveTierStrikeThresholds(model.tierId, tiers, inboxConfig, settings);
-  const prevScore = clampStrikeScore(model.strikeScore ?? 0, thresholds);
-  const nextScore = clampStrikeScore(prevScore + params.delta, thresholds);
+  const topPlaylist = isTopPlaylistTier(model.tierId, tiers);
+  const prevScore = clampStrikeScore(model.strikeScore ?? 0, thresholds, topPlaylist);
+  const nextScore = clampStrikeScore(prevScore + params.delta, thresholds, topPlaylist);
   const cleanReason =
     params.reason?.trim() ||
     (params.delta > 0 ? 'Positive Strike' : 'Negative Strike');
@@ -329,13 +342,14 @@ export function removeModelStrikeEntry(
   }
 
   const thresholds = resolveTierStrikeThresholds(model.tierId, tiers, inboxConfig, settings);
+  const topPlaylist = isTopPlaylistTier(model.tierId, tiers);
   let runningScore =
     lastVerdictIdx >= 0
-      ? clampStrikeScore(history[lastVerdictIdx].resultingScore ?? 0, thresholds)
+      ? clampStrikeScore(history[lastVerdictIdx].resultingScore ?? 0, thresholds, topPlaylist)
       : 0;
 
   for (let i = lastVerdictIdx + 1; i < history.length; i += 1) {
-    runningScore = clampStrikeScore(runningScore + history[i].delta, thresholds);
+    runningScore = clampStrikeScore(runningScore + history[i].delta, thresholds, topPlaylist);
     history[i] = { ...history[i], resultingScore: runningScore };
   }
 
@@ -470,8 +484,9 @@ export function rebalanceModelsForStrikeThresholds(
   const nowIso = new Date().toISOString();
   return models.map((m) => {
     const thresholds = resolveTierStrikeThresholds(m.tierId, tiers, inboxConfig, settings);
+    const topPlaylist = isTopPlaylistTier(m.tierId, tiers);
     const prevScore = m.strikeScore ?? 0;
-    const clampedScore = clampStrikeScore(prevScore, thresholds);
+    const clampedScore = clampStrikeScore(prevScore, thresholds, topPlaylist);
     const nextPending = computePendingReviewForScore(
       m.tierId,
       clampedScore,

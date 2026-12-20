@@ -9,6 +9,7 @@ import { ReleaseNotesModal } from './components/modals/ReleaseNotesModal';
 import { ScheduleMatrixModal } from './components/modals/ScheduleMatrixModal';
 import { SettingsModal, SettingsTab } from './components/modals/SettingsModal';
 import { TierManagerModal } from './components/modals/TierManagerModal';
+import { WelcomeTourModal } from './components/modals/WelcomeTourModal';
 import { FloatingAuraBackground } from './components/common/FloatingAuraBackground';
 import { TopNav } from './components/TopNav';
 import { DataGridView } from './components/views/DataGridView';
@@ -55,6 +56,7 @@ const StudioShell: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
+  const [welcomeTourOpen, setWelcomeTourOpen] = useState(false);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
   const [activeLiveModelId, setActiveLiveModelId] = useState<string | null>(null);
   const [backgroundStageEnabled, setBackgroundStageEnabled] = useState(false);
@@ -64,6 +66,17 @@ const StudioShell: React.FC = () => {
     null
   );
   const [pendingDeleteModels, setPendingDeleteModels] = useState<ModelRecord[]>([]);
+
+  const showWelcomeTour =
+    welcomeTourOpen ||
+    (isLoaded && data.settings.hasCompletedOnboarding !== true);
+
+  const completeOnboarding = () => {
+    setWelcomeTourOpen(false);
+    if (data.settings.hasCompletedOnboarding !== true) {
+      updateSettings({ hasCompletedOnboarding: true });
+    }
+  };
 
   useEffect(() => {
     if (activeView !== 'live' && returnViewFromLive) {
@@ -149,55 +162,6 @@ const StudioShell: React.FC = () => {
     }
     setPendingDeleteModels(targets);
   };
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      const key = e.key.toLowerCase();
-      if (key === 'h' || key === '0') {
-        e.preventDefault();
-        setReturnViewFromLive(null);
-        setActiveView('home');
-      } else if (key === '1') {
-        e.preventDefault();
-        setReturnViewFromLive(null);
-        setActiveView('live');
-      } else if (key === '2') {
-        e.preventDefault();
-        openTriageDefault();
-      } else if (key === '3') {
-        e.preventDefault();
-        setReturnViewFromLive(null);
-        setActiveView('kanban');
-      } else if (key === '4') {
-        e.preventDefault();
-        setReturnViewFromLive(null);
-        setActiveView('grid');
-      } else if (key === '5') {
-        e.preventDefault();
-        setReturnViewFromLive(null);
-        setVaultModelFilter(null);
-        setActiveView('vault');
-      } else if (!hasOpenModal && key === 'i') {
-        e.preventDefault();
-        setImportOpen(true);
-      } else if (!hasOpenModal && key === 'e') {
-        e.preventDefault();
-        setExportOpen(true);
-      } else if (!hasOpenModal && key === 't') {
-        e.preventDefault();
-        setTierManagerOpen(true);
-      } else if (!hasOpenModal && key === 'm') {
-        e.preventDefault();
-        setScheduleMatrixOpen((prev) => !prev);
-      } else if (hasOpenModal && key === 'm' && scheduleMatrixOpen) {
-        e.preventDefault();
-        setScheduleMatrixOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasOpenModal, scheduleMatrixOpen]);
 
   if (!isLoaded) {
     return (
@@ -387,6 +351,30 @@ const StudioShell: React.FC = () => {
           setSettingsOpen(false);
           setReleaseNotesOpen(true);
         }}
+        onReplayTour={() => {
+          setSettingsOpen(false);
+          setWelcomeTourOpen(true);
+        }}
+      />
+      <WelcomeTourModal
+        open={showWelcomeTour}
+        activeView={activeView}
+        isImportModalOpen={importOpen}
+        onNavigateView={(nextView) => {
+          if (nextView === 'sorter') {
+            openTriageDefault();
+          } else {
+            setReturnViewFromLive(null);
+            setActiveView(nextView);
+          }
+        }}
+        onOpenImport={() => setImportOpen(true)}
+        onOpenSettingsTab={(nextTab) => {
+          setSettingsTab(nextTab);
+          setSettingsOpen(true);
+        }}
+        onCloseSettings={() => setSettingsOpen(false)}
+        onComplete={completeOnboarding}
       />
       <ReleaseNotesModal
         open={releaseNotesOpen}

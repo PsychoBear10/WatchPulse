@@ -117,6 +117,19 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
     });
   }, [data.models, data.tiers, selectedTierId, consistencyMode, now]);
 
+  const autoDvrModelIds = useMemo(() => {
+    const tierAutoDvrMap = new Map<string, boolean>(
+      data.tiers.map((t) => [t.id, Boolean(t.autoDvr)])
+    );
+    const set = new Set<string>();
+    for (const m of data.models) {
+      if (m.autoDvr || tierAutoDvrMap.get(m.tierId)) {
+        set.add(m.id);
+      }
+    }
+    return set;
+  }, [data.models, data.tiers]);
+
   // Default selected cell to current local day & hour on open / filter change
   useEffect(() => {
     if (!open) return;
@@ -127,7 +140,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
     });
   }, [open, selectedTierId]);
 
-  // Keyboard navigation: Escape to close, Arrows to navigate cells, P for peak, T for today/now
+  // Escape to close
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -135,50 +148,11 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
         e.preventDefault();
         e.stopPropagation();
         onClose();
-        return;
-      }
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
-        return;
-      }
-      if (e.key.toLowerCase() === 'p') {
-        e.preventDefault();
-        if (matrixResult.peakWindow) {
-          setSelectedCellCoord({
-            dayIndex: matrixResult.peakWindow.dayIndex,
-            hour: matrixResult.peakWindow.startHour,
-          });
-        }
-      } else if (e.key.toLowerCase() === 't' || e.key.toLowerCase() === 'n') {
-        e.preventDefault();
-        const curDay = (now.getDay() + 6) % 7;
-        setSelectedCellCoord({
-          dayIndex: curDay,
-          hour: now.getHours(),
-        });
-      } else if (e.key.startsWith('Arrow')) {
-        e.preventDefault();
-        setSelectedCellCoord((prev) => {
-          const curDay = prev ? prev.dayIndex : 0;
-          const curH = prev ? prev.hour : 12;
-          let nextDay = curDay;
-          let nextH = curH;
-
-          if (e.key === 'ArrowUp') {
-            nextDay = (curDay + 6) % 7;
-          } else if (e.key === 'ArrowDown') {
-            nextDay = (curDay + 1) % 7;
-          } else if (e.key === 'ArrowLeft') {
-            nextH = (curH + 23) % 24;
-          } else if (e.key === 'ArrowRight') {
-            nextH = (curH + 1) % 24;
-          }
-          return { dayIndex: nextDay, hour: nextH };
-        });
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, onClose, matrixResult.peakWindow, now]);
+  }, [open, onClose]);
 
   // Reset active inspector search when switching cells so small cells cannot hide an active query
   useEffect(() => {
@@ -306,7 +280,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
             <button
               type="button"
               onClick={handleJumpToPeak}
-              title="Jump to Peak Streaming Window (Shortcut: P)"
+              title="Jump to Peak Streaming Window"
               className="hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill text-xs font-semibold text-amber-300 hover:text-white border-amber-500/30 hover:border-amber-400/60 bg-amber-500/10 hover:bg-amber-500/20 transition-all active:scale-95"
             >
               <Flame className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
@@ -316,7 +290,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
             <button
               type="button"
               onClick={handleJumpToNow}
-              title="Jump to Current Hour / Today (Shortcut: T)"
+              title="Jump to Current Hour / Today"
               className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full liquid-pill text-xs font-semibold text-emerald-300 hover:text-white border-emerald-500/30 hover:border-emerald-400/60 bg-emerald-500/10 hover:bg-emerald-500/20 transition-all active:scale-95"
             >
               <Radio className="w-3 h-3 text-emerald-400" />
@@ -334,7 +308,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              title="Close (Esc)"
+              title="Close"
               className="w-8 h-8 rounded-full liquid-pill flex items-center justify-center text-slate-400 hover:text-white transition-colors"
             >
               <X className="w-4 h-4" />
@@ -363,9 +337,6 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                 ~{matrixResult.peakWindow.avgConcurrent} avg / wk ({matrixResult.peakWindow.modelCount} pool • {matrixResult.peakWindow.totalHours}h)
               </div>
             </div>
-            <span className="text-[10px] text-slate-500 group-hover:text-slate-300 transition-colors font-mono hidden sm:inline">
-              [P]
-            </span>
           </div>
 
           {/* KPI 2: Live Right Now */}
@@ -388,9 +359,6 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                 {curHour}:00 slot • {matrixResult.upcoming2Hours.expectedModelCount} more in next 2h
               </div>
             </div>
-            <span className="text-[10px] text-slate-500 group-hover:text-slate-300 transition-colors font-mono hidden sm:inline">
-              [T]
-            </span>
           </div>
 
           {/* KPI 3: Most Active Day */}
@@ -764,6 +732,10 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                           }
                         }
 
+                        const dvrActiveCount = cell.models.filter((em) =>
+                          autoDvrModelIds.has(em.id)
+                        ).length;
+
                         return (
                           <button
                             key={cell.hour}
@@ -776,8 +748,12 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                             }
                             title={`${cell.dayName} ${cell.timeWindowLabel} (${formatHour12(
                               cell.hour
-                            )}): ~${cell.avgConcurrent} avg/wk · ${cell.activeModelCount} ${consistencyMode === 'consistent' ? 'consistent' : 'active'} (${cell.totalPoolCount} in 30d pool, ${cell.totalHours}h)`}
+                            )}): ~${cell.avgConcurrent} avg/wk · ${cell.activeModelCount} ${consistencyMode === 'consistent' ? 'consistent' : 'active'} (${cell.totalPoolCount} in 30d pool, ${cell.totalHours}h)${dvrActiveCount > 0 ? ` • ${dvrActiveCount} Auto-DVR` : ''}`}
                             className={`h-9 sm:h-10 rounded-lg border flex items-center justify-center font-mono text-[11px] overflow-hidden min-w-0 transition-all relative group cursor-pointer ${bgStyle} ${
+                              dvrActiveCount > 0
+                                ? '!border-rose-500 shadow-[inset_0_0_0_1px_rgba(244,63,94,0.45)]'
+                                : ''
+                            } ${
                               isSelected
                                 ? 'ring-2 ring-white ring-offset-2 ring-offset-[#0B0D14] scale-105 z-20 shadow-xl'
                                 : 'hover:scale-105 hover:z-10'
@@ -810,7 +786,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                 })}
               </div>
 
-              {/* Heatmap Legend & Keyboard Helper */}
+              {/* Heatmap Legend */}
               <div className="pt-3 mt-2 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
                 <div className="flex items-center gap-2">
                   <span className="text-[11px] font-medium text-slate-400">Heatmap Intensity:</span>
@@ -846,13 +822,9 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                   )}
                 </div>
 
-                <div className="hidden sm:flex items-center gap-3 text-[11px] text-slate-500">
-                  <span>
-                    Use <span className="kbd-cap">↑</span> <span className="kbd-cap">↓</span> <span className="kbd-cap">←</span> <span className="kbd-cap">→</span> arrows to navigate cells
-                  </span>
-                  <span>•</span>
-                  <span><span className="kbd-cap">P</span> Peak</span>
-                  <span><span className="kbd-cap">T</span> Now</span>
+                <div className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                  <span className="w-4 h-4 rounded bg-white/[0.04] border-2 border-rose-500 shadow-[inset_0_0_0_1px_rgba(244,63,94,0.35)]" />
+                  <span>Auto-DVR Active</span>
                 </div>
               </div>
             </div>
@@ -944,6 +916,14 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                                 <span className="text-xs font-bold text-white truncate max-w-[130px]">
                                   {item.displayName}
                                 </span>
+                                {autoDvrModelIds.has(item.id) && (
+                                  <span
+                                    title="Auto-DVR Active"
+                                    className="px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/40 text-[9px] font-bold tracking-wide"
+                                  >
+                                    DVR
+                                  </span>
+                                )}
                                 {isLive ? (
                                   <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/25 text-emerald-300 border border-emerald-500/40 text-[9px] font-black flex items-center gap-1">
                                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />

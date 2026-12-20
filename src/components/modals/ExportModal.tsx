@@ -325,7 +325,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
         {tab === 'json' && (
           <div className="space-y-3">
             <p className="text-xs text-slate-400">
-              Full structured JSON containing your custom tiers, hotkeys, Inbox config,
+              Full structured JSON containing your custom tiers, Inbox config,
               and enriched models (can also be restored from Settings).
             </p>
             <pre className="h-72 overflow-auto p-4 rounded-xl bg-[#0A0C12] border border-white/[0.08] text-[11px] font-mono text-slate-300">

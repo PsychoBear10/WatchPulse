@@ -145,12 +145,14 @@ export class DvrManager {
   async setPaused(paused: boolean): Promise<boolean> {
     this.pausedManually = paused;
     if (paused) {
+      diagLog.info('dvr', 'Auto-DVR paused manually');
       for (const session of this.sessions.values()) {
         if (!session.isManual) {
           void this.stopRecording(session.username, false);
         }
       }
     } else {
+      diagLog.info('dvr', 'Auto-DVR resumed');
       this.pausedByGuardrail = undefined;
       void this.evaluateAutoDvr();
     }
@@ -379,6 +381,10 @@ export class DvrManager {
         const minFreeBytes = dvrCfg.minFreeDiskSpaceGb * GIGABYTE;
         if (stats.freeDiskBytes > 0 && stats.freeDiskBytes < minFreeBytes) {
           this.pausedByGuardrail = `Paused: Free disk space dropped below ${dvrCfg.minFreeDiskSpaceGb} GB safety floor.`;
+          diagLog.warn('dvr', 'Auto-DVR paused by low free disk space guardrail', {
+            freeDiskGb: Number((stats.freeDiskBytes / GIGABYTE).toFixed(2)),
+            minFreeDiskSpaceGb: dvrCfg.minFreeDiskSpaceGb,
+          });
           for (const session of this.sessions.values()) {
             void this.stopRecording(session.username, false);
           }
@@ -393,12 +399,20 @@ export class DvrManager {
               const freed = await pruneOldestUnstarredRecordings(vaultRoot, 2 * GIGABYTE);
               if (freed === 0) {
                 this.pausedByGuardrail = `Paused: Vault reached ${dvrCfg.maxVaultSizeGb} GB cap (starred items preserved).`;
+                diagLog.warn('dvr', 'Auto-DVR paused by Vault cap guardrail', {
+                  maxVaultSizeGb: dvrCfg.maxVaultSizeGb,
+                  policy: 'prune_oldest',
+                });
                 for (const s of this.sessions.values()) {
                   if (!s.isManual) void this.stopRecording(s.username, false);
                 }
               }
             } else {
               this.pausedByGuardrail = `Paused: Vault size reached ${dvrCfg.maxVaultSizeGb} GB cap.`;
+              diagLog.warn('dvr', 'Auto-DVR paused by Vault cap guardrail', {
+                maxVaultSizeGb: dvrCfg.maxVaultSizeGb,
+                policy: dvrCfg.diskCapPolicy,
+              });
               for (const s of this.sessions.values()) {
                 if (!s.isManual) void this.stopRecording(s.username, false);
               }
@@ -617,6 +631,11 @@ export class DvrManager {
             untilMs: Date.now() + delayMs,
           });
         }
+        diagLog.warn('dvr', 'Stream resolve failed for recording', {
+          username,
+          isManual,
+          error: resolved.error || 'no HLS URL',
+        });
         return { ok: false, error: resolved.error || 'Model is not streaming live HLS.' };
       }
 
@@ -807,6 +826,13 @@ export class DvrManager {
     session.status = 'finalizing';
     session.stopRequested = true;
     session.discardOnStop = discard;
+    diagLog.info('dvr', 'Recording stop requested', {
+      username: uname,
+      discard,
+      durationSec: Math.max(0, Math.round((Date.now() - session.startedAtMs) / 1000)),
+      bytesWritten: session.bytesWritten,
+      isManual: session.isManual,
+    });
     await this.emitStatus();
 
     session.stopPromise = new Promise<void>((resolve) => {
@@ -1037,6 +1063,11 @@ export class DvrManager {
 
     if (effectiveDur < minDur) {
       await fs.unlink(stagingTsPath).catch(() => {});
+      diagLog.info('dvr', 'Discarded brief recording under min duration threshold', {
+        username,
+        durationSec: Math.round(effectiveDur),
+        minDurSec: minDur,
+      });
       this.onRecordingFinished({
         username,
         discardedReason: `Discarded brief ${Math.round(effectiveDur)}s capture (< ${minDur}s guardrail).`,

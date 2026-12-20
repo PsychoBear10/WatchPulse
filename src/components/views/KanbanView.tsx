@@ -18,9 +18,11 @@ import {
   createModelReviewStatusHelper,
 } from '../../utils/review';
 import { usePersistedState } from '../../utils/viewState';
+import { collectTagCounts, matchesModelQuery, modelHasTag } from '../../utils/tagSearch';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
 import { ModelAvatar } from '../common/ModelAvatar';
+import { TagFilterDropdown } from '../common/TagFilterDropdown';
 
 interface KanbanViewProps {
   onEditModel: (model: ModelRecord) => void;
@@ -63,29 +65,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
   const [cbFilter, setCbFilter] = usePersistedState<'all' | 'added' | 'pending'>('kanban.cbFilter', 'all');
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const isInput =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable);
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-      } else if (e.key === '/' && !isInput) {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  const tagStats = useMemo(() => collectTagCounts(data.models), [data.models]);
 
   const KANBAN_PAGE_SIZE = 50;
   const [columnLimits, setColumnLimits] = useState<Record<string, number>>({});
@@ -178,15 +158,11 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
   }, [data.inbox, data.tiers]);
 
   const filteredModels = useMemo(() => {
-    const q = search.trim().toLowerCase();
     return data.models.filter((m) => {
       if (cbFilter === 'added' && !m.cbexplorerAdded) return false;
       if (cbFilter === 'pending' && m.cbexplorerAdded) return false;
-      if (tagFilter !== 'all' && !m.tags.includes(tagFilter)) return false;
-      if (q) {
-        const hay = `${m.username} ${m.displayName} ${m.notes} ${m.tags.join(' ')}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+      if (!modelHasTag(m, tagFilter)) return false;
+      if (!matchesModelQuery(m, search)) return false;
       return true;
     });
   }, [cbFilter, data.models, search, tagFilter]);
@@ -298,7 +274,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
             <button
               type="button"
               onClick={onOpenTriageDeck}
-              title="Switch to Triage Deck (Ctrl+2)"
+              title="Switch to Triage Deck"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/35 transition-colors active:scale-95"
             >
               <Zap className="w-3.5 h-3.5 text-indigo-300" />
@@ -309,7 +285,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
             <button
               type="button"
               onClick={onOpenDataGrid}
-              title="Open Data Grid table for bulk editing (Ctrl+4)"
+              title="Open Data Grid table for bulk editing"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.05] hover:bg-white/[0.1] text-slate-200 border border-white/10 transition-colors active:scale-95"
             >
               <Table2 className="w-3.5 h-3.5 text-indigo-300" />
@@ -323,7 +299,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search models, tags, notes... (Ctrl+F or /)"
+              placeholder="Search models, #tags, notes..."
               className="studio-input text-xs pl-8 pr-16 py-1.5 rounded-xl border border-white/10 bg-black/20 focus:bg-black/40 focus:border-indigo-400/60 focus:ring-1 focus:ring-indigo-400/40 w-full transition-all"
             />
             <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
@@ -352,18 +328,12 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
             </span>
           )}
 
-          <select
+          <TagFilterDropdown
             value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value)}
-            className="bg-black/20 border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-400"
-          >
-            <option value="all">All Tags</option>
-            {allKnownTags.map((tag) => (
-              <option key={tag} value={tag}>
-                #{tag}
-              </option>
-            ))}
-          </select>
+            onChange={setTagFilter}
+            tagStats={tagStats}
+            className="w-44"
+          />
 
           <select
             value={cbFilter}
@@ -465,14 +435,6 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {data.settings.showKeyboardHints && col.hotkey && (
-                      <kbd
-                        title={`Deck hotkey: ${col.hotkey}`}
-                        className="kbd-cap text-[10px]"
-                      >
-                        {col.hotkey}
-                      </kbd>
-                    )}
                     {totalInCol > 0 && (
                       <button
                         type="button"
@@ -636,19 +598,39 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                           </div>
 
                           {/* Tags */}
-                          {model.tags.length > 0 && (
+                          {(model.tags.length > 0 ||
+                            (model.liveTags && model.liveTags.length > 0)) && (
                             <div className="flex flex-wrap gap-1">
                               {model.tags.slice(0, 4).map((tag) => (
                                 <span
-                                  key={tag}
+                                  key={`m_${tag}`}
                                   className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-indigo-500/12 text-indigo-200 border border-indigo-500/20"
                                 >
                                   #{tag}
                                 </span>
                               ))}
-                              {model.tags.length > 4 && (
+                              {(model.liveTags ?? [])
+                                .filter((lt) => !model.tags.includes(lt))
+                                .slice(0, Math.max(0, 4 - model.tags.length))
+                                .map((lt) => (
+                                  <span
+                                    key={`l_${lt}`}
+                                    title="Auto-synced from Chaturbate room"
+                                    className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-cyan-500/10 text-cyan-200 border border-cyan-400/25"
+                                  >
+                                    #{lt}
+                                  </span>
+                                ))}
+                              {model.tags.length +
+                                (model.liveTags ?? []).filter((lt) => !model.tags.includes(lt))
+                                  .length >
+                                4 && (
                                 <span className="text-[10px] text-slate-500">
-                                  +{model.tags.length - 4}
+                                  +
+                                  {model.tags.length +
+                                    (model.liveTags ?? []).filter((lt) => !model.tags.includes(lt))
+                                      .length -
+                                    4}
                                 </span>
                               )}
                             </div>

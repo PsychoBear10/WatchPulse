@@ -163,27 +163,23 @@ export const TopNav: React.FC<TopNavProps> = ({
     id: ActiveView;
     label: string;
     icon: React.ReactNode;
-    shortcut: string;
     badge?: number;
   }> = [
     {
       id: 'live',
       label: 'Live',
       icon: <Radio className="w-3.5 h-3.5" />,
-      shortcut: 'Ctrl+1',
       badge: liveCount > 0 ? liveCount : undefined,
     },
     {
       id: 'sorter',
       label: 'Triage',
       icon: <Zap className="w-3.5 h-3.5" />,
-      shortcut: 'Ctrl+2',
     },
     {
       id: 'vault',
       label: 'Vault',
       icon: <Film className="w-3.5 h-3.5" />,
-      shortcut: 'Ctrl+5',
     },
   ];
 
@@ -204,7 +200,7 @@ export const TopNav: React.FC<TopNavProps> = ({
         <button
           type="button"
           onClick={() => onChangeView('home')}
-          title="Home — Model Case Files (Ctrl+H)"
+          title="Home — Model Case Files"
           className={`flex items-center gap-2.5 text-left rounded-xl px-2 py-1 -mx-2 -my-1 transition-all cursor-pointer ${
             activeView === 'home'
               ? 'bg-indigo-500/15 ring-1 ring-indigo-400/35 shadow-sm'
@@ -255,7 +251,10 @@ export const TopNav: React.FC<TopNavProps> = ({
           </button>
         )}
 
-        <nav className="flex items-center p-1 rounded-2xl liquid-segmented">
+        <nav
+          data-tour="topnav-nav-bar"
+          className="flex items-center p-1 rounded-2xl liquid-segmented"
+        >
           {navItems.map((item) => {
             const active =
               activeView === item.id ||
@@ -265,7 +264,7 @@ export const TopNav: React.FC<TopNavProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => onChangeView(item.id)}
-                title={`${item.label} (${item.shortcut})`}
+                title={item.label}
                 className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium transition-all active:scale-[0.98] ${
                   active
                     ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-500/40 shadow-[0_2px_12px_rgba(99,102,241,0.25)]'
@@ -624,7 +623,8 @@ export const TopNav: React.FC<TopNavProps> = ({
         <button
           type="button"
           onClick={onOpenSettings}
-          title="Workspace Settings & Shortcuts"
+          title="Workspace Settings"
+          data-tour="topnav-settings"
           className="p-2 rounded-xl text-slate-400 hover:text-white liquid-pill transition-all active:scale-[0.98]"
         >
           <Settings className="w-4 h-4" />

@@ -97,10 +97,14 @@ export function sanitizeClientSettings(
       typeof settingsRaw.triageDefaultMigrated === 'boolean'
         ? settingsRaw.triageDefaultMigrated
         : false,
-    showKeyboardHints:
-      typeof settingsRaw.showKeyboardHints === 'boolean'
-        ? settingsRaw.showKeyboardHints
-        : fallbackSettings.showKeyboardHints,
+    hasCompletedOnboarding:
+      typeof settingsRaw.hasCompletedOnboarding === 'boolean'
+        ? settingsRaw.hasCompletedOnboarding
+        : fallbackSettings.hasCompletedOnboarding ?? false,
+    trayDaemonDefaultsMigrated:
+      typeof settingsRaw.trayDaemonDefaultsMigrated === 'boolean'
+        ? settingsRaw.trayDaemonDefaultsMigrated
+        : false,
     defaultReviewCadenceDays:
       typeof settingsRaw.defaultReviewCadenceDays === 'number' &&
       Number.isFinite(settingsRaw.defaultReviewCadenceDays) &&
@@ -141,10 +145,6 @@ export function sanitizeClientSettings(
       typeof settingsRaw.autoCheckUpdates === 'boolean'
         ? settingsRaw.autoCheckUpdates
         : fallbackSettings.autoCheckUpdates ?? true,
-    telemetryEnabled:
-      typeof settingsRaw.telemetryEnabled === 'boolean'
-        ? settingsRaw.telemetryEnabled
-        : fallbackSettings.telemetryEnabled ?? true,
     urlTemplates: {
       cbhours: sanitizeHttpTemplate(templatesRaw.cbhours, DEFAULT_URL_TEMPLATES.cbhours),
       cbexplorer: sanitizeHttpTemplate(templatesRaw.cbexplorer, DEFAULT_URL_TEMPLATES.cbexplorer),
@@ -207,6 +207,15 @@ export function sanitizeClientSettings(
     tray: (() => {
       const trayRaw = isRecord(settingsRaw.tray) ? settingsRaw.tray : {};
       const fb = fallbackSettings.tray ?? DEFAULT_TRAY_SETTINGS;
+      const trayMigrated = settingsRaw.trayDaemonDefaultsMigrated === true;
+      if (!trayMigrated) {
+        return {
+          minimizeToTray: true,
+          closeToTray: true,
+          launchOnStartup: true,
+          startMinimizedInTray: true,
+        };
+      }
       return {
         minimizeToTray:
           typeof trayRaw.minimizeToTray === 'boolean'
@@ -385,7 +394,8 @@ function sanitizeClientModel(
   m: Record<string, unknown>,
   idx: number,
   validTierIds: Set<string>,
-  now: string
+  now: string,
+  topTierId?: string
 ): ModelRecord {
   const tierId =
     typeof m.tierId === 'string' && validTierIds.has(m.tierId) ? m.tierId : 'inbox';
@@ -395,6 +405,16 @@ function sanitizeClientModel(
         .map((t) => t.trim())
         .filter(Boolean)
     : [];
+  const liveTags = Array.isArray(m.liveTags)
+    ? Array.from(
+        new Set(
+          m.liveTags
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => t.trim().toLowerCase().replace(/^#+/, ''))
+            .filter(Boolean)
+        )
+      ).slice(0, 25)
+    : undefined;
   const customLinks = Array.isArray(m.customLinks)
     ? m.customLinks
         .filter(isRecord)
@@ -493,7 +513,12 @@ function sanitizeClientModel(
     typeof m.username === 'string'
       ? sanitizeUsername(m.username) || m.username.trim()
       : '';
-  const strikeScore = clampStrikeScore(m.strikeScore, MAX_STRIKE_THRESHOLD);
+  const isTopTier = Boolean(topTierId && tierId === topTierId);
+  const strikeMaxPos = isTopTier ? 9999 : MAX_STRIKE_THRESHOLD;
+  const strikeScore = clampStrikeScore(m.strikeScore, {
+    promoThreshold: strikeMaxPos,
+    demoThreshold: MAX_STRIKE_THRESHOLD,
+  });
   const strikeHistory: ModelStrikeEntry[] | undefined = Array.isArray(m.strikeHistory)
     ? m.strikeHistory
         .filter(isRecord)
@@ -534,7 +559,12 @@ function sanitizeClientModel(
               ? { verdictSummary: e.verdictSummary.trim().slice(0, 160) }
               : {}),
             ...(typeof e.resultingScore === 'number' && Number.isFinite(e.resultingScore)
-              ? { resultingScore: clampStrikeScore(e.resultingScore, MAX_STRIKE_THRESHOLD) }
+              ? {
+                  resultingScore: clampStrikeScore(e.resultingScore, {
+                    promoThreshold: strikeMaxPos,
+                    demoThreshold: MAX_STRIKE_THRESHOLD,
+                  }),
+                }
               : {}),
           };
         })
@@ -580,6 +610,7 @@ function sanitizeClientModel(
     thumbnail: typeof m.thumbnail === 'string' ? m.thumbnail : '',
     notes: typeof m.notes === 'string' ? m.notes : '',
     tags,
+    ...(liveTags && liveTags.length > 0 ? { liveTags } : {}),
     customLinks,
     createdAt: isValidIsoTimestamp(m.createdAt) ? m.createdAt : now,
     updatedAt: isValidIsoTimestamp(m.updatedAt) ? m.updatedAt : now,
@@ -716,6 +747,7 @@ export function sanitizeClientAppData(raw: unknown): AppData {
 
   const validTierIds = new Set(tiers.map((t) => t.id));
   validTierIds.add('inbox');
+  const topTierId = tiers[0]?.id;
 
   const now = new Date().toISOString();
   const seenModelIds = new Set<string>();
@@ -723,7 +755,7 @@ export function sanitizeClientAppData(raw: unknown): AppData {
   const models: ModelRecord[] = [];
   if (Array.isArray(raw.models)) {
     raw.models.filter(isRecord).forEach((m, idx) => {
-      const s = sanitizeClientModel(m, idx, validTierIds, now);
+      const s = sanitizeClientModel(m, idx, validTierIds, now, topTierId);
       if (!s.username) return;
       const uKey = s.username.toLowerCase();
       if (seenUsernames.has(uKey)) return;
@@ -751,6 +783,7 @@ export function sanitizeClientAppData(raw: unknown): AppData {
     ...rawSettings,
     deckSourceFilter: deckSourceValid ? normalizedDeckSource : '__due__',
     triageDefaultMigrated: true,
+    trayDaemonDefaultsMigrated: true,
     snapshots: rawSettings.snapshots
       ? {
           ...rawSettings.snapshots,
@@ -766,7 +799,7 @@ export function sanitizeClientAppData(raw: unknown): AppData {
   const trashedModels: ModelRecord[] = [];
   if (Array.isArray(raw.trashedModels)) {
     raw.trashedModels.filter(isRecord).forEach((m, idx) => {
-      const s = sanitizeClientModel(m, idx, validTierIds, now);
+      const s = sanitizeClientModel(m, idx, validTierIds, now, topTierId);
       if (!s.username) return;
       const uKey = s.username.toLowerCase();
       if (seenUsernames.has(uKey)) return;

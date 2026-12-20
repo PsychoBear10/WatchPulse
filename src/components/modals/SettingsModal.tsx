@@ -8,11 +8,11 @@ import {
   CheckCircle2,
   CircleDot,
   Download,
+  ExternalLink,
   FileText,
   Film,
   FolderOpen,
   HardDrive,
-  Keyboard,
   Link2,
   Minus,
   Moon,
@@ -65,6 +65,7 @@ interface SettingsModalProps {
   onClose: () => void;
   initialTab?: SettingsTab;
   onOpenReleaseNotes?: () => void;
+  onReplayTour?: () => void;
 }
 
 const DraftNumberInput: React.FC<{
@@ -233,6 +234,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   initialTab = 'general',
   onOpenReleaseNotes,
+  onReplayTour,
 }) => {
   const {
     data,
@@ -354,7 +356,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     (LiveFetchResult & { parsedCount?: number; testedUrl?: string }) | null
   >(null);
 
-  const [isRecordingHotkey, setIsRecordingHotkey] = useState(false);
   const [scannedFfmpeg, setScannedFfmpeg] = useState<FfmpegStatus | null>(null);
   const effectiveFfmpeg = scannedFfmpeg ?? dvrStatus?.ffmpeg;
 
@@ -422,7 +423,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       subtitle={`WatchPulse v${appInfo?.version ?? '4.0.8'}`}
       maxWidthClass="max-w-4xl"
       heightClass="h-[84vh] min-h-[580px] max-h-[820px]"
-      disableEscapeClose={tab === 'playlists' && isRecordingHotkey}
       footer={
         <button
           type="button"
@@ -436,7 +436,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <div className="space-y-5">
         {/* Merged 4-Tab Settings Bar */}
         <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-black/40 border border-white/[0.08] w-fit">
-          {tabButton('general', 'General & Tray', <Sliders className="w-3.5 h-3.5" />)}
+          {tabButton('general', 'General', <Sliders className="w-3.5 h-3.5" />)}
           {tabButton('playlists', 'Playlists, Strikes & Review', <SlidersHorizontal className="w-3.5 h-3.5" />)}
           {tabButton('live', 'Live, DVR & Snapshots', <Radio className="w-3.5 h-3.5" />)}
           {tabButton('advanced', 'Advanced', <Wrench className="w-3.5 h-3.5" />)}
@@ -446,7 +446,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="space-y-6">
             <TierPlaylistManagerPanel
               active={open && tab === 'playlists'}
-              onRecordingChange={setIsRecordingHotkey}
             />
 
             {/* Dynamic Per-Playlist Strike Thresholds & Global Review Cadence */}
@@ -950,7 +949,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
 
-        {/* Tab 1: General & Shortcuts */}
+        {/* Tab 1: General */}
         {tab === 'general' && (
           <div className="space-y-5">
             {/* Appearance & Theme (Dark, Grey, Light) */}
@@ -1017,21 +1016,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                Workflow Preferences
-              </h3>
-
-              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
-                <span>Show keyboard hotkey badges across buttons and columns</span>
-                <input
-                  type="checkbox"
-                  checked={data.settings.showKeyboardHints}
-                  onChange={(e) =>
-                    updateSettings({ showKeyboardHints: e.target.checked })
-                  }
-                  className="rounded border-white/20 bg-black/40 text-indigo-500"
-                />
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  Workflow Preferences
+                </h3>
+                {onReplayTour && (
+                  <button
+                    type="button"
+                    onClick={onReplayTour}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/30 transition-colors"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                    Replay Guided Tour
+                  </button>
+                )}
+              </div>
 
               <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
                 <span>Confirm before deleting models</span>
@@ -1063,114 +1062,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </label>
             </div>
 
-            {/* Windows System Tray & Startup Behaviour */}
             <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
               <div className="flex items-center gap-2">
-                <Power className="w-4 h-4 text-cyan-400" />
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  System Tray &amp; Background Daemon
+                <FileText className="w-4 h-4 text-cyan-400" />
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  Developer Diagnostics &amp; Vault Hygiene
                 </h3>
               </div>
-
-              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
-                <div>
-                  <span>Minimize to Windows System Tray (Hide off Taskbar)</span>
-                  <p className="text-[11px] text-slate-500 font-normal mt-0.5">
-                    Minimizing hides WatchPulse off the taskbar while Auto-DVR &amp; Smart Snapshots keep running
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={trayCfg.minimizeToTray}
-                  onChange={(e) => updateTray({ minimizeToTray: e.target.checked })}
-                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
-                />
-              </label>
-
-              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
-                <div>
-                  <span>Close Button Hides to System Tray (Unless Quit from Tray)</span>
-                  <p className="text-[11px] text-slate-500 font-normal mt-0.5">
-                    Clicking X keeps WatchPulse active in tray; right-click tray icon -&gt; Quit WatchPulse to exit completely
-                  </p>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={trayCfg.closeToTray}
-                  onChange={(e) => updateTray({ closeToTray: e.target.checked })}
-                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
-                />
-              </label>
-
-              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
-                <span>Launch WatchPulse automatically when Windows starts</span>
-                <input
-                  type="checkbox"
-                  checked={trayCfg.launchOnStartup}
-                  onChange={(e) => updateTray({ launchOnStartup: e.target.checked })}
-                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
-                />
-              </label>
-
-              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
-                <span className={!trayCfg.launchOnStartup ? 'text-slate-500' : ''}>
-                  Start silently inside System Tray on PC boot (no window popup)
-                </span>
-                <input
-                  type="checkbox"
-                  disabled={!trayCfg.launchOnStartup}
-                  checked={trayCfg.startMinimizedInTray}
-                  onChange={(e) => updateTray({ startMinimizedInTray: e.target.checked })}
-                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0 disabled:opacity-40"
-                />
-              </label>
-            </div>
-
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-              <div className="flex items-center gap-2">
-                <HardDrive className="w-4 h-4 text-emerald-400" />
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Local Persistence & Backups
-                </h3>
-              </div>
-
-              <div className="p-2.5 rounded-lg bg-[#0A0C12] border border-white/[0.06] text-[11px] font-mono text-slate-400 break-all">
-                {appInfo?.dataFilePath || 'Local browser storage fallback'}
-              </div>
-
-              <div className="flex flex-wrap gap-2">
+              <p className="text-[11px] text-slate-400">
+                WatchPulse maintains a rolling 2-hour diagnostic log buffer of crashes, DVR/FFmpeg processes, snapshot captures, tray boot state, and feed errors. Tokens and secret query parameters are automatically redacted on export.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
                 {desktopBridge.isElectron() && (
-                  <button
-                    type="button"
-                    onClick={() => void desktopBridge.openDataFolder()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
-                    Open Data Folder
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      disabled={exportingDiag}
+                      onClick={async () => {
+                        setExportingDiag(true);
+                        try {
+                          const res = await desktopBridge.exportDiagnosticLog();
+                          if (!res.canceled) {
+                            if (res.error) {
+                              notify(`Diagnostic export failed: ${res.error}`, 'error');
+                            } else {
+                              notify(
+                                `Exported ${res.entryCount ?? 0} diagnostic event(s) from the last 2 hours.`,
+                                'success'
+                              );
+                            }
+                          }
+                        } finally {
+                          setExportingDiag(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-cyan-100 disabled:opacity-50"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-cyan-300" />
+                      {exportingDiag ? 'Exporting...' : 'Export 2h Diagnostic Log...'}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={runningHygiene}
+                      onClick={async () => {
+                        setRunningHygiene(true);
+                        try {
+                          await runVaultHygieneSweep();
+                        } finally {
+                          setRunningHygiene(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.07] hover:bg-white/[0.14] border border-white/15 text-slate-200 disabled:opacity-50"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                      {runningHygiene ? 'Scanning Vault...' : 'Run Vault Hygiene Sweep'}
+                    </button>
+                  </>
                 )}
 
                 <button
                   type="button"
-                  onClick={handleRestoreJson}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
+                  onClick={() =>
+                    void desktopBridge.openExternal('https://forms.gle/Aur6ud5ffrFTT4MM6')
+                  }
+                  title="Open Google Form in browser to report a bug/issue, suggest a new feature or improvement, or share general feedback"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/40 text-indigo-200 transition-colors"
                 >
-                  <RotateCcw className="w-3.5 h-3.5 text-indigo-300" />
-                  Restore JSON Backup...
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    loadDemoModels();
-                    onClose();
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                  Load Sample Models
+                  <ExternalLink className="w-3.5 h-3.5 text-indigo-300" />
+                  Bug Report / Feedback Form
                 </button>
               </div>
+              <p className="text-[11px] text-slate-500">
+                Use the <strong className="text-slate-300">Bug Report / Feedback Form</strong> to report an issue, suggest a new feature or improvement, or share general feedback (opens in your browser).
+              </p>
             </div>
 
             {desktopBridge.isElectron() && (
@@ -1211,23 +1176,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     type="checkbox"
                     checked={data.settings.autoCheckUpdates !== false}
                     onChange={(e) => updateSettings({ autoCheckUpdates: e.target.checked })}
-                    className="mt-1 accent-indigo-500"
-                  />
-                </label>
-
-                <label className="flex items-start justify-between gap-4 cursor-pointer pt-2 border-t border-white/[0.06]">
-                  <div>
-                    <span className="text-xs font-medium text-white block">
-                      Anonymous Usage Analytics
-                    </span>
-                    <span className="text-[11px] text-slate-400">
-                      Helps improve WatchPulse.
-                    </span>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={data.settings.telemetryEnabled !== false}
-                    onChange={(e) => updateSettings({ telemetryEnabled: e.target.checked })}
                     className="mt-1 accent-indigo-500"
                   />
                 </label>
@@ -1309,49 +1257,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-              <div className="flex items-center gap-2">
-                <Keyboard className="w-4 h-4 text-indigo-300" />
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Keyboard Shortcuts
-                </h3>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                <div className="flex items-center justify-between py-1 border-b border-white/[0.05]">
-                  <span className="text-slate-400">Live Monitor View</span>
-                  <kbd className="kbd-cap">Ctrl+1</kbd>
-                </div>
-                <div className="flex items-center justify-between py-1 border-b border-white/[0.05]">
-                  <span className="text-slate-400">Rapid Sorter View</span>
-                  <kbd className="kbd-cap">Ctrl+2</kbd>
-                </div>
-                <div className="flex items-center justify-between py-1 border-b border-white/[0.05]">
-                  <span className="text-slate-400">Kanban Board View</span>
-                  <kbd className="kbd-cap">Ctrl+3</kbd>
-                </div>
-                <div className="flex items-center justify-between py-1 border-b border-white/[0.05]">
-                  <span className="text-slate-400">Rapid Sorter → Data Grid</span>
-                  <kbd className="kbd-cap">Ctrl+4</kbd>
-                </div>
-                <div className="flex items-center justify-between py-1 border-b border-white/[0.05]">
-                  <span className="text-slate-400">Import / Add Models</span>
-                  <kbd className="kbd-cap">Ctrl+I</kbd>
-                </div>
-                <div className="flex items-center justify-between py-1 border-b border-white/[0.05]">
-                  <span className="text-slate-400">Skip Deck Card</span>
-                  <kbd className="kbd-cap">Space</kbd>
-                </div>
-                <div className="flex items-center justify-between py-1 border-b border-white/[0.05]">
-                  <span className="text-slate-400">Undo Deck Action</span>
-                  <kbd className="kbd-cap">Z / ⌫</kbd>
-                </div>
-                <div className="flex items-center justify-between py-1 border-b border-white/[0.05]">
-                  <span className="text-slate-400">Exit Quick-Edit Input</span>
-                  <kbd className="kbd-cap">Esc</kbd>
-                </div>
-              </div>
-            </div>
           </div>
         )}
 
@@ -1413,7 +1318,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             {/* Auto-DVR Recording & Vault Folder */}
-            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+            <div
+              data-tour="settings-autodvr-box"
+              className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3"
+            >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   <Film className="w-4 h-4 text-rose-400" />
@@ -1648,6 +1556,116 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         {/* Tab 4: Advanced Technical Settings */}
         {tab === 'advanced' && (
           <div className="space-y-4">
+            {/* Windows System Tray & Startup Behaviour */}
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex items-center gap-2">
+                <Power className="w-4 h-4 text-cyan-400" />
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  System Tray &amp; Background Daemon
+                </h3>
+              </div>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                <div>
+                  <span>Minimize to Windows System Tray (Hide off Taskbar)</span>
+                  <p className="text-[11px] text-slate-500 font-normal mt-0.5">
+                    Minimizing hides WatchPulse off the taskbar while Auto-DVR &amp; Smart Snapshots keep running
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={trayCfg.minimizeToTray}
+                  onChange={(e) => updateTray({ minimizeToTray: e.target.checked })}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                <div>
+                  <span>Close Button Hides to System Tray (Unless Quit from Tray)</span>
+                  <p className="text-[11px] text-slate-500 font-normal mt-0.5">
+                    Clicking X keeps WatchPulse active in tray; right-click tray icon -&gt; Quit WatchPulse to exit completely
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={trayCfg.closeToTray}
+                  onChange={(e) => updateTray({ closeToTray: e.target.checked })}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                <span>Launch WatchPulse automatically when Windows starts</span>
+                <input
+                  type="checkbox"
+                  checked={trayCfg.launchOnStartup}
+                  onChange={(e) => updateTray({ launchOnStartup: e.target.checked })}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
+                <span className={!trayCfg.launchOnStartup ? 'text-slate-500' : ''}>
+                  Start silently inside System Tray on PC boot (no window popup)
+                </span>
+                <input
+                  type="checkbox"
+                  disabled={!trayCfg.launchOnStartup}
+                  checked={trayCfg.startMinimizedInTray}
+                  onChange={(e) => updateTray({ startMinimizedInTray: e.target.checked })}
+                  className="rounded border-white/20 bg-black/40 text-indigo-500 shrink-0 disabled:opacity-40"
+                />
+              </label>
+            </div>
+
+            <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
+              <div className="flex items-center gap-2">
+                <HardDrive className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                  Local Persistence &amp; Backups
+                </h3>
+              </div>
+
+              <div className="p-2.5 rounded-lg bg-[#0A0C12] border border-white/[0.06] text-[11px] font-mono text-slate-400 break-all">
+                {appInfo?.dataFilePath || 'Local browser storage fallback'}
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                {desktopBridge.isElectron() && (
+                  <button
+                    type="button"
+                    onClick={() => void desktopBridge.openDataFolder()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-amber-300" />
+                    Open Data Folder
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleRestoreJson}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 text-indigo-300" />
+                  Restore JSON Backup...
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    loadDemoModels();
+                    onClose();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                  Load Sample Models
+                </button>
+              </div>
+            </div>
+
             {/* FFmpeg & Low-Level DVR Engine */}
             <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2134,65 +2152,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               )}
             </div>
-
-            {desktopBridge.isElectron() && (
-              <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
-                <div className="flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-cyan-400" />
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Developer Diagnostics &amp; Vault Hygiene
-                  </h3>
-                </div>
-                <p className="text-[11px] text-slate-400">
-                  WatchPulse maintains a rolling 2-hour diagnostic log buffer of crashes, DVR/FFmpeg processes, snapshot captures, tray boot state, and feed errors. Tokens and secret query parameters are automatically redacted on export.
-                </p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={exportingDiag}
-                    onClick={async () => {
-                      setExportingDiag(true);
-                      try {
-                        const res = await desktopBridge.exportDiagnosticLog();
-                        if (!res.canceled) {
-                          if (res.error) {
-                            notify(`Diagnostic export failed: ${res.error}`, 'error');
-                          } else {
-                            notify(
-                              `Exported ${res.entryCount ?? 0} diagnostic event(s) from the last 2 hours.`,
-                              'success'
-                            );
-                          }
-                        }
-                      } finally {
-                        setExportingDiag(false);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-cyan-100 disabled:opacity-50"
-                  >
-                    <FileText className="w-3.5 h-3.5 text-cyan-300" />
-                    {exportingDiag ? 'Exporting...' : 'Export 2h Diagnostic Log...'}
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={runningHygiene}
-                    onClick={async () => {
-                      setRunningHygiene(true);
-                      try {
-                        await runVaultHygieneSweep();
-                      } finally {
-                        setRunningHygiene(false);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.07] hover:bg-white/[0.14] border border-white/15 text-slate-200 disabled:opacity-50"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                    {runningHygiene ? 'Scanning Vault...' : 'Run Vault Hygiene Sweep'}
-                  </button>
-                </div>
-              </div>
-            )}
 
             {/* Automated URL & Silent Preview Templates */}
             <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-4">

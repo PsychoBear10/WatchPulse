@@ -94,6 +94,7 @@ export interface ModelRecord {
   thumbnail: string;
   notes: string;
   tags: string[];
+  liveTags?: string[];
   customLinks: CustomLink[];
   createdAt: string;
   updatedAt: string;
@@ -186,7 +187,9 @@ export interface AppSettings {
   confirmDelete: boolean;
   deckSourceFilter: string;
   triageDefaultMigrated?: boolean;
-  showKeyboardHints: boolean;
+  hasCompletedOnboarding?: boolean;
+  trayDaemonDefaultsMigrated?: boolean;
+  showKeyboardHints?: boolean;
   themeMode?: ThemeMode;
   defaultReviewCadenceDays: number;
   reviewSpreadDays?: number;
@@ -196,7 +199,6 @@ export interface AppSettings {
   defaultDemoThreshold?: number;
   autoDropOfflineStreams?: boolean;
   autoCheckUpdates?: boolean;
-  telemetryEnabled?: boolean;
   urlTemplates: UrlTemplates;
   liveFeed: LiveFeedConfig;
   tray?: TraySettings;

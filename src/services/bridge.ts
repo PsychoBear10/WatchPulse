@@ -60,7 +60,7 @@ export const DEFAULT_LIVE_FEED: LiveFeedConfig = {
 export const DEFAULT_TRAY_SETTINGS: TraySettings = {
   minimizeToTray: true,
   closeToTray: true,
-  launchOnStartup: false,
+  launchOnStartup: true,
   startMinimizedInTray: true,
 };
 
@@ -156,7 +156,8 @@ export function createDefaultAppData(): AppData {
       confirmDelete: true,
       deckSourceFilter: '__due__',
       triageDefaultMigrated: true,
-      showKeyboardHints: true,
+      hasCompletedOnboarding: false,
+      trayDaemonDefaultsMigrated: true,
       defaultReviewCadenceDays: 14,
       reviewSpreadDays: 7,
       staleOfflineDays: 30,
@@ -165,7 +166,6 @@ export function createDefaultAppData(): AppData {
       defaultDemoThreshold: 3,
       autoDropOfflineStreams: false,
       autoCheckUpdates: true,
-      telemetryEnabled: true,
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',

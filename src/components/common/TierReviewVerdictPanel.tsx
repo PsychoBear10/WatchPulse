@@ -23,6 +23,7 @@ import {
   clampStrikeScore,
   getActiveStrikeEntries,
   getAdjacentTierTarget,
+  isTopPlaylistTier,
   resolveTierStrikeThresholds,
 } from '../../utils/strikes';
 
@@ -82,7 +83,11 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
     [data.inbox, data.settings, data.tiers, model.tierId]
   );
   const { promoThreshold, demoThreshold } = thresholds;
-  const netScore = clampStrikeScore(model.strikeScore ?? 0, thresholds);
+  const topPlaylist = useMemo(
+    () => isTopPlaylistTier(model.tierId, data.tiers),
+    [data.tiers, model.tierId]
+  );
+  const netScore = clampStrikeScore(model.strikeScore ?? 0, thresholds, topPlaylist);
   const activeEntries = useMemo(() => getActiveStrikeEntries(model), [model]);
   const allHistory = useMemo(
     () => [...(model.strikeHistory ?? [])].reverse(),
@@ -113,7 +118,7 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
         ? demoTarget
         : null;
 
-  const isPeakTopTier = netScore >= promoThreshold && !promoTarget && model.tierId !== 'inbox';
+  const isPeakTopTier = topPlaylist && netScore >= promoThreshold;
 
   const handleLogStrike = (delta: 1 | -1, presetReason?: string) => {
     const pickedReason =
@@ -173,14 +178,16 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
             }`}
           >
             {netScore > 0 ? `+${netScore}` : netScore} /{' '}
-            {promoThreshold === demoThreshold
-              ? `±${promoThreshold}`
-              : `+${promoThreshold} · −${demoThreshold}`}
+            {topPlaylist
+              ? `+∞ · −${demoThreshold}`
+              : promoThreshold === demoThreshold
+                ? `±${promoThreshold}`
+                : `+${promoThreshold} · −${demoThreshold}`}
           </span>
           {isPeakTopTier && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/40">
               <Award className="w-3 h-3" />
-              Top Playlist Standout
+              Top Standout
             </span>
           )}
         </div>
@@ -188,7 +195,11 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
         {/* Visual Dynamic Strike Balance Bar */}
         <div
           className="flex items-center gap-1 flex-wrap"
-          title={`Opposite strikes cancel out toward 0 (Demote at −${demoThreshold} · Promote at +${promoThreshold})`}
+          title={
+            topPlaylist
+              ? `Opposite strikes cancel toward 0 (Demote at −${demoThreshold} · Positives uncapped on top playlist)`
+              : `Opposite strikes cancel out toward 0 (Demote at −${demoThreshold} · Promote at +${promoThreshold})`
+          }
         >
           {Array.from({ length: demoThreshold }, (_, idx) => -(demoThreshold - idx)).map((slot) => (
             <span

@@ -26,7 +26,6 @@ class TelemetryManager {
   private installIdPromise: Promise<string> | null = null;
   private startedAtMs = Date.now();
   private lastReportedAtMs = Date.now();
-  private enabled = true;
   private modelCount = 0;
   private trackedModels: string[] = [];
   private trackedModelsHash: string = hashTrackedModels([]);
@@ -34,7 +33,6 @@ class TelemetryManager {
   private featureCounts = new Map<TelemetryFeatureId, number>();
   private startupTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
-  private initialized = false;
   private startupSent = false;
   private sessionEndSent = false;
 
@@ -85,33 +83,19 @@ class TelemetryManager {
   }
 
   public init(options: {
-    telemetryEnabled?: boolean;
     modelCount?: number;
     trackedModels?: Iterable<string>;
   }): void {
     const now = Date.now();
     this.startedAtMs = now;
     this.lastReportedAtMs = now;
-    this.enabled = options.telemetryEnabled !== false;
     if (options.trackedModels !== undefined) {
       this.setTrackedModels(options.trackedModels);
     } else if (typeof options.modelCount === 'number' && Number.isFinite(options.modelCount)) {
       this.modelCount = Math.max(0, Math.round(options.modelCount));
     }
-    this.initialized = true;
     void this.ensureInstallId();
     this.syncTimers();
-  }
-
-  public setEnabled(enabled: boolean): void {
-    const next = enabled !== false;
-    if (this.enabled === next) return;
-    this.enabled = next;
-    if (!next) {
-      this.clearTimers();
-    } else if (this.initialized) {
-      this.syncTimers();
-    }
   }
 
   public setModelCount(count: number): void {
@@ -151,7 +135,6 @@ class TelemetryManager {
 
   private canPing(): boolean {
     return shouldSendTelemetryPing({
-      telemetryEnabled: this.enabled,
       isPackaged: app.isPackaged,
       forceInDev: this.isForceInDev(),
     });

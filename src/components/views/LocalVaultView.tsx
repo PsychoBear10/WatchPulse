@@ -26,6 +26,7 @@ import {
   Minus,
   Pause,
   Pencil,
+  PictureInPicture2,
   Pin,
   PinOff,
   Play,
@@ -764,6 +765,93 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
   const [videoDuration, setVideoDuration] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
+  const [isVideoPipActive, setIsVideoPipActive] = useState(false);
+
+  const hasNativeVideoPlayer =
+    Boolean(activeVideo) ||
+    (activeExternalVod !== null && activeExternalVod.streamType !== 'webview');
+
+  // Track native Picture-in-Picture state & YouTube-style silent keyboard controls ONLY on embedded video player
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid || !hasNativeVideoPlayer) {
+      setIsVideoPipActive(false);
+      return;
+    }
+    const onEnterPip = () => setIsVideoPipActive(true);
+    const onLeavePip = () => setIsVideoPipActive(false);
+    vid.addEventListener('enterpictureinpicture', onEnterPip);
+    vid.addEventListener('leavepictureinpicture', onLeavePip);
+    setIsVideoPipActive(document.pictureInPictureElement === vid);
+    return () => {
+      vid.removeEventListener('enterpictureinpicture', onEnterPip);
+      vid.removeEventListener('leavepictureinpicture', onLeavePip);
+    };
+  }, [hasNativeVideoPlayer, activeVideo?.filePath, activeExternalVod?.streamUrl]);
+
+  useEffect(() => {
+    if (!hasNativeVideoPlayer) return;
+    const onPlayerKeyDown = (e: KeyboardEvent) => {
+      const target = (e.target as HTMLElement | null) || (document.activeElement as HTMLElement | null);
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const vid = videoRef.current;
+      if (!vid) return;
+
+      if (e.code === 'Space' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (vid.paused) {
+          void vid.play().catch(() => {});
+        } else {
+          vid.pause();
+        }
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        e.stopPropagation();
+        vid.currentTime = Math.max(0, vid.currentTime - 5);
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        const maxDur = Number.isFinite(vid.duration) ? vid.duration : vid.currentTime + 5;
+        vid.currentTime = Math.min(maxDur, vid.currentTime + 5);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        vid.muted = false;
+        vid.volume = Math.min(1, Number((vid.volume + 0.05).toFixed(2)));
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        const nextVol = Math.max(0, Number((vid.volume - 0.05).toFixed(2)));
+        vid.volume = nextVol;
+        if (nextVol <= 0) vid.muted = true;
+      }
+    };
+    window.addEventListener('keydown', onPlayerKeyDown, true);
+    return () => window.removeEventListener('keydown', onPlayerKeyDown, true);
+  }, [hasNativeVideoPlayer]);
+
+  const handleToggleVideoPip = async () => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    try {
+      if (document.pictureInPictureElement === vid) {
+        await document.exitPictureInPicture();
+      } else if (document.pictureInPictureEnabled && !vid.disablePictureInPicture) {
+        await vid.requestPictureInPicture();
+      }
+    } catch {
+      // Ignore user gesture / state errors silently
+    }
+  };
 
   // Video Chapters & Smooth Trimmer
   const [newMarkerLabel, setNewMarkerLabel] = useState('');
@@ -1454,28 +1542,6 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       };
     }
   }, [activeExternalVod]);
-
-  // Keyboard shortcuts [ and ] inside player for Prev / Next Pin navigation
-  useEffect(() => {
-    if (!activeVideo) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (renamingItem || linkingCloudItem) return;
-      const el = e.target as HTMLElement | null;
-      const tag = el?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) {
-        return;
-      }
-      if (e.key === '[') {
-        e.preventDefault();
-        jumpToMarker('prev');
-      } else if (e.key === ']') {
-        e.preventDefault();
-        jumpToMarker('next');
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeVideo, jumpToMarker, linkingCloudItem, renamingItem]);
 
   useEffect(() => {
     if (!linkingCloudItem && !renamingItem && !activeVideo && !activeExternalVod) {
@@ -2844,7 +2910,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       {/* VIEW A: Model-Directory Grid or Purge Queue Review Tab */}
       {!openedUsername && (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="px-3.5 py-2.5 rounded-2xl border liquid-bar flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               {/* Compact Directory Mode Switch: Models vs Purge Queue */}
               <div className="flex items-center gap-1 p-0.5 rounded-xl bg-black/45 border border-white/10">
@@ -4498,6 +4564,22 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   <span>Snap</span>
                 </button>
 
+                {hasNativeVideoPlayer && typeof document !== 'undefined' && document.pictureInPictureEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleVideoPip()}
+                    title="Picture-in-Picture"
+                    className={`px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center gap-1.5 transition-colors ${
+                      isVideoPipActive
+                        ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-200'
+                        : 'bg-white/5 hover:bg-white/10 border-white/10 text-slate-200'
+                    }`}
+                  >
+                    <PictureInPicture2 className="w-3.5 h-3.5 text-cyan-300" />
+                    <span>{isVideoPipActive ? 'Exit PiP' : 'PiP'}</span>
+                  </button>
+                )}
+
                 {activeVideo && (
                   <button
                     type="button"
@@ -4585,6 +4667,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                       }
                       controls
                       autoPlay
+                      disablePictureInPicture={false}
                       className="w-full max-h-[52vh] object-contain"
                       onLoadedMetadata={(e) => {
                         const vid = e.currentTarget;

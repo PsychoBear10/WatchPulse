@@ -299,3 +299,57 @@ export function matchDetectedCandidatesToWatchlist(
 
   return Array.from(matched.values());
 }
+
+/**
+ * Extracts normalized Chaturbate room hashtags from room API `tags` and `#tag` tokens
+ * inside `roomSubject`, preserving order without touching manual user tags.
+ */
+export function extractLiveRoomTags(
+  room: { tags?: string[]; roomSubject?: string } | null | undefined
+): string[] {
+  if (!room) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushTag = (raw: string) => {
+    const clean = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^#+/, '')
+      .replace(/[^a-z0-9_.-]/g, '')
+      .slice(0, 40);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+
+  if (Array.isArray(room.tags)) {
+    for (const t of room.tags) {
+      if (typeof t === 'string') {
+        pushTag(t);
+        if (out.length >= 25) return out;
+      }
+    }
+  }
+
+  if (typeof room.roomSubject === 'string' && room.roomSubject.includes('#')) {
+    const matches = room.roomSubject.matchAll(/#([a-z0-9_.-]{1,40})/gi);
+    for (const m of matches) {
+      if (m[1]) {
+        pushTag(m[1]);
+        if (out.length >= 25) return out;
+      }
+    }
+  }
+
+  return out;
+}
+
+export function areTagListsEqual(a?: readonly string[], b?: readonly string[]): boolean {
+  const arrA = a ?? [];
+  const arrB = b ?? [];
+  if (arrA.length !== arrB.length) return false;
+  for (let i = 0; i < arrA.length; i += 1) {
+    if (arrA[i] !== arrB[i]) return false;
+  }
+  return true;
+}

@@ -428,12 +428,17 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     { id: 'evidence', label: 'Media Analytics & Links' },
   ];
 
+  const addedDateObj = new Date(model.createdAt);
+  const addedDateLabel = Number.isNaN(addedDateObj.getTime())
+    ? 'Unknown date'
+    : addedDateObj.toLocaleDateString();
+
   return (
     <ModalShell
       open={Boolean(model)}
       onClose={handleCancel}
       title={`Model Case File — ${displayName || cleanPreviewUsername}`}
-      subtitle={`@${cleanPreviewUsername} · ${activeTierName}`}
+      subtitle={`@${cleanPreviewUsername} · Added ${addedDateLabel}`}
       maxWidthClass="max-w-6xl"
       footer={
         <div className="w-full flex flex-wrap items-center justify-between gap-2">
@@ -782,6 +787,24 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                   }}
                   suggestions={allKnownTags}
                 />
+                {model.liveTags && model.liveTags.length > 0 && (
+                  <div className="mt-2 space-y-1">
+                    <div className="text-[10px] font-medium text-cyan-300/90">
+                      Room #Tags (Auto-Synced)
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {model.liveTags.map((lt) => (
+                        <span
+                          key={lt}
+                          title="Auto-synced from Chaturbate room (updates automatically without altering manual tags)"
+                          className="px-1.5 py-0.5 rounded-md text-[10px] bg-cyan-500/12 text-cyan-200 border border-cyan-400/30"
+                        >
+                          #{lt}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Vault Footprint Bar */}
@@ -862,13 +885,26 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                 </div>
                 <div
                   className="text-xs font-bold text-white mt-1 leading-snug break-words"
-                  title={analytics.tierBenchmarkLabel}
+                  title={`${analytics.tierBenchmarkLabel} (Ranked by Standing & Strikes + 30d Activity)`}
                 >
                   #{analytics.tierRank} of {analytics.tierPeerCount} (Top {analytics.tierTopPct}%)
                 </div>
-                <div className="text-[10px] font-mono text-slate-400 mt-0.5 leading-snug">
+                <div className="text-[10px] font-mono text-slate-400 mt-0.5 leading-snug break-words">
                   {caseTelemetry.activitySummary.tracked30DayHours.toFixed(1)}h ·{' '}
-                  {caseTelemetry.activitySummary.activeDaysLast30}/30d
+                  <span
+                    className={
+                      analytics.strikeScore > 0
+                        ? 'text-emerald-300'
+                        : analytics.strikeScore < 0
+                          ? 'text-rose-300'
+                          : 'text-slate-400'
+                    }
+                  >
+                    {analytics.strikeScore > 0 ? `+${analytics.strikeScore}` : analytics.strikeScore}
+                  </span>{' '}
+                  <span className="text-slate-500">
+                    (+{analytics.positiveStrikes}/−{analytics.negativeStrikes})
+                  </span>
                 </div>
               </div>
             </div>
@@ -1168,9 +1204,6 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                           {model.activitySyncedAt
                             ? formatRelativeAge(model.activitySyncedAt)
                             : 'Never'}
-                        </span>
-                        <span className="truncate max-w-[200px]">
-                          Added: {new Date(model.createdAt).toLocaleDateString()}
                         </span>
                       </div>
                     </div>

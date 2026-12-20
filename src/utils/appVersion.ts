@@ -3,7 +3,7 @@ declare const __APP_VERSION__: string | undefined;
 export const FALLBACK_APP_VERSION =
   typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__
     ? __APP_VERSION__
-    : '4.1.5';
+    : '5.0.1';
 
 /** Formats a SemVer string such as "4.0.7" into WatchPulse badge format ("v4.07"). */
 export function formatWatchPulseVersionBadge(rawVersion?: string | null): string {

@@ -38,6 +38,12 @@ import { liveHlsRelay } from './liveHlsRelay';
 import { SnapshotManager } from './snapshotManager';
 import { JsonStorageService } from './storage';
 import { telemetryManager } from './telemetry';
+import { shouldCountSnapshotTelemetry, detectBuildType } from './telemetryHelpers';
+import {
+  hasSilentBootFlag,
+  sanitizeBootFlags,
+  shouldShowWindowOnSecondInstance,
+} from './trayBootHelpers';
 import { TrayManager } from './trayManager';
 import {
   AppData,
@@ -198,15 +204,7 @@ let gpuProcessDegraded = false;
 
 function computeStartedSilentlyInTray(initialData: AppData | null): boolean {
   const argvLower = process.argv.map((arg) => arg.toLowerCase());
-  if (
-    argvLower.some(
-      (arg) =>
-        arg === '--tray-boot' ||
-        arg === '--hidden' ||
-        arg === '--startup' ||
-        arg === '--minimized'
-    )
-  ) {
+  if (hasSilentBootFlag(process.argv)) {
     return true;
   }
 
@@ -375,6 +373,11 @@ function openPipWindow(params: PipParams): PipState {
     if (pipWindow.isMinimized()) pipWindow.restore();
     pipWindow.show();
     broadcastPipState();
+    diagLog.info('pip', 'Reused PiP window', {
+      username: cleanUsername,
+      muted: navParams.muted,
+      videoOnly: navParams.videoOnly,
+    });
     return { isOpen: true, username: cleanUsername };
   }
 
@@ -484,10 +487,12 @@ function openPipWindow(params: PipParams): PipState {
 
   pipWindow.on('closed', () => {
     if (pipWindow === createdPipWin) {
+      const prevUser = currentPipUsername;
       pipWindow = null;
       currentPipUsername = null;
       pendingPipNavigate = null;
       broadcastPipState();
+      diagLog.info('pip', 'Closed PiP window', { username: prevUser });
     }
   });
 
@@ -500,6 +505,11 @@ function openPipWindow(params: PipParams): PipState {
   }
 
   broadcastPipState();
+  diagLog.info('pip', 'Opened PiP window', {
+    username: cleanUsername,
+    muted: navParams.muted,
+    videoOnly: navParams.videoOnly,
+  });
   return { isOpen: true, username: cleanUsername };
 }
 
@@ -713,13 +723,15 @@ function createWindow(): void {
 
   mainWindow.once('ready-to-show', () => {
     if (startedSilentlyInTray && trayManager) {
-      trayManager.hideToTray();
+      trayManager.hideToTray('startup-tray-boot');
       mainWindow?.webContents.send('window:visibility-change', false);
+      diagLog.info('window', 'Main window ready-to-show deferred silently to System Tray');
       return;
     }
     if (windowState.isMaximized) {
       mainWindow?.maximize();
       mainWindow?.show();
+      diagLog.info('window', 'Main window ready-to-show maximized');
     } else {
       // Default startup opens cleanly in Complete Fullscreen view
       mainWindow?.setFullScreen(true);
@@ -727,6 +739,7 @@ function createWindow(): void {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('window:fullscreen-change', true);
       }
+      diagLog.info('window', 'Main window ready-to-show fullscreen');
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('window:visibility-change', true);
@@ -750,7 +763,7 @@ function createWindow(): void {
 
   mainWindow.on('minimize', () => {
     if (trayManager && trayManager.getTraySettings().minimizeToTray) {
-      trayManager.hideToTray();
+      trayManager.hideToTray('minimize-button');
     }
   });
 
@@ -770,7 +783,7 @@ function createWindow(): void {
       trayManager.getTraySettings().closeToTray
     ) {
       event.preventDefault();
-      trayManager.hideToTray();
+      trayManager.hideToTray('close-button');
     }
   });
 
@@ -1154,12 +1167,21 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
   dvrManager.setFfmpegStatus(ffmpeg);
   dvrManager.start();
 
+  let lastAutoSnapshotTelemetryMs = 0;
   snapshotManager = new SnapshotManager({
     getFfmpeg: () =>
       dvrManager?.getFfmpegStatus() ?? { available: false, source: 'none' },
     resolveStream: resolveLiveStreamDirect,
     onCaptured: (evt) => {
-      telemetryManager.markFeatureUsed('snapshots');
+      const decision = shouldCountSnapshotTelemetry({
+        source: evt.item?.source,
+        nowMs: Date.now(),
+        lastAutoTickMs: lastAutoSnapshotTelemetryMs,
+      });
+      lastAutoSnapshotTelemetryMs = decision.nextLastAutoTickMs;
+      if (decision.count) {
+        telemetryManager.markFeatureUsed('snapshots');
+      }
       sendToMainWindow('vault:snapshotCaptured', evt);
     },
   });
@@ -1221,14 +1243,16 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
 function registerIpcHandlers(): void {
   storageService = new JsonStorageService(
     app.getPath('userData'),
-    getLegacyUserDataDirs()
+    getLegacyUserDataDirs(),
+    (level, event, details) => diagLog.log(level, 'storage', event, details)
   );
 
   ipcMain.handle('store:load', async (): Promise<AppData> => {
     if (!storageService) {
       storageService = new JsonStorageService(
         app.getPath('userData'),
-        getLegacyUserDataDirs()
+        getLegacyUserDataDirs(),
+        (level, event, details) => diagLog.log(level, 'storage', event, details)
       );
     }
     return storageService.load();
@@ -1244,7 +1268,6 @@ function registerIpcHandlers(): void {
     const saved = await storageService.save(data);
     currentVaultRoot = resolveVaultRoot(saved.settings.dvr?.vaultFolder);
     registerExternalPathsFromAppData(saved);
-    telemetryManager.setEnabled(saved.settings.telemetryEnabled !== false);
     telemetryManager.setTrackedModels(
       saved.models
         .filter((m) => !m.deletedAt)
@@ -1267,7 +1290,6 @@ function registerIpcHandlers(): void {
       const saved = storageService.saveSync(data);
       currentVaultRoot = resolveVaultRoot(saved.settings.dvr?.vaultFolder);
       registerExternalPathsFromAppData(saved);
-      telemetryManager.setEnabled(saved.settings.telemetryEnabled !== false);
       telemetryManager.setTrackedModels(
         saved.models
           .filter((m) => !m.deletedAt)
@@ -1751,7 +1773,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('window:minimize', async (): Promise<void> => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (trayManager && trayManager.getTraySettings().minimizeToTray) {
-        trayManager.hideToTray();
+        trayManager.hideToTray('ipc-minimize');
       } else {
         mainWindow.minimize();
       }
@@ -2361,14 +2383,41 @@ function registerIpcHandlers(): void {
     try {
       const latest = latestSyncPayload;
       const dvrSnap = dvrManager ? await dvrManager.getStatusSnapshot() : undefined;
+      const exePath = process.env.PORTABLE_EXECUTABLE_FILE || app.getPath('exe');
+      let loginItemSnapshot: Record<string, unknown> | null = null;
+      try {
+        const liDefault = app.getLoginItemSettings();
+        const liTray = app.getLoginItemSettings({ path: exePath, args: ['--tray-boot'] });
+        loginItemSnapshot = {
+          defaultWillLaunch: liDefault.executableWillLaunchAtLogin,
+          defaultWasOpenedAtLogin: liDefault.wasOpenedAtLogin,
+          trayBootWillLaunch: liTray.executableWillLaunchAtLogin,
+          trayBootWasOpenedAtLogin: liTray.wasOpenedAtLogin,
+          trayBootWasOpenedAsHidden: liTray.wasOpenedAsHidden,
+        };
+      } catch {
+        loginItemSnapshot = null;
+      }
       const envMeta: Record<string, unknown> = {
         appVersion: app.getVersion(),
+        buildType: detectBuildType({
+          portableExecutableDir: process.env.PORTABLE_EXECUTABLE_DIR,
+          portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE,
+        }),
         electronVersion: process.versions.electron,
         chromeVersion: process.versions.chrome,
         nodeVersion: process.versions.node,
         platform: process.platform,
         arch: process.arch,
         osRelease: os.release(),
+        osUptimeSec: Math.round(os.uptime()),
+        bootFlags: sanitizeBootFlags(process.argv),
+        startedSilentlyInTray,
+        gpuProcessDegraded,
+        freeMemoryMb: Math.round(os.freemem() / (1024 * 1024)),
+        totalMemoryMb: Math.round(os.totalmem() / (1024 * 1024)),
+        traySettings: trayManager?.getTraySettings() ?? null,
+        loginItem: loginItemSnapshot,
         vaultRoot: currentVaultRoot || getDefaultVaultFolder(),
         ffmpegAvailable: dvrSnap?.ffmpeg.available ?? false,
         ffmpegVersion: dvrSnap?.ffmpeg.version ?? null,
@@ -2591,7 +2640,7 @@ function registerIpcHandlers(): void {
         ]);
       }
 
-      return mergeMultiSourceTelemetry({
+      const mergedTelemetry = mergeMultiSourceTelemetry({
         username: cleanUser,
         nowMs,
         sourcesChecked,
@@ -2602,6 +2651,16 @@ function registerIpcHandlers(): void {
         webcamstats: wcsResult,
         statbate: sbResult,
       });
+      if (mode === 'full' || sourcesSucceeded.length === 0 || blockedSources.length > 0) {
+        diagLog.info('activity', 'Multi-source activity sync completed', {
+          username: cleanUser,
+          mode,
+          sourcesChecked,
+          sourcesSucceeded,
+          blockedSources,
+        });
+      }
+      return mergedTelemetry;
     }
   );
 }
@@ -2623,9 +2682,20 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, commandLine) => {
+    const allowShow = shouldShowWindowOnSecondInstance(commandLine);
+    const flags = sanitizeBootFlags(commandLine);
+    diagLog.info(
+      'app',
+      allowShow
+        ? 'Second instance requested window focus'
+        : 'Suppressed window show on silent boot second instance',
+      { flags, allowShow, uptimeSec: Math.round(os.uptime()) }
+    );
+    if (!allowShow) return;
+
     if (trayManager) {
-      trayManager.showMainWindow();
+      trayManager.showMainWindow('second-instance');
     } else if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) {
         mainWindow.restore();
@@ -2673,15 +2743,22 @@ if (!gotSingleInstanceLock) {
     startedSilentlyInTray = computeStartedSilentlyInTray(initialData);
     diagLog.info('app', 'App ready', {
       version: app.getVersion(),
+      buildType: detectBuildType({
+        portableExecutableDir: process.env.PORTABLE_EXECUTABLE_DIR,
+        portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE,
+      }),
+      osUptimeSec: Math.round(os.uptime()),
+      bootFlags: sanitizeBootFlags(process.argv),
       startedSilentlyInTray,
       launchOnStartup: Boolean(initialData?.settings?.tray?.launchOnStartup),
       startMinimizedInTray: Boolean(initialData?.settings?.tray?.startMinimizedInTray),
+      minimizeToTray: Boolean(initialData?.settings?.tray?.minimizeToTray),
+      closeToTray: Boolean(initialData?.settings?.tray?.closeToTray),
     });
     if (initialData) {
       await initBackgroundManagers(initialData);
     }
     telemetryManager.init({
-      telemetryEnabled: initialData?.settings?.telemetryEnabled,
       trackedModels: (initialData?.models ?? [])
         .filter((m) => !m.deletedAt)
         .map((m) => m.username),

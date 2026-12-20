@@ -5,13 +5,11 @@ import {
   ArrowUp,
   GripVertical,
   Inbox,
-  Keyboard,
   Plus,
   Radio,
   Trash2,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import { isReservedDeckKey, normalizeHotkey } from '../../utils/hotkeys';
 
 interface TierPlaylistManagerPanelProps {
   active: boolean;
@@ -47,20 +45,17 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
 
   const [newTierName, setNewTierName] = useState('');
   const [newTierColor, setNewTierColor] = useState('#06B6D4');
-  const [newTierHotkey, setNewTierHotkey] = useState('');
-  const [recordingForId, setRecordingForId] = useState<string | null>(null);
   const [draggedTierId, setDraggedTierId] = useState<string | null>(null);
 
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [reassignTarget, setReassignTarget] = useState<string>('inbox');
 
   useEffect(() => {
-    onRecordingChange?.(active && Boolean(recordingForId));
-  }, [active, onRecordingChange, recordingForId]);
+    onRecordingChange?.(false);
+  }, [active, onRecordingChange]);
 
   useEffect(() => {
     if (!active) {
-      setRecordingForId(null);
       setPendingDeleteId(null);
     }
   }, [active]);
@@ -78,114 +73,19 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
     return counts;
   }, [data.models]);
 
-  // Interactive hotkey recorder listener
-  useEffect(() => {
-    if (!active || !recordingForId) return;
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) {
-        return;
-      }
-
-      e.preventDefault();
-      e.stopPropagation();
-
-      if (e.key === 'Escape') {
-        setRecordingForId(null);
-        return;
-      }
-
-      if (e.key === 'Backspace' || e.key === 'Delete') {
-        if (recordingForId === 'inbox') {
-          updateInbox({ hotkey: '' });
-        } else if (recordingForId === '__new__') {
-          setNewTierHotkey('');
-        } else {
-          updateTier(recordingForId, { hotkey: '' });
-        }
-        setRecordingForId(null);
-        return;
-      }
-
-      if (e.key.length !== 1) return;
-      const normalized = normalizeHotkey(e.key);
-      if (!normalized || isReservedDeckKey(normalized)) {
-        notify(
-          `Key "${e.key.toUpperCase()}" is reserved for Deck navigation (Space, Z, Backspace, Esc).`,
-          'warning'
-        );
-        return;
-      }
-
-      // Never mutate existing tier/Inbox hotkeys until an unsubmitted new tier draft is actually saved
-      if (recordingForId !== '__new__') {
-        if (
-          recordingForId !== 'inbox' &&
-          data.inbox.hotkey.toUpperCase() === normalized
-        ) {
-          updateInbox({ hotkey: '' });
-        }
-        for (const t of data.tiers) {
-          if (t.id !== recordingForId && t.hotkey.toUpperCase() === normalized) {
-            updateTier(t.id, { hotkey: '' });
-          }
-        }
-      }
-
-      if (recordingForId === 'inbox') {
-        updateInbox({ hotkey: normalized });
-      } else if (recordingForId === '__new__') {
-        setNewTierHotkey(normalized);
-      } else {
-        updateTier(recordingForId, { hotkey: normalized });
-      }
-
-      setRecordingForId(null);
-    };
-
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [
-    active,
-    data.inbox.hotkey,
-    data.tiers,
-    notify,
-    recordingForId,
-    updateInbox,
-    updateTier,
-  ]);
-
   const handleAddTier = (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = newTierName.trim();
     if (!cleanName) return;
 
-    const cleanHotkey = normalizeHotkey(newTierHotkey);
-    if (cleanHotkey && isReservedDeckKey(cleanHotkey)) {
-      notify('Space, Z, Backspace, and Esc are reserved for Deck controls.', 'warning');
-      return;
-    }
-
-    if (cleanHotkey) {
-      if (data.inbox.hotkey.toUpperCase() === cleanHotkey) {
-        updateInbox({ hotkey: '' });
-      }
-      for (const t of data.tiers) {
-        if (t.hotkey.toUpperCase() === cleanHotkey) {
-          updateTier(t.id, { hotkey: '' });
-        }
-      }
-    }
-
     addTier({
       name: cleanName,
       color: newTierColor,
-      hotkey: cleanHotkey,
+      hotkey: '',
       description: '',
     });
 
     setNewTierName('');
-    setNewTierHotkey('');
     notify(`Created playlist / tier "${cleanName}"`, 'success');
   };
 
@@ -275,30 +175,6 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
               </span>
             </div>
           </div>
-
-          <div className="sm:col-span-3">
-            <label className="block text-[10px] text-slate-400 mb-1">
-              Optional Hotkey
-            </label>
-            <button
-              type="button"
-              onClick={() =>
-                setRecordingForId((prev) => (prev === 'inbox' ? null : 'inbox'))
-              }
-              className={`w-full px-3 py-1.5 rounded-lg text-xs font-mono border text-left flex items-center justify-between transition-colors ${
-                recordingForId === 'inbox'
-                  ? 'bg-indigo-500/20 border-indigo-400 text-indigo-200 animate-pulse'
-                  : 'bg-white/[0.04] border-white/10 text-slate-200 hover:border-white/25'
-              }`}
-            >
-              <span>
-                {recordingForId === 'inbox'
-                  ? 'Press key...'
-                  : data.inbox.hotkey || 'None'}
-              </span>
-              <Keyboard className="w-3.5 h-3.5 text-slate-400" />
-            </button>
-          </div>
         </div>
       </div>
 
@@ -310,7 +186,7 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
               Playlists & Custom Tiers ({sortedTiers.length})
             </h3>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              Drag rows or use arrows to reorder playlists/columns. Reserved Deck keys: Space (Skip), Z / Backspace (Undo).
+              Drag rows or use arrows to reorder playlists and columns.
             </p>
           </div>
         </div>
@@ -401,31 +277,6 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
                       className="flex-1 min-w-[140px] studio-input text-xs font-medium py-1.5"
                       placeholder="Playlist / tier name"
                     />
-
-                    {/* Hotkey Recorder */}
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRecordingForId((prev) =>
-                          prev === tier.id ? null : tier.id
-                        )
-                      }
-                      title="Click and press a key (or Backspace to clear)"
-                      className={`w-28 px-2.5 py-1.5 rounded-lg text-xs font-mono border flex items-center justify-between shrink-0 transition-colors ${
-                        recordingForId === tier.id
-                          ? 'bg-indigo-500/25 border-indigo-400 text-indigo-100 animate-pulse'
-                          : 'bg-white/[0.04] border-white/10 text-slate-200 hover:border-white/25'
-                      }`}
-                    >
-                      <span>
-                        {recordingForId === tier.id
-                          ? 'Press key...'
-                          : tier.hotkey
-                            ? `Key: ${tier.hotkey}`
-                            : 'No key'}
-                      </span>
-                      <Keyboard className="w-3 h-3 text-slate-500" />
-                    </button>
 
                     {/* Re-sort Cadence (days) */}
                     <div
@@ -589,28 +440,6 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
             placeholder="e.g. VIP Favorites, Weekend Streamers, Test..."
             className="flex-1 min-w-[180px] studio-input text-xs py-1.5"
           />
-          <button
-            type="button"
-            onClick={() =>
-              setRecordingForId((prev) =>
-                prev === '__new__' ? null : '__new__'
-              )
-            }
-            className={`w-32 px-2.5 py-1.5 rounded-lg text-xs font-mono border flex items-center justify-between shrink-0 ${
-              recordingForId === '__new__'
-                ? 'bg-indigo-500/25 border-indigo-400 text-indigo-100 animate-pulse'
-                : 'bg-white/[0.04] border-white/10 text-slate-200'
-            }`}
-          >
-            <span>
-              {recordingForId === '__new__'
-                ? 'Press key...'
-                : newTierHotkey
-                  ? `Key: ${newTierHotkey}`
-                  : 'Assign key'}
-            </span>
-            <Keyboard className="w-3.5 h-3.5 text-slate-400" />
-          </button>
 
           <button
             type="submit"

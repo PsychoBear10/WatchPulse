@@ -16,6 +16,15 @@ export interface CaseFileIntelFlag {
   message: string;
 }
 
+export interface PeerRankEntry {
+  id: string;
+  hours: number;
+  strikeScore: number;
+  positiveStrikes: number;
+  negativeStrikes: number;
+  rankScore: number;
+}
+
 export interface CaseFileAnalytics {
   caseCode: string;
   archetypeTag: string;
@@ -31,6 +40,9 @@ export interface CaseFileAnalytics {
   tierPeerCount: number;
   tierTopPct: number;
   tierBenchmarkLabel: string;
+  strikeScore: number;
+  positiveStrikes: number;
+  negativeStrikes: number;
   unbackedRecordingsCount: number;
   unbackedRecordingsBytes: number;
   verifiedSources: Array<{
@@ -73,24 +85,57 @@ function parseLocalHourKeyMs(key: string): { ms: number; dayKey: string; dow: nu
   };
 }
 
+export function computeModelStrikeTotals(model: ModelRecord): {
+  strikeScore: number;
+  positiveStrikes: number;
+  negativeStrikes: number;
+} {
+  let positiveStrikes = 0;
+  let negativeStrikes = 0;
+  for (const entry of model.strikeHistory ?? []) {
+    if (entry.verdictAction) continue;
+    if (entry.delta > 0) positiveStrikes += 1;
+    else if (entry.delta < 0) negativeStrikes += 1;
+  }
+  const strikeScore = model.strikeScore ?? 0;
+  return { strikeScore, positiveStrikes, negativeStrikes };
+}
+
+function makePeerRankEntry(model: ModelRecord): PeerRankEntry {
+  const hours = computeActivitySummary(model).tracked30DayHours;
+  const { strikeScore, positiveStrikes, negativeStrikes } = computeModelStrikeTotals(model);
+  // Link active standing & positive/negative strike balance directly with 30d activity
+  const rankScore = hours + strikeScore * 20 + (positiveStrikes - negativeStrikes) * 2;
+  return {
+    id: model.id,
+    hours,
+    strikeScore,
+    positiveStrikes,
+    negativeStrikes,
+    rankScore,
+  };
+}
+
 /**
- * Derives deterministic analytical FBI-dossier intelligence metrics for a Model Case File
- * from her presenceHours map, sync telemetry, tier peers, and Vault overview.
+ * Derives deterministic analytical intelligence metrics for a Model Case File
+ * from her presenceHours map, standing & strikes, sync telemetry, tier peers, and Vault overview.
  */
 export function buildTierPeerHoursIndex(
   allModels: ModelRecord[]
-): Map<string, Array<{ id: string; hours: number }>> {
-  const grouped = new Map<string, Array<{ id: string; hours: number }>>();
+): Map<string, PeerRankEntry[]> {
+  const grouped = new Map<string, PeerRankEntry[]>();
   for (const m of allModels) {
     const bucket = grouped.get(m.tierId) ?? [];
-    bucket.push({
-      id: m.id,
-      hours: computeActivitySummary(m).tracked30DayHours,
-    });
+    bucket.push(makePeerRankEntry(m));
     grouped.set(m.tierId, bucket);
   }
   for (const bucket of grouped.values()) {
-    bucket.sort((a, b) => b.hours - a.hours);
+    bucket.sort(
+      (a, b) =>
+        b.rankScore - a.rankScore ||
+        b.strikeScore - a.strikeScore ||
+        b.hours - a.hours
+    );
   }
   return grouped;
 }
@@ -105,7 +150,7 @@ export function computeCaseFileAnalytics(params: {
   reviewSpreadDays: number;
   isLiveNow: boolean;
   vaultStats?: VaultOverviewData | null;
-  tierPeerHoursIndex?: Map<string, Array<{ id: string; hours: number }>>;
+  tierPeerHoursIndex?: Map<string, PeerRankEntry[]>;
   nowMs?: number;
 }): CaseFileAnalytics {
   const {
@@ -279,24 +324,31 @@ export function computeCaseFileAnalytics(params: {
         )
       : 0;
 
-  // Tier Benchmark Ranking (uses memoized index when available for O(1) lookup at 2k+ models)
+  // Tier Benchmark Ranking (standing + positives/negatives linked with 30d hours)
+  const { strikeScore, positiveStrikes, negativeStrikes } = computeModelStrikeTotals(model);
   const sortedPeers =
     tierPeerHoursIndex?.get(model.tierId) ??
     [...allModels.filter((m) => m.tierId === model.tierId)]
-      .map((p) => ({
-        id: p.id,
-        hours: computeActivitySummary(p).tracked30DayHours,
-      }))
-      .sort((a, b) => b.hours - a.hours);
+      .map(makePeerRankEntry)
+      .sort(
+        (a, b) =>
+          b.rankScore - a.rankScore ||
+          b.strikeScore - a.strikeScore ||
+          b.hours - a.hours
+      );
   const rankIdx = sortedPeers.findIndex((p) => p.id === model.id);
   const tierRank = rankIdx >= 0 ? rankIdx + 1 : 1;
   const tierPeerCount = Math.max(1, sortedPeers.length);
   const tierTopPct = Math.max(1, Math.round((tierRank / tierPeerCount) * 100));
   const tierLabel = tier?.name || inboxName;
+  const standingSummary =
+    strikeScore !== 0 || positiveStrikes > 0 || negativeStrikes > 0
+      ? ` · ${strikeScore > 0 ? `+${strikeScore}` : strikeScore} (+${positiveStrikes}/−${negativeStrikes})`
+      : '';
   const tierBenchmarkLabel =
     tierPeerCount <= 1
-      ? `Only subject in ${tierLabel}`
-      : `#${tierRank} of ${tierPeerCount} · Top ${tierTopPct}% in ${tierLabel}`;
+      ? `Only model in ${tierLabel}${standingSummary}`
+      : `#${tierRank} of ${tierPeerCount} · Top ${tierTopPct}% in ${tierLabel}${standingSummary}`;
 
   // Storage Unbacked Check
   const unbackedRecs = (vaultStats?.recordings ?? []).filter(
@@ -404,6 +456,9 @@ export function computeCaseFileAnalytics(params: {
     tierPeerCount,
     tierTopPct,
     tierBenchmarkLabel,
+    strikeScore,
+    positiveStrikes,
+    negativeStrikes,
     unbackedRecordingsCount,
     unbackedRecordingsBytes,
     verifiedSources,

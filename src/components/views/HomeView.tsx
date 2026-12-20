@@ -12,6 +12,7 @@ import {
   Sparkles,
   Users,
   Video,
+  X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { desktopBridge } from '../../services/bridge';
@@ -29,11 +30,13 @@ import {
   createModelReviewStatusHelper,
   formatRelativeAge,
 } from '../../utils/review';
+import { collectTagCounts, matchesModelQuery, modelHasTag } from '../../utils/tagSearch';
 import { useChunkedRenderLimit, usePersistedState } from '../../utils/viewState';
 import {
   StoryboardHoverOverlay,
   buildVaultScrubByUserMap,
 } from '../common/StoryboardHoverPreview';
+import { TagFilterDropdown } from '../common/TagFilterDropdown';
 
 interface HomeViewProps {
   onOpenCaseFile: (modelId: string) => void;
@@ -53,6 +56,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 }) => {
   const {
     data,
+    allKnownTags,
     liveRoomsByUsername,
     activeRecordingsByUsername,
     dvrStatus,
@@ -63,6 +67,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const [search, setSearch] = usePersistedState('home.search', '');
   const [tierFilter, setTierFilter] = usePersistedState<string>('home.tierFilter', 'all');
+  const [tagFilter, setTagFilter] = usePersistedState<string>('home.tagFilter', 'all');
   const [filterMode, setFilterMode] = usePersistedState<HomeFilterMode>('home.filterMode', 'all');
   const [sortMode, setSortMode] = usePersistedState<HomeSortMode>('home.sortMode', 'live');
   const [density, setDensity] = usePersistedState<'regular' | 'compact'>('home.density', 'regular');
@@ -86,6 +91,14 @@ export const HomeView: React.FC<HomeViewProps> = ({
       setTierFilter('all');
     }
   }, [data.tiers, tierFilter]);
+
+  useEffect(() => {
+    if (tagFilter !== 'all' && !allKnownTags.includes(tagFilter)) {
+      setTagFilter('all');
+    }
+  }, [allKnownTags, tagFilter]);
+
+  const tagStats = useMemo(() => collectTagCounts(data.models), [data.models]);
 
   const thumbDepsKey = useMemo(
     () => data.models.map((m) => `${m.id}:${m.thumbnail}`).join('|'),
@@ -259,18 +272,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
   }, [enrichedModels]);
 
   const filteredModels = useMemo(() => {
-    const q = search.trim().toLowerCase();
     const list = enrichedModels.filter((item) => {
       if (tierFilter !== 'all' && item.model.tierId !== tierFilter) return false;
+      if (!modelHasTag(item.model, tagFilter)) return false;
       if (filterMode === 'live' && !item.isLive) return false;
       if (filterMode === 'due' && !item.review.isDueForReview) return false;
       if (filterMode === 'usual' && !item.usual.isUsuallyLiveNow) return false;
       if (filterMode === 'review' && !item.model.pendingTierReview) return false;
       if (filterMode === 'dvr' && !item.isAutoDvr) return false;
-      if (q) {
-        const hay = `${item.model.username} ${item.model.displayName} ${item.model.notes} ${item.model.tags.join(' ')}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+      if (!matchesModelQuery(item.model, search)) return false;
       return true;
     });
 
@@ -317,13 +327,13 @@ export const HomeView: React.FC<HomeViewProps> = ({
     });
 
     return list;
-  }, [enrichedModels, search, tierFilter, filterMode, sortMode]);
+  }, [enrichedModels, search, tagFilter, tierFilter, filterMode, sortMode]);
 
   const homeChunked = useChunkedRenderLimit(
     filteredModels.length,
     36,
     24,
-    `${tierFilter}|${filterMode}|${sortMode}|${search}`
+    `${tierFilter}|${tagFilter}|${filterMode}|${sortMode}|${search}`
   );
 
   return (
@@ -356,9 +366,19 @@ export const HomeView: React.FC<HomeViewProps> = ({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search models..."
-              className="studio-input text-xs !pl-8 !py-1.5"
+              placeholder="Search models or #tags..."
+              className="studio-input text-xs !pl-8 !pr-7 !py-1.5"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                title="Clear search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
           </div>
 
           {/* Tier Filter */}
@@ -366,6 +386,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             value={tierFilter}
             onChange={(e) => setTierFilter(e.target.value)}
             title="Filter by playlist / tier"
+            data-tour="home-tier-filter"
             className="studio-input !w-auto text-xs !py-1.5 cursor-pointer"
           >
             <option value="all">All Tiers</option>
@@ -376,6 +397,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
               </option>
             ))}
           </select>
+
+          {/* Tag Filter */}
+          <TagFilterDropdown
+            value={tagFilter}
+            onChange={setTagFilter}
+            tagStats={tagStats}
+            className="w-36"
+            dataTour="home-tag-filter"
+          />
 
           {/* Status Filter Pills */}
           <div className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5">
@@ -457,6 +487,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             type="button"
             onClick={onAddModel}
             title="Add Model"
+            data-tour="home-add-model"
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-all active:scale-95"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -480,7 +511,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 ? 'Add a model to create her Case File and start tracking.'
                 : 'Try clearing the search or switching filters.'}
             </div>
-            {data.models.length === 0 && (
+            {data.models.length === 0 ? (
               <button
                 type="button"
                 onClick={onAddModel}
@@ -488,6 +519,20 @@ export const HomeView: React.FC<HomeViewProps> = ({
               >
                 <Plus className="w-3.5 h-3.5" />
                 Add First Model
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setTierFilter('all');
+                  setTagFilter('all');
+                  setFilterMode('all');
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-slate-200"
+              >
+                <X className="w-3.5 h-3.5" />
+                Reset Filters
               </button>
             )}
           </div>
@@ -841,6 +886,53 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           </div>
                         </div>
                       </div>
+
+                      {(() => {
+                        const manual = model.tags ?? [];
+                        const liveOnly = (model.liveTags ?? []).filter(
+                          (lt) => !manual.some((mt) => mt.toLowerCase() === lt.toLowerCase())
+                        );
+                        const combined = [
+                          ...manual.map((t) => ({ tag: t, live: false })),
+                          ...liveOnly.map((t) => ({ tag: t, live: true })),
+                        ];
+                        if (combined.length === 0) return null;
+                        const visibleTags = combined.slice(0, density === 'compact' ? 2 : 3);
+                        const extraCount = combined.length - visibleTags.length;
+                        return (
+                          <div
+                            className="flex flex-wrap items-center gap-1"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {visibleTags.map(({ tag, live }) => (
+                              <button
+                                key={`${live ? 'l' : 'm'}-${tag}`}
+                                type="button"
+                                onClick={() =>
+                                  setTagFilter((prev) =>
+                                    prev.toLowerCase() === tag.toLowerCase() ? 'all' : tag
+                                  )
+                                }
+                                title={`Filter by #${tag}`}
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-medium border truncate max-w-[100px] transition-colors ${
+                                  tagFilter.toLowerCase() === tag.toLowerCase()
+                                    ? 'bg-indigo-600 text-white border-indigo-400'
+                                    : live
+                                      ? 'bg-cyan-500/15 text-cyan-200 border-cyan-500/30 hover:bg-cyan-500/25'
+                                      : 'bg-indigo-500/15 text-indigo-200 border-indigo-500/30 hover:bg-indigo-500/25'
+                                }`}
+                              >
+                                #{tag}
+                              </button>
+                            ))}
+                            {extraCount > 0 && (
+                              <span className="text-[9px] text-[var(--text-muted)] font-mono">
+                                +{extraCount}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       <div className="pt-2 border-t border-white/[0.07] flex items-center justify-between gap-2 text-[11px] text-slate-400">
                         <span className="inline-flex items-center gap-1">

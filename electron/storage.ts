@@ -50,7 +50,7 @@ export const DEFAULT_LIVE_FEED: LiveFeedConfig = {
 export const DEFAULT_TRAY_SETTINGS: TraySettings = {
   minimizeToTray: true,
   closeToTray: true,
-  launchOnStartup: false,
+  launchOnStartup: true,
   startMinimizedInTray: true,
 };
 
@@ -210,7 +210,8 @@ export function createDefaultAppData(): AppData {
       confirmDelete: true,
       deckSourceFilter: '__due__',
       triageDefaultMigrated: true,
-      showKeyboardHints: true,
+      hasCompletedOnboarding: false,
+      trayDaemonDefaultsMigrated: true,
       defaultReviewCadenceDays: 14,
       reviewSpreadDays: 7,
       staleOfflineDays: 30,
@@ -219,7 +220,6 @@ export function createDefaultAppData(): AppData {
       defaultDemoThreshold: 3,
       autoDropOfflineStreams: false,
       autoCheckUpdates: true,
-      telemetryEnabled: true,
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',
@@ -273,7 +273,8 @@ function sanitizeModelRecord(
   m: Record<string, unknown>,
   idx: number,
   validTierIds: Set<string>,
-  now: string
+  now: string,
+  topTierId?: string
 ): ModelRecord {
   const tierId =
     typeof m.tierId === 'string' && validTierIds.has(m.tierId)
@@ -286,6 +287,17 @@ function sanitizeModelRecord(
         .map((tag) => tag.trim())
         .filter(Boolean)
     : [];
+
+  const liveTags = Array.isArray(m.liveTags)
+    ? Array.from(
+        new Set(
+          m.liveTags
+            .filter((tag): tag is string => typeof tag === 'string')
+            .map((tag) => tag.trim().toLowerCase().replace(/^#+/, ''))
+            .filter(Boolean)
+        )
+      ).slice(0, 25)
+    : undefined;
 
   const customLinks = Array.isArray(m.customLinks)
     ? m.customLinks
@@ -450,9 +462,10 @@ function sanitizeModelRecord(
       ? `https://chaturbate.com/${encodeURIComponent(cleanHandle)}/`
       : '');
 
+  const isTopTier = Boolean(topTierId && tierId === topTierId);
   const clampScore = (v: unknown): number =>
     typeof v === 'number' && Number.isFinite(v)
-      ? Math.max(-10, Math.min(10, Math.round(v)))
+      ? Math.max(-10, Math.min(isTopTier ? 9999 : 10, Math.round(v)))
       : 0;
   const strikeScore = clampScore(m.strikeScore);
   const strikeHistory: ModelStrikeEntry[] | undefined = Array.isArray(m.strikeHistory)
@@ -538,6 +551,7 @@ function sanitizeModelRecord(
     thumbnail: typeof m.thumbnail === 'string' ? m.thumbnail : '',
     notes: typeof m.notes === 'string' ? m.notes : '',
     tags,
+    ...(liveTags && liveTags.length > 0 ? { liveTags } : {}),
     customLinks,
     createdAt: isValidIsoTimestamp(m.createdAt) ? m.createdAt : now,
     updatedAt: isValidIsoTimestamp(m.updatedAt) ? m.updatedAt : now,
@@ -702,6 +716,7 @@ export function sanitizeAppData(raw: unknown): AppData {
 
   const validTierIds = new Set(tiers.map((t) => t.id));
   validTierIds.add('inbox');
+  const topTierId = tiers[0]?.id;
 
   const now = new Date().toISOString();
   const seenModelIds = new Set<string>();
@@ -710,7 +725,7 @@ export function sanitizeAppData(raw: unknown): AppData {
 
   if (Array.isArray(raw.models)) {
     raw.models.filter(isRecord).forEach((m, idx) => {
-      const sanitized = sanitizeModelRecord(m, idx, validTierIds, now);
+      const sanitized = sanitizeModelRecord(m, idx, validTierIds, now, topTierId);
       if (!sanitized.username) return;
       const unameKey = sanitized.username.toLowerCase();
       if (seenUsernames.has(unameKey)) return;
@@ -745,7 +760,7 @@ export function sanitizeAppData(raw: unknown): AppData {
   const trashedModels: ModelRecord[] = [];
   if (Array.isArray(raw.trashedModels)) {
     raw.trashedModels.filter(isRecord).forEach((m, idx) => {
-      const sanitized = sanitizeModelRecord(m, idx, validTierIds, now);
+      const sanitized = sanitizeModelRecord(m, idx, validTierIds, now, topTierId);
       if (!sanitized.username) return;
       const unameKey = sanitized.username.toLowerCase();
       if (seenUsernames.has(unameKey)) return;
@@ -794,10 +809,11 @@ export function sanitizeAppData(raw: unknown): AppData {
       return isValid ? normalized : '__due__';
     })(),
     triageDefaultMigrated: true,
-    showKeyboardHints:
-      typeof settingsRaw.showKeyboardHints === 'boolean'
-        ? settingsRaw.showKeyboardHints
-        : true,
+    hasCompletedOnboarding:
+      typeof settingsRaw.hasCompletedOnboarding === 'boolean'
+        ? settingsRaw.hasCompletedOnboarding
+        : false,
+    trayDaemonDefaultsMigrated: true,
     defaultReviewCadenceDays:
       typeof settingsRaw.defaultReviewCadenceDays === 'number' &&
       Number.isFinite(settingsRaw.defaultReviewCadenceDays) &&
@@ -834,10 +850,6 @@ export function sanitizeAppData(raw: unknown): AppData {
     autoCheckUpdates:
       typeof settingsRaw.autoCheckUpdates === 'boolean'
         ? settingsRaw.autoCheckUpdates
-        : true,
-    telemetryEnabled:
-      typeof settingsRaw.telemetryEnabled === 'boolean'
-        ? settingsRaw.telemetryEnabled
         : true,
     urlTemplates: {
       cbhours:
@@ -926,6 +938,15 @@ export function sanitizeAppData(raw: unknown): AppData {
         : 'dark') as ThemeMode,
     tray: (() => {
       const trayRaw = isRecord(settingsRaw.tray) ? settingsRaw.tray : {};
+      const trayMigrated = settingsRaw.trayDaemonDefaultsMigrated === true;
+      if (!trayMigrated) {
+        return {
+          minimizeToTray: true,
+          closeToTray: true,
+          launchOnStartup: true,
+          startMinimizedInTray: true,
+        };
+      }
       return {
         minimizeToTray:
           typeof trayRaw.minimizeToTray === 'boolean'
@@ -1158,7 +1179,12 @@ export class JsonStorageService {
 
   constructor(
     private readonly userDataDir: string,
-    private readonly legacyUserDataDirs: string[] = []
+    private readonly legacyUserDataDirs: string[] = [],
+    private readonly onDiagnostic?: (
+      level: 'ERROR' | 'WARN' | 'INFO',
+      event: string,
+      details?: unknown
+    ) => void
   ) {
     this.filePath = path.join(userDataDir, DATA_FILE_NAME);
     this.backupPath = path.join(userDataDir, BACKUP_FILE_NAME);
@@ -1244,6 +1270,9 @@ export class JsonStorageService {
       try {
         await fs.access(legacyPrimary);
         await fs.copyFile(legacyPrimary, this.filePath);
+        this.onDiagnostic?.('INFO', 'Migrated legacy modelsort-data.json into WatchPulse storage', {
+          fromDir: dir,
+        });
         try {
           await fs.access(legacyBackup);
           await fs.copyFile(legacyBackup, this.backupPath);
@@ -1287,6 +1316,9 @@ export class JsonStorageService {
       const parsed = JSON.parse(content);
       const cleaned = sanitizeAppData(parsed);
       this.captureExpiredTrash(parsed, cleaned);
+      if (isRecord(parsed) && isRecord(parsed.settings) && parsed.settings.trayDaemonDefaultsMigrated !== true) {
+        this.onDiagnostic?.('INFO', 'Migrated v4.1.6 tray daemon defaults on startup load');
+      }
       return cleaned;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -1314,6 +1346,9 @@ export class JsonStorageService {
         const repaired = sanitizeAppData(parsedBackup);
         this.captureExpiredTrash(parsedBackup, repaired);
         await this.writePrimaryOnly(repaired).catch(() => {});
+        this.onDiagnostic?.('WARN', 'Primary data JSON was corrupt; recovered cleanly from backup', {
+          recoveredModels: repaired.models.length,
+        });
         return repaired;
       } catch {
         // Preserve corrupted backup file if it also failed
@@ -1327,6 +1362,7 @@ export class JsonStorageService {
           // ignore if backup was missing or unreadable
         }
         const fallback = createDefaultAppData();
+        this.onDiagnostic?.('ERROR', 'Both primary and backup storage JSON were unreadable; reset to defaults');
         await this.save(fallback);
         return fallback;
       }

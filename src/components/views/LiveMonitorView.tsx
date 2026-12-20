@@ -5,8 +5,6 @@ import {
   CalendarClock,
   Camera,
   CheckSquare,
-  ChevronDown,
-  ChevronRight,
   Circle,
   Clock,
   EyeOff,
@@ -20,30 +18,26 @@ import {
   PanelLeftOpen,
   Pencil,
   PictureInPicture2,
-  Pin,
-  PinOff,
   Play,
   Plus,
   Radio,
   RefreshCw,
   RotateCcw,
-  Search,
   SkipBack,
   SkipForward,
   Sliders,
-  SlidersHorizontal,
   Sparkles,
   Square,
   Users,
   UserX,
   Volume2,
   VolumeX,
-  Zap,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { desktopBridge } from '../../services/bridge';
-import { LiveRoomInfo, ModelRecord, PipState } from '../../types/models';
+import { ModelRecord, PipState } from '../../types/models';
 import {
+  computeActivitySummary,
   getUsuallyLiveNowMeta,
   UsuallyLiveNowMeta,
 } from '../../utils/activityStats';
@@ -55,14 +49,20 @@ import {
 } from '../../utils/liveMonitorSort';
 import {
   DEFAULT_REVIEW_SPREAD_DAYS,
-  ReviewStatus,
   createModelReviewStatusHelper,
   formatRelativeAge,
 } from '../../utils/review';
+import { collectTagCounts, matchesModelQuery, modelHasTag } from '../../utils/tagSearch';
 import { readPersistedViewState, usePersistedState, writePersistedViewState } from '../../utils/viewState';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LiveStreamPlayer } from '../common/LiveStreamPlayer';
 import { ModelAvatar } from '../common/ModelAvatar';
+import {
+  LiveMonitorSidebar,
+  SidebarModelEntry,
+  SidebarSortMode,
+  SidebarTierGroup,
+} from './LiveMonitorSidebar';
 
 type MonitorLayoutMode = 'grid' | 'wall' | 'single';
 type GridShowFilter = 'public' | 'online' | 'usually_now' | 'all';
@@ -82,21 +82,6 @@ interface LiveMonitorViewProps {
   onOpenScheduleMatrix?: () => void;
   returnLabel?: string | null;
   onReturnBack?: () => void;
-}
-
-interface TierGroup {
-  id: string;
-  name: string;
-  color: string;
-  hotkey: string;
-  items: Array<{
-    model: ModelRecord;
-    live?: LiveRoomInfo;
-    isDue: boolean;
-    review: ReviewStatus;
-    usuallyNow: UsuallyLiveNowMeta;
-  }>;
-  liveCount: number;
 }
 
 function getShowStatusMeta(show?: string): {
@@ -193,6 +178,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 }) => {
   const {
     data,
+    allKnownTags,
     liveRoomsByUsername,
     livePollingState,
     batchActivitySyncState,
@@ -218,8 +204,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [railOpen, setRailOpen] = usePersistedState('live.railOpen', true);
   const [search, setSearch] = usePersistedState('live.search', '');
   const [tierFilter, setTierFilter] = usePersistedState<string>('live.tierFilter', 'all');
+  const [tagFilter, setTagFilter] = usePersistedState<string>('live.tagFilter', 'all');
   const [onlyLive, setOnlyLive] = usePersistedState('live.onlyLive', false);
   const [dueOnly, setDueOnly] = usePersistedState('live.dueOnly', false);
+  const [dvrOnly, setDvrOnly] = usePersistedState('live.dvrOnly', false);
+  const [sidebarSortMode, setSidebarSortMode] = usePersistedState<SidebarSortMode>(
+    'live.sidebarSortMode',
+    'viewers'
+  );
   const [scheduleHourKey, setScheduleHourKey] = useState(() => new Date().getHours());
   const [collapsedTierIds, setCollapsedTierIds] = usePersistedState<string[]>(
     'live.collapsedTierIds',
@@ -417,16 +409,58 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     return map;
   }, [data.models, scheduleHourKey]);
 
-  const enrichedModels = useMemo(() => {
+  useEffect(() => {
+    if (tagFilter !== 'all' && !allKnownTags.includes(tagFilter)) {
+      setTagFilter('all');
+    }
+  }, [allKnownTags, tagFilter]);
+
+  const tagStats = useMemo(() => collectTagCounts(data.models), [data.models]);
+
+  const enrichedModels = useMemo<SidebarModelEntry[]>(() => {
     return data.models.map((model) => {
       const live = liveRoomsByUsername[model.username.toLowerCase()];
       const review = reviewHelper.getStatus(model, Boolean(live));
       const usuallyNow =
         usuallyNowMetaMap.get(model.id) ||
         getCachedUsuallyLiveNowMeta(model, new Date(), scheduleHourKey);
-      return { model, live, isDue: review.isDueForReview, review, usuallyNow };
+      const tracked30dHours = computeActivitySummary(model).tracked30DayHours;
+      const tierAutoDvr = Boolean(tierMap.get(model.tierId)?.autoDvr);
+      const isAutoDvr = Boolean(model.autoDvr || tierAutoDvr);
+      return {
+        model,
+        live,
+        isDue: review.isDueForReview,
+        review,
+        usuallyNow,
+        tracked30dHours,
+        isAutoDvr,
+      };
     });
-  }, [data.models, liveRoomsByUsername, reviewHelper, scheduleHourKey, usuallyNowMetaMap]);
+  }, [data.models, liveRoomsByUsername, reviewHelper, scheduleHourKey, tierMap, usuallyNowMetaMap]);
+
+  const enrichedModelsById = useMemo(() => {
+    const map = new Map<string, SidebarModelEntry>();
+    for (const item of enrichedModels) {
+      map.set(item.model.id, item);
+    }
+    return map;
+  }, [enrichedModels]);
+
+  const liveCountByTier = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of enrichedModels) {
+      if (item.live) {
+        map.set(item.model.tierId, (map.get(item.model.tierId) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [enrichedModels]);
+
+  const totalDvrCount = useMemo(
+    () => enrichedModels.filter((item) => item.isAutoDvr).length,
+    [enrichedModels]
+  );
 
   const totalLiveCount = useMemo(
     () => enrichedModels.filter((item) => Boolean(item.live)).length,
@@ -471,36 +505,25 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   }, [totalLiveCount, totalPublicLiveCount]);
 
   // Group filtered models strictly per Watchlist / Tier for the sidebar
-  const groupedByWatchlist = useMemo<TierGroup[]>(() => {
-    const q = search.trim().toLowerCase();
-    const matchesQuery = (model: ModelRecord, live?: LiveRoomInfo) => {
-      if (!q) return true;
-      return `${model.username} ${model.displayName} ${model.notes} ${model.tags.join(' ')} ${live?.roomSubject ?? ''}`
-        .toLowerCase()
-        .includes(q);
-    };
-
+  const groupedByWatchlist = useMemo<SidebarTierGroup[]>(() => {
     const defs: Array<{
       id: string;
       name: string;
       color: string;
-      hotkey: string;
     }> = [
       ...sortedTiers.map((t) => ({
         id: t.id,
         name: t.name,
         color: t.color,
-        hotkey: t.hotkey,
       })),
       {
         id: 'inbox',
         name: data.inbox.name,
         color: data.inbox.color,
-        hotkey: data.inbox.hotkey,
       },
     ];
 
-    const groups: TierGroup[] = [];
+    const groups: SidebarTierGroup[] = [];
 
     for (const def of defs) {
       if (tierFilter !== 'all' && tierFilter !== def.id) continue;
@@ -514,11 +537,21 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         .filter((item) => {
           if (onlyLive && !item.live) return false;
           if (dueOnly && !item.isDue) return false;
-          return matchesQuery(item.model, item.live);
+          if (dvrOnly && !item.isAutoDvr) return false;
+          if (!modelHasTag(item.model, tagFilter)) return false;
+          return matchesModelQuery(item.model, search, [item.live?.roomSubject]);
         })
         .sort((a, b) => {
           if (Boolean(a.live) !== Boolean(b.live)) return a.live ? -1 : 1;
-          if (a.live && b.live && b.live.numUsers !== a.live.numUsers) {
+          if (sidebarSortMode === 'hours') {
+            if (b.tracked30dHours !== a.tracked30dHours) {
+              return b.tracked30dHours - a.tracked30dHours;
+            }
+          } else if (sidebarSortMode === 'name') {
+            return (a.model.displayName || a.model.username).localeCompare(
+              b.model.displayName || b.model.username
+            );
+          } else if (a.live && b.live && b.live.numUsers !== a.live.numUsers) {
             return b.live.numUsers - a.live.numUsers;
           }
           return a.model.order - b.model.order;
@@ -526,7 +559,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
       if (
         filteredItems.length === 0 &&
-        (onlyLive || dueOnly || q)
+        (onlyLive || dueOnly || dvrOnly || tagFilter !== 'all' || search.trim().length > 0)
       ) {
         continue;
       }
@@ -535,9 +568,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         id: def.id,
         name: def.name,
         color: def.color,
-        hotkey: def.hotkey,
         items: filteredItems,
         liveCount: liveInTier,
+        totalCount: allInTier.length,
       });
     }
 
@@ -545,10 +578,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   }, [
     data.inbox,
     dueOnly,
+    dvrOnly,
     enrichedModels,
     onlyLive,
     search,
+    sidebarSortMode,
     sortedTiers,
+    tagFilter,
     tierFilter,
   ]);
 
@@ -557,15 +593,16 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     [groupedByWatchlist]
   );
 
-  // Watchlist Grid cards (CBExplorer-style filtering by tier + show state + search)
+  // Watchlist Grid cards (left-panel search/tag/tier filters + top show filter)
   const gridCards = useMemo(() => {
-    const q = search.trim().toLowerCase();
     return enrichedModels
       .filter((item) => {
         if (tierFilter !== 'all' && item.model.tierId !== tierFilter) {
           return false;
         }
         if (dueOnly && !item.isDue) return false;
+        if (dvrOnly && !item.isAutoDvr) return false;
+        if (!modelHasTag(item.model, tagFilter)) return false;
         if (gridShowFilter === 'public') {
           if (!item.live || !getShowStatusMeta(item.live.currentShow).isPublic) {
             return false;
@@ -575,12 +612,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         } else if (gridShowFilter === 'usually_now') {
           if (!item.usuallyNow.isUsuallyLiveNow) return false;
         }
-        if (q) {
-          const hay =
-            `${item.model.username} ${item.model.displayName} ${item.model.notes} ${item.model.tags.join(' ')} ${item.live?.roomSubject ?? ''}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
+        return matchesModelQuery(item.model, search, [item.live?.roomSubject]);
       })
       .sort((a, b) =>
         compareMonitorTierPriority(
@@ -598,7 +630,12 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           { prioritizeUsuallyNowScore: gridShowFilter === 'usually_now' }
         )
       );
-  }, [dueOnly, enrichedModels, gridShowFilter, search, tierFilter, tierOrderMap]);
+  }, [dueOnly, dvrOnly, enrichedModels, gridShowFilter, search, tagFilter, tierFilter, tierOrderMap]);
+
+  const firstLiveGridId = useMemo(
+    () => gridCards.find((c) => Boolean(c.live))?.model.id ?? null,
+    [gridCards]
+  );
 
   const activeModel = useMemo(() => {
     if (selectedModelId) {
@@ -1008,385 +1045,80 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
   return (
     <div className="flex-1 flex min-h-0 overflow-hidden bg-canvas">
-      {/* Left Watchlist-Grouped Sidebar — 3D Opaque Liquid Glass Floating */}
+      {/* Left Watchlist-Grouped Sidebar — 3-Zone Dynamic Command Rail */}
       {railOpen && (
-        <aside className="w-72 lg:w-80 shrink-0 my-2 ml-2.5 mb-2.5 rounded-2xl liquid-sidebar-3d flex flex-col min-h-0 overflow-hidden z-10 transition-all duration-300">
-          <div className="p-3 border-b border-white/[0.08] bg-white/[0.02] backdrop-blur-md space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => setOnlyLive((prev) => !prev)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all ${
-                  onlyLive
-                    ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/45 shadow-[0_0_14px_-4px_rgba(16,185,129,0.5)]'
-                    : 'bg-white/[0.05] text-slate-300 border-white/10 hover:border-white/20'
-                }`}
-              >
-                <span
-                  className={`w-2 h-2 rounded-full ${
-                    onlyLive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
-                  }`}
-                />
-                {onlyLive
-                  ? `Only Live (${totalLiveCount})`
-                  : `All Watchlists (${data.models.length})`}
-              </button>
-
-              <div className="flex items-center gap-1">
-                {totalDueCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setDueOnly((v) => !v)}
-                    title="Filter to models due for periodic re-sort"
-                    className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[10px] font-semibold border transition-colors ${
-                      dueOnly
-                        ? 'bg-amber-500/25 text-amber-200 border-amber-400/50'
-                        : 'bg-amber-500/10 text-amber-300 border-amber-500/25 hover:bg-amber-500/20'
-                    }`}
-                  >
-                    <Zap className="w-3 h-3" />
-                    {totalDueCount}
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={onOpenTierManager}
-                  title="Edit Watchlists / Playlists & Hotkeys (Ctrl+T)"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 border border-white/10"
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setRailOpen(false)}
-                  title="Hide Watchlist sidebar"
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 border border-white/10"
-                >
-                  <PanelLeftClose className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search live / watchlist..."
-                className="studio-input text-xs pl-8 py-1.5"
-              />
-            </div>
-
-            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-              <button
-                type="button"
-                onClick={() => setTierFilter('all')}
-                className={`px-2 py-1 rounded-md text-[10px] font-medium shrink-0 border transition-colors ${
-                  tierFilter === 'all'
-                    ? 'bg-indigo-500/25 text-indigo-200 border-indigo-500/40'
-                    : 'bg-white/[0.03] text-slate-400 border-white/[0.08] hover:text-white'
-                }`}
-              >
-                All
-              </button>
-              {sortedTiers.map((t) => {
-                const liveInT = enrichedModels.filter(
-                  (i) => i.model.tierId === t.id && Boolean(i.live)
-                ).length;
-                const active = tierFilter === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setTierFilter(t.id)}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-medium shrink-0 border transition-colors ${
-                      active
-                        ? 'bg-white/15 text-white border-white/30'
-                        : 'bg-white/[0.03] text-slate-300 border-white/[0.08] hover:border-white/20'
-                    }`}
-                  >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full"
-                      style={{ backgroundColor: t.color }}
-                    />
-                    <span>{t.name}</span>
-                    {liveInT > 0 && (
-                      <span className="text-emerald-300 font-bold">
-                        {liveInT}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                onClick={() => setTierFilter('inbox')}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-medium shrink-0 border transition-colors ${
-                  tierFilter === 'inbox'
-                    ? 'bg-white/15 text-white border-white/30'
-                    : 'bg-white/[0.03] text-slate-400 border-white/[0.08] hover:text-white'
-                }`}
-              >
-                <span>{data.inbox.name}</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Grouped Watchlists Sidebar List */}
-          <div className="flex-1 overflow-y-auto p-2 space-y-2.5">
-            {onlyLive && totalLiveCount === 0 ? (
-              <div className="p-4 rounded-xl bg-white/[0.03] border border-white/[0.07] text-center space-y-2.5">
-                <p className="text-xs font-medium text-slate-200">
-                  {livePollingState.loading
-                    ? 'Syncing live status across watchlists...'
-                    : 'No models currently live right now'}
-                </p>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Click <strong>Sync</strong> at top-right to fetch live streams, or view all offline &amp; saved models.
-                </p>
-                <div className="flex flex-col gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => void refreshLiveFeed(true)}
-                    disabled={livePollingState.loading}
-                    className="w-full py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50"
-                  >
-                    {livePollingState.loading ? 'Syncing...' : 'Sync Live Now'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOnlyLive(false)}
-                    className="w-full py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] hover:bg-white/[0.1] text-slate-200"
-                  >
-                    Show All Watchlists ({data.models.length})
-                  </button>
-                </div>
-              </div>
-            ) : groupedByWatchlist.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500 space-y-2">
-                <p>No models match the active filters.</p>
-                {data.models.length === 0 ? (
-                  <button
-                    type="button"
-                    onClick={onOpenImport}
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 text-white"
-                  >
-                    Import Models
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOnlyLive(false);
-                      setDueOnly(false);
-                      setTierFilter('all');
-                      setSearch('');
-                    }}
-                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] text-slate-200"
-                  >
-                    Reset Filters
-                  </button>
-                )}
-              </div>
-            ) : (
-              groupedByWatchlist.map((group) => {
-                const isCollapsed = collapsedTiers.has(group.id);
-                return (
-                  <div key={group.id} className="space-y-1">
-                    <div className="flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.07] border border-white/[0.08] shadow-[0_2px_8px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.08)] transition-all">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setCollapsedTierIds((prev) =>
-                            prev.includes(group.id)
-                              ? prev.filter((id) => id !== group.id)
-                              : [...prev, group.id]
-                          )
-                        }
-                        className="flex items-center gap-1.5 min-w-0 text-left flex-1"
-                      >
-                        {isCollapsed ? (
-                          <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        ) : (
-                          <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        )}
-                        <span
-                          className="w-2 h-2 rounded-full shrink-0"
-                          style={{ backgroundColor: group.color }}
-                        />
-                        <span className="text-[11px] font-semibold text-slate-100 truncate">
-                          {group.name}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-black/40 text-slate-300">
-                          {group.items.length}
-                        </span>
-                        {group.liveCount > 0 && !onlyLive && (
-                          <span className="text-[10px] font-semibold text-emerald-400">
-                            · {group.liveCount} live
-                          </span>
-                        )}
-                      </button>
-
-                      {group.liveCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            pullOnlineToWall(
-                              group.items.map((i) => i.model),
-                              group.name
-                            )
-                          }
-                          title={`Pull ${group.name} online models into Watch Wall`}
-                          className="p-1 rounded text-slate-400 hover:text-indigo-300 hover:bg-white/10 shrink-0"
-                        >
-                          <LayoutGrid className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
-
-                    {!isCollapsed && (
-                      <div className="space-y-1 pl-1">
-                        {group.items.map(({ model, live, isDue, review, usuallyNow }) => {
-                          const isSelected =
-                            activeModel?.id === model.id &&
-                            layoutMode === 'single';
-                          const isPinned = pinnedModelIds.has(model.id) || wallIds.includes(model.id);
-
-                          return (
-                            <div
-                              key={model.id}
-                              onClick={() => {
-                                onSelectModel(model.id);
-                                setLayoutMode('single');
-                              }}
-                              className={`group flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl cursor-pointer border transition-all ${
-                                isSelected
-                                  ? 'bg-indigo-500/15 border-indigo-500/40'
-                                  : 'bg-transparent border-transparent hover:bg-white/[0.04] hover:border-white/[0.07]'
-                              }`}
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <ModelAvatar
-                                  username={model.username}
-                                  displayName={model.displayName}
-                                  thumbnail={
-                                    live?.imageUrl || model.thumbnail
-                                  }
-                                  size="xs"
-                                  accentColor={group.color}
-                                />
-                                <div className="min-w-0">
-                                  <div className="flex items-center gap-1.5 min-w-0">
-                                    {live ? (
-                                      <span
-                                        title={`${live.currentShow} (${live.numUsers} viewers)`}
-                                        className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0"
-                                      />
-                                    ) : (
-                                      <span
-                                        title="Offline"
-                                        className="w-2 h-2 rounded-full bg-slate-600/70 shrink-0"
-                                      />
-                                    )}
-                                    <span className="text-xs font-medium text-white truncate">
-                                      {model.displayName || model.username}
-                                    </span>
-                                    {!live && review.offlineBadge === 'red' && (
-                                      <span
-                                        title={`Offline for ${review.daysOffline ?? 30}+ days (over 1 month)`}
-                                        className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-rose-950/90 text-rose-200 border-rose-400/55"
-                                      >
-                                        Offline 1mo+
-                                      </span>
-                                    )}
-                                    {!live && review.offlineBadge === 'pink' && (
-                                      <span
-                                        title={`Offline for ${review.daysOffline ?? 14} days (over 2 weeks)`}
-                                        className="px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 bg-pink-950/85 text-pink-200 border-pink-400/50"
-                                      >
-                                        Offline 2w+
-                                      </span>
-                                    )}
-                                    {usuallyNow.isUsuallyLiveNow && (
-                                      <span
-                                        title={usuallyNow.label}
-                                        className={`px-1.5 py-0.5 rounded text-[9px] font-semibold border shrink-0 ${
-                                          usuallyNow.isExpectedSoon
-                                            ? 'bg-cyan-950/85 text-cyan-200 border-cyan-400/55'
-                                            : 'bg-indigo-950/85 text-indigo-200 border-indigo-400/55'
-                                        }`}
-                                      >
-                                        {usuallyNow.badgeText || 'Usual'} · {usuallyNow.confidencePct}%
-                                      </span>
-                                    )}
-                                    {isDue && (
-                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold border bg-orange-950/85 text-orange-200 border-orange-400/50">
-                                        Due
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-400 truncate">
-                                    <span>@{model.username}</span>
-                                    {live && live.numUsers > 0 && (
-                                      <span className="text-emerald-300/90 inline-flex items-center gap-0.5 font-sans">
-                                        <Users className="w-2.5 h-2.5" />
-                                        {live.numUsers}
-                                      </span>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  togglePin(model.id);
-                                }}
-                                title={
-                                  isPinned
-                                    ? 'Remove from Watch Wall'
-                                    : 'Add to Silent Watch Wall'
-                                }
-                                className={`p-1 rounded-md transition-colors shrink-0 ${
-                                  isPinned
-                                    ? 'text-indigo-300 bg-indigo-500/20'
-                                    : 'text-slate-500 opacity-0 group-hover:opacity-100 hover:text-white hover:bg-white/10'
-                                }`}
-                              >
-                                {isPinned ? (
-                                  <PinOff className="w-3 h-3" />
-                                ) : (
-                                  <Pin className="w-3 h-3" />
-                                )}
-                              </button>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {totalDueCount > 0 && (
-            <div className="p-2.5 border-t border-white/[0.08] bg-white/[0.02]">
-              <button
-                type="button"
-                onClick={onJumpToResortDue}
-                className="w-full py-1.5 rounded-xl text-xs font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/35 inline-flex items-center justify-center gap-1.5 shadow-sm transition-all"
-              >
-                <Zap className="w-3.5 h-3.5" />
-                Rapid Re-Sort {totalDueCount} Due Model(s)
-              </button>
-            </div>
-          )}
-        </aside>
+        <LiveMonitorSidebar
+          totalModelsCount={data.models.length}
+          totalLiveCount={totalLiveCount}
+          totalDueCount={totalDueCount}
+          totalDvrCount={totalDvrCount}
+          onlyLive={onlyLive}
+          onSetOnlyLive={setOnlyLive}
+          dueOnly={dueOnly}
+          onToggleDueOnly={() => setDueOnly((v) => !v)}
+          dvrOnly={dvrOnly}
+          onToggleDvrOnly={() => setDvrOnly((v) => !v)}
+          sortMode={sidebarSortMode}
+          onCycleSortMode={() =>
+            setSidebarSortMode((prev) =>
+              prev === 'viewers' ? 'hours' : prev === 'hours' ? 'name' : 'viewers'
+            )
+          }
+          search={search}
+          onSearchChange={setSearch}
+          tierFilter={tierFilter}
+          onTierFilterChange={setTierFilter}
+          tagFilter={tagFilter}
+          onTagFilterChange={setTagFilter}
+          tagStats={tagStats}
+          sortedTiers={sortedTiers}
+          inboxName={data.inbox.name}
+          liveCountByTier={liveCountByTier}
+          groupedByWatchlist={groupedByWatchlist}
+          activeRecordingsByUsername={activeRecordingsByUsername}
+          enrichedModelsById={enrichedModelsById}
+          collapsedTiers={collapsedTiers}
+          onToggleCollapseTier={(groupId) =>
+            setCollapsedTierIds((prev) =>
+              prev.includes(groupId)
+                ? prev.filter((id) => id !== groupId)
+                : [...prev, groupId]
+            )
+          }
+          onToggleCollapseAll={() => {
+            const visibleIds = groupedByWatchlist.map((g) => g.id);
+            const allCollapsed =
+              visibleIds.length > 0 && visibleIds.every((id) => collapsedTiers.has(id));
+            setCollapsedTierIds(allCollapsed ? [] : visibleIds);
+          }}
+          activeModelId={activeModel?.id ?? null}
+          layoutMode={layoutMode}
+          pinnedModelIds={pinnedModelIds}
+          wallIds={wallIds}
+          pipState={pipState}
+          livePollingLoading={livePollingState.loading}
+          onRefreshLiveFeed={() => void refreshLiveFeed(true)}
+          onOpenTierManager={onOpenTierManager}
+          onHideRail={() => setRailOpen(false)}
+          onOpenImport={onOpenImport}
+          onSelectModelToStage={(modelId) => {
+            onSelectModel(modelId);
+            setLayoutMode('single');
+          }}
+          onTogglePin={togglePin}
+          onOpenPip={(username) => void handleToggleStagePip(username, false)}
+          onEditModel={onEditModel}
+          onPullOnlineToWall={pullOnlineToWall}
+          onJumpToResortDue={onJumpToResortDue}
+          onResetAllFilters={() => {
+            setOnlyLive(false);
+            setDueOnly(false);
+            setDvrOnly(false);
+            setTierFilter('all');
+            setTagFilter('all');
+            setSearch('');
+          }}
+        />
       )}
 
       {/* Main Content Area */}
@@ -1423,7 +1155,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               )}
 
               {/* Mode Tabs: Grid | Wall | Stage */}
-              <div className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-xs gap-0.5 shadow-sm">
+              <div
+                data-tour="live-layout-tabs"
+                className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-xs gap-0.5 shadow-sm"
+              >
                 <button
                   type="button"
                   onClick={() => {
@@ -1472,7 +1207,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 <button
                   type="button"
                   onClick={onOpenScheduleMatrix}
-                  title="Watchlist Peak Hours Schedule Matrix (Ctrl+M)"
+                  title="Watchlist Peak Hours Schedule Matrix"
                   className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] border border-white/15 text-xs font-semibold text-slate-200 hover:text-white shadow-sm transition-all active:scale-[0.98]"
                 >
                   <CalendarClock className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
@@ -2273,6 +2008,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             const rec = activeRecordingsByUsername[model.username.toLowerCase()];
                             return (
                               <div
+                                data-tour={model.id === firstLiveGridId ? 'live-grid-record' : undefined}
                                 className="absolute top-2 right-2 z-10"
                                 onClick={(e) => e.stopPropagation()}
                               >

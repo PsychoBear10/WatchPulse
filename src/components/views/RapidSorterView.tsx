@@ -7,7 +7,6 @@ import {
   FileText,
   FolderOpen,
   Image as ImageIcon,
-  Keyboard,
   LayoutGrid,
   Link2,
   MonitorPlay,
@@ -36,7 +35,6 @@ import {
   buildVaultScrubByUserMap,
 } from '../common/StoryboardHoverPreview';
 import { computeActivitySummary } from '../../utils/activityStats';
-import { isEditableTarget } from '../../utils/hotkeys';
 import {
   DEFAULT_REVIEW_SPREAD_DAYS,
   createModelReviewStatusHelper,
@@ -74,7 +72,6 @@ interface DeckHistoryEntry {
 }
 
 export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
-  hasOpenModal,
   onOpenImport,
   onOpenTierManager,
   onOpenDataGrid,
@@ -489,76 +486,6 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     setUsernameDraft(clean);
   }, [activeModel, notify, updateModel, usernameDraft]);
 
-  // Global keyboard sorting listener for Rapid Sorter
-  useEffect(() => {
-    if (hasOpenModal) return;
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-      // Pressing Escape inside an inspector field returns focus to keyboard sorting
-      if (e.key === 'Escape' && isEditableTarget(e.target)) {
-        (e.target as HTMLElement).blur();
-        return;
-      }
-
-      if (isEditableTarget(e.target)) return;
-
-      const keyUpper = e.key.toUpperCase();
-
-      if (keyUpper === 'Z' || e.key === 'Backspace') {
-        if (deckHistory.length > 0) {
-          e.preventDefault();
-          handleUndo();
-        }
-        return;
-      }
-
-      if (!activeModel) return;
-
-      if (e.code === 'Space' || e.key === ' ') {
-        e.preventDefault();
-        handleSkip();
-        return;
-      }
-
-      if (keyUpper === 'K' || e.key === 'Enter') {
-        e.preventDefault();
-        handleAssignTier(activeModel.tierId, activeTierMeta?.color || '#10B981');
-        return;
-      }
-
-      const matchedTier = sortedTiers.find(
-        (t) => t.hotkey && t.hotkey.toUpperCase() === keyUpper
-      );
-      if (matchedTier) {
-        e.preventDefault();
-        handleAssignTier(matchedTier.id, matchedTier.color);
-        return;
-      }
-
-      if (data.inbox.hotkey && data.inbox.hotkey.toUpperCase() === keyUpper) {
-        e.preventDefault();
-        handleAssignTier('inbox', data.inbox.color);
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    activeModel,
-    activeTierMeta?.color,
-    data.inbox.color,
-    data.inbox.hotkey,
-    deckHistory.length,
-    handleAssignTier,
-    handleSkip,
-    handleUndo,
-    hasOpenModal,
-    sortedTiers,
-  ]);
-
   const handlePickImage = async () => {
     if (!activeModel) return;
     const res = await desktopBridge.openImageFile();
@@ -600,8 +527,6 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     id === 'all'
       ? data.models.length
       : data.models.filter((m) => m.tierId === id).length;
-
-  const showHints = data.settings.showKeyboardHints;
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
@@ -674,23 +599,21 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
             <button
               type="button"
               onClick={onOpenDataGrid}
-              title="Open Data Grid table for bulk editing & sorting (Ctrl+4)"
+              title="Open Data Grid table for bulk editing & sorting"
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] transition-colors"
             >
               <Table2 className="w-3.5 h-3.5 text-indigo-400" />
               <span>Grid</span>
-              {showHints && <kbd className="kbd-cap text-[9px]">Ctrl+4</kbd>}
             </button>
             {onOpenVisualBoard && (
               <button
                 type="button"
                 onClick={onOpenVisualBoard}
-                title="Open Visual Board for column-based organization (Ctrl+3)"
+                title="Open Visual Board for column-based organization"
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-white/[0.08] transition-colors"
               >
                 <LayoutGrid className="w-3.5 h-3.5 text-indigo-400" />
                 <span>Board</span>
-                {showHints && <kbd className="kbd-cap text-[9px]">Ctrl+3</kbd>}
               </button>
             )}
           </div>
@@ -698,7 +621,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
           <button
             type="button"
             onClick={onOpenImport}
-            title="Add or import new models to library (Ctrl+I)"
+            title="Add or import new models to library"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-all active:scale-95"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -709,12 +632,11 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
             type="button"
             onClick={handleUndo}
             disabled={deckHistory.length === 0}
-            title="Undo last sort or skip (Z or Backspace)"
+            title="Undo last sort or skip"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.04] border border-white/10 text-slate-200 hover:bg-white/[0.09] disabled:opacity-35 disabled:pointer-events-none transition-colors"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             Undo
-            {showHints && <kbd className="kbd-cap ml-0.5">Z</kbd>}
           </button>
 
           <button
@@ -758,7 +680,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                     </h3>
                     <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
                       Import a CSV or paste usernames/URLs to automatically sanitize handles,
-                      generate CBHours, CBExplorer & ArchiveBate links, and sort rapidly with hotkeys.
+                      generate CBHours, CBExplorer & ArchiveBate links, and organize playlists quickly.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
@@ -1143,15 +1065,27 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                           </div>
                         </div>
 
-                        {/* Tags & Notes (if present) */}
-                        {(activeModel.notes.trim() || activeModel.tags.length > 0) && (
+                        {/* Tags, Room #Tags & Notes (if present) */}
+                        {(activeModel.notes.trim() ||
+                          activeModel.tags.length > 0 ||
+                          (activeModel.liveTags?.length ?? 0) > 0) && (
                           <div className="space-y-1.5">
-                            {activeModel.tags.length > 0 && (
+                            {(activeModel.tags.length > 0 ||
+                              (activeModel.liveTags?.length ?? 0) > 0) && (
                               <div className="flex flex-wrap gap-1.5">
                                 {activeModel.tags.map((tag) => (
                                   <span
-                                    key={tag}
+                                    key={`m-${tag}`}
                                     className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-indigo-500/12 text-indigo-200 border border-indigo-500/25"
+                                  >
+                                    #{tag}
+                                  </span>
+                                ))}
+                                {(activeModel.liveTags ?? []).slice(0, 6).map((tag) => (
+                                  <span
+                                    key={`live-${tag}`}
+                                    title="Auto-synced live Chaturbate room tag"
+                                    className="px-2 py-0.5 rounded-md text-[11px] font-medium bg-cyan-500/12 text-cyan-200 border border-cyan-500/25"
                                   >
                                     #{tag}
                                   </span>
@@ -1206,7 +1140,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                   </div>
                 </div>
 
-                {/* Sticky Bottom Hotkey Action Dock */}
+                {/* Sticky Bottom Action Dock */}
                 <div className="w-full space-y-2.5 pt-1">
                   <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
@@ -1217,12 +1151,11 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                           activeTierMeta?.color || '#10B981'
                         )
                       }
-                      title="Keep in current playlist and mark reviewed (K or Enter)"
+                      title="Keep in current playlist and mark reviewed"
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-100 border border-emerald-400/45 transition-all active:scale-[0.98]"
                     >
                       <Check className="w-3.5 h-3.5 text-emerald-300" />
                       <span>Keep</span>
-                      {showHints && <kbd className="kbd-cap ml-0.5">K</kbd>}
                     </button>
 
                     {sortedTiers.length === 0 ? (
@@ -1253,9 +1186,6 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                             style={{ backgroundColor: tier.color }}
                           />
                           <span>{tier.name}</span>
-                          {showHints && tier.hotkey && (
-                            <kbd className="kbd-cap ml-0.5">{tier.hotkey}</kbd>
-                          )}
                         </button>
                       ))
                     )}
@@ -1271,9 +1201,6 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                           style={{ backgroundColor: data.inbox.color }}
                         />
                         <span>{data.inbox.name}</span>
-                        {showHints && data.inbox.hotkey && (
-                          <kbd className="kbd-cap">{data.inbox.hotkey}</kbd>
-                        )}
                       </button>
                     )}
 
@@ -1284,24 +1211,8 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                     >
                       <SkipForward className="w-3.5 h-3.5" />
                       <span>Skip</span>
-                      {showHints && <kbd className="kbd-cap">Space</kbd>}
                     </button>
                   </div>
-
-                  {showHints && (
-                    <div className="flex items-center justify-center gap-3 text-[11px] text-slate-500">
-                      <span className="inline-flex items-center gap-1">
-                        <Keyboard className="w-3.5 h-3.5" />
-                        Tier keys: Move
-                      </span>
-                      <span>•</span>
-                      <span>K / Enter: Keep Reviewed</span>
-                      <span>•</span>
-                      <span>Space: Skip</span>
-                      <span>•</span>
-                      <span>Z / Backspace: Undo</span>
-                    </div>
-                  )}
                 </div>
               </div>
             );
@@ -1323,9 +1234,6 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                   Inspector &amp; Heatmap
                 </span>
                 <div className="flex items-center gap-2">
-                  <span className="text-[10px] text-slate-500 hidden sm:inline">
-                    Press <kbd className="kbd-cap text-[10px] h-4 min-w-4">Esc</kbd> to resume hotkeys
-                  </span>
                   <button
                     type="button"
                     onClick={() => setShowInspector(false)}

@@ -1,6 +1,7 @@
 import { app, BrowserWindow, Menu, nativeImage, Tray } from 'electron';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
+import { diagLog } from './diagnosticLogger';
 import { DvrStatusSnapshot, TraySettings } from './types';
 
 function resolveTrayIcon(): Electron.NativeImage {
@@ -31,9 +32,10 @@ export class TrayManager {
   private traySettings: TraySettings = {
     minimizeToTray: true,
     closeToTray: true,
-    launchOnStartup: false,
+    launchOnStartup: true,
     startMinimizedInTray: true,
   };
+  private startupSyncedOnce = false;
   private liveCount = 0;
   private activeDvrStatus: DvrStatusSnapshot | null = null;
 
@@ -62,9 +64,13 @@ export class TrayManager {
     const icon = resolveTrayIcon();
     this.tray = new Tray(icon);
     this.tray.setToolTip('WatchPulse — Background Monitor');
-    this.tray.on('click', () => this.showMainWindow());
-    this.tray.on('double-click', () => this.showMainWindow());
+    this.tray.on('click', () => this.showMainWindow('tray-click'));
+    this.tray.on('double-click', () => this.showMainWindow('tray-double-click'));
     this.rebuildMenu();
+    if (!this.startupSyncedOnce) {
+      this.startupSyncedOnce = true;
+      this.applyStartupSettings(this.traySettings);
+    }
   }
 
   destroy(): void {
@@ -88,9 +94,11 @@ export class TrayManager {
     this.traySettings = { ...settings };
 
     if (
+      !this.startupSyncedOnce ||
       prevStartup !== settings.launchOnStartup ||
       prevBootHidden !== settings.startMinimizedInTray
     ) {
+      this.startupSyncedOnce = true;
       this.applyStartupSettings(settings);
     }
   }
@@ -111,14 +119,24 @@ export class TrayManager {
       const bootArgs = startSilent ? ['--tray-boot'] : [];
 
       if (process.platform === 'win32') {
-        // Clear any stale legacy/non-silent Run entry before writing the authoritative WatchPulse entry
-        app.setLoginItemSettings({ openAtLogin: false, path: exePath, args: [] });
-        app.setLoginItemSettings({
-          openAtLogin: false,
-          name: 'WatchPulse',
-          path: exePath,
-          args: [],
-        });
+        // Clear any legacy/unnamed (`electron.app.Electron`) or older Run entries across both empty and --tray-boot args
+        const argVariants: string[][] = [[], ['--tray-boot']];
+        const staleNames: Array<string | undefined> = [
+          undefined,
+          'electron.app.Electron',
+          'electron.app.WatchPulse',
+          'WatchPulse',
+        ];
+        for (const entryName of staleNames) {
+          for (const entryArgs of argVariants) {
+            app.setLoginItemSettings({
+              openAtLogin: false,
+              ...(entryName ? { name: entryName } : {}),
+              path: exePath,
+              args: entryArgs,
+            });
+          }
+        }
       }
 
       app.setLoginItemSettings({
@@ -128,7 +146,19 @@ export class TrayManager {
         path: exePath,
         args: bootArgs,
       });
+
+      const verifyDefault = app.getLoginItemSettings({ path: exePath, args: bootArgs });
+      diagLog.info('tray', 'Applied startup login item settings', {
+        openAtLogin,
+        startSilent,
+        bootArgs,
+        executableWillLaunchAtLogin: verifyDefault.executableWillLaunchAtLogin,
+        openAsHidden: verifyDefault.openAsHidden,
+      });
     } catch (err) {
+      diagLog.error('tray', 'Failed to update startup login setting', {
+        error: err instanceof Error ? err.message : String(err),
+      });
       console.error('[WatchPulse] Failed to update startup login setting:', err);
     }
   }
@@ -147,16 +177,17 @@ export class TrayManager {
     }
   }
 
-  hideToTray(): void {
+  hideToTray(reason = 'action'): void {
     const win = this.getMainWindow();
     if (!win || win.isDestroyed()) return;
     if (process.platform === 'win32') {
       win.setSkipTaskbar(true);
     }
     win.hide();
+    diagLog.info('tray', 'Hid main window to System Tray', { reason });
   }
 
-  showMainWindow(): void {
+  showMainWindow(reason = 'action'): void {
     const win = this.getMainWindow();
     if (!win || win.isDestroyed()) return;
     if (process.platform === 'win32') {
@@ -167,6 +198,7 @@ export class TrayManager {
     }
     win.show();
     win.focus();
+    diagLog.info('tray', 'Showed main window from System Tray', { reason });
   }
 
   private rebuildMenu(): void {
@@ -185,7 +217,7 @@ export class TrayManager {
     const template: Electron.MenuItemConstructorOptions[] = [
       {
         label: 'Open WatchPulse',
-        click: () => this.showMainWindow(),
+        click: () => this.showMainWindow('tray-menu'),
       },
       { type: 'separator' },
       {

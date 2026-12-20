@@ -1,11 +1,109 @@
 {
   "appName": "WatchPulse",
   "versioningPolicy": {
-    "majorFormat": "vN (SemVer N.0.0) — Major feature & architecture updates",
-    "minorFormat": "vN.xx (SemVer N.0.x / N.x.0) — Minor fixes, tweaks, and incremental patches",
+    "majorFormat": "vX.0.1 (vX.Y.Z) — X = Major Update; Y resets to 0; Z starts at 1 as the public base",
+    "minorFormat": "vX.Y.Z — Y = Minor Public Update (starting from 0 right after a Major Update); Z = Developer Versions (starting from 1, base shared with public release)",
     "upgradeSafety": "All installers preserve appId (com.modelsort.studio) for seamless in-place NSIS upgrades and automatically migrate legacy v1 data (%APPDATA%\\modelsort-studio) into %APPDATA%\\watchpulse\\watchpulse-data.json without losing models, tiers, hotkeys, or thumbnails."
   },
   "releases": [
+    {
+      "displayVersion": "v5.0.1",
+      "semver": "5.0.1",
+      "date": "2026-12-20",
+      "releaseType": "Detailed Diagnostic Tracing, Settings Polish & Feedback Form",
+      "summary": "Expands the 2-hour Developer Diagnostic report with full lifecycle tracing and level counts, relocates Developer Diagnostics & Vault Hygiene into Settings → General, adds a Bug Report / Feedback Form shortcut, and improves startup instance & Window/Tray reliability.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.8 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Detailed Developer Diagnostics & General Settings Feedback",
+          "items": [
+            "Expanded the 2-hour diagnostic report with build type, OS uptime, RAM headroom, ERROR/WARN/INFO/DEBUG counts, and full lifecycle tracing across Auto-DVR guardrails & stops, Auto-Snapshot sweeps, 4-source Activity Sync, storage recoveries, and live feed polling.",
+            "Moved Developer Diagnostics & Vault Hygiene into Settings → General and added a Bug Report / Feedback Form button opening WatchPulse's Google Form directly in your browser.",
+            "Hardened Electron single-instance startup and Windows Run registration checks to prevent duplicate background launches."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.1.8",
+      "semver": "4.1.8",
+      "date": "2026-12-19",
+      "releaseType": "Settings Organization & Polish Update",
+      "summary": "Streamlines the Settings modal by moving System Tray & Background Daemon and Local Persistence & Backups controls into the Advanced tab and renaming the first tab to General for an everyday-first workspace setup.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.7 — preserves all models, playlists, strike history, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Settings Panel Reorganization",
+          "items": [
+            "Moved System Tray & Background Daemon options and Local Persistence & Backups tools into Settings → Advanced so technical and backup controls live together.",
+            "Renamed the primary Settings tab from General & Tray cleanly to General across Settings and the Guided Tour replay instructions."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.1.7",
+      "semver": "4.1.7",
+      "date": "2026-12-19",
+      "releaseType": "Live Monitor Sidebar Revamp, #Tag Search & Picker, Global Theme Pill Contrast & Interactive Spotlight Tour",
+      "summary": "Rebuilds the Live Monitor left side panel into a compact 3-zone command rail with pinned Recording Now tracking and inline hover actions, adds searchable #Tag filtering across Home, Live Monitor (left panel), Visual Board, and Data Grid, resolves Light/Grey/Dark contrast issues across all pills and native dropdowns, and upgrades the onboarding walkthrough into an interactive hands-on spotlight guided tour.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.6 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Live Monitor Left Side Panel UI Revamp",
+          "items": [
+            "Extracted LiveMonitorSidebar into a 3-zone glass rail: segmented Live | All mode toggle, 1-click Sort Cycler (Viewers / 30d Hours / A–Z), Collapse/Expand All, wrap-clean tier pills (eliminating horizontal scrollbars), and pinned Recording Now drawer whenever DVR streams are recording.",
+            "Redesigned sidebar rows with zero duplicate usernames, avatar corner Live/REC status dots, clickable #tags, Auto-DVR/Due chips, strict box containment, and hover quick-actions for Pin to Wall, Audio PiP, and Case File."
+          ]
+        },
+        {
+          "category": "Search by #Tags & Theme-Safe Tag Filter Picker",
+          "items": [
+            "Added normalized #hashtag and multi-term tag search across Home, Live Monitor (left panel only), Visual Board, and Data Grid matching both manual tags and synced Chaturbate liveTags.",
+            "Built shared searchable TagFilterDropdown popover (with live vs manual indicators and per-tag model counts) across Home, Visual Board, Data Grid, and Live Monitor's left sidebar."
+          ]
+        },
+        {
+          "category": "Dynamic Cross-Theme Pill & Dropdown Contrast + Interactive Guided Tour",
+          "items": [
+            "Added color-scheme and native select option styling for Dark, Grey, and Light modes plus full Light-mode pastel surface/ink overrides for status, confidence, offline, strike, and bulk pills across all views and modals.",
+            "Replaced the static onboarding modal with a driver-style interactive spotlight guided tour that highlights live UI controls step-by-step with direct click-through support and reads each user's custom playlist names dynamically."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v4.1.6",
+      "semver": "4.1.6",
+      "date": "2026-12-19",
+      "releaseType": "Theme-Contrast Bars, Live Room #Tags, Quick-Start Demo, Streamlined UI & Schedule DVR Highlights",
+      "summary": "Upgrades sub-header bars and filter pills across Dark, Grey, and Light themes for crisp readability, auto-syncs live Chaturbate room #tags separately from manual tags, adds a skip-friendly First-Open Quick-Start Interactive Demo Modal, removes global keyboard shortcut clutter while introducing YouTube-style controls and Picture-in-Picture in the Vault player, highlights Auto-DVR coverage windows on the Schedule Matrix, links standing & strikes directly to Playlist Rank with uncapped positives on the top playlist, and places Model Added Date in the Case File header.",
+      "dataMigrationNote": "Seamless in-place upgrade over v4.1.5 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Theme-Safe High-Contrast Bars & Live Room #Tags",
+          "items": [
+            "Introduced the theme-aware .liquid-bar surface across sub-headers in Vault, Triage, Visual Board, and Data Grid with tuned opacity and border contrast across Dark, Grey, and Light themes.",
+            "Auto-synced Chaturbate room #tags into each model's liveTags field during live polling and room refreshes without overwriting or removing user-curated manual tags, making live #tags searchable and visible across Case Files, Triage, Visual Board, and Data Grid."
+          ]
+        },
+        {
+          "category": "Quick-Start Interactive Demo & Streamlined Workspace",
+          "items": [
+            "Added WelcomeTourModal with a 4-step walkthrough covering model imports, Live Grid/Wall/Stage & audio PiP, Auto-DVR setup & recording, and Triage/Case File/Vault workflows, including an Add Model Now quick action, prominent Skip Tutorial control, and Replay Quick Demo button inside Settings → General & Tray.",
+            "Removed global keyboard shortcut listeners, header/button hotkey badges, Playlist Manager key recorders, and the Settings shortcut reference card across the workspace."
+          ]
+        },
+        {
+          "category": "Vault Video Player Controls, Schedule DVR Borders & Ranking Improvements",
+          "items": [
+            "Enabled clean YouTube-style playback controls inside the Vault video player in both normal and fullscreen views (Spacebar to play/pause, Left/Right arrows ±5s, Up/Down arrows ±5% volume) alongside a native Picture-in-Picture toggle.",
+            "Highlighted Schedule Matrix hour slots containing Auto-DVR active models with crisp rose-red cell borders, Auto-DVR counts in tooltips, a legend indicator, and DVR badges in the slot inspector.",
+            "Linked Standing & Performance Strikes (+positives/−negatives) into Case File Playlist Rank scoring and removed the positive strike cap on the highest-priority playlist while moving the Model Added date cleanly into the Case File header subtitle."
+          ]
+        }
+      ]
+    },
     {
       "displayVersion": "v4.1.5",
       "semver": "4.1.5",

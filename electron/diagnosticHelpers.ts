@@ -65,16 +65,34 @@ export function filterDiagnosticEntriesWithinWindow(
   return entries.filter((entry) => Number.isFinite(entry.ms) && entry.ms >= cutoff && entry.ms <= nowMs + 60_000);
 }
 
+export function countDiagnosticLevels(
+  entries: readonly DiagnosticLogEntry[]
+): Record<DiagnosticLogEntry['level'], number> {
+  const counts: Record<DiagnosticLogEntry['level'], number> = {
+    ERROR: 0,
+    WARN: 0,
+    INFO: 0,
+    DEBUG: 0,
+  };
+  for (const e of entries) {
+    if (e.level in counts) {
+      counts[e.level] += 1;
+    }
+  }
+  return counts;
+}
+
 export function formatDiagnosticExportDocument(
   environment: Record<string, unknown>,
   entries: DiagnosticLogEntry[],
   exportedAtIso = new Date().toISOString()
 ): string {
+  const counts = countDiagnosticLevels(entries);
   const lines: string[] = [
     '====================================================================',
     'WatchPulse 2-Hour Developer Diagnostic Report',
     `Exported At: ${exportedAtIso}`,
-    `Included Entries (last 2h): ${entries.length}`,
+    `Included Entries (last 2h): ${entries.length} (ERROR=${counts.ERROR}, WARN=${counts.WARN}, INFO=${counts.INFO}, DEBUG=${counts.DEBUG})`,
     '====================================================================',
     '',
     '--- ENVIRONMENT & APP STATE ---',

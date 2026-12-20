@@ -45,6 +45,7 @@ export interface TelemetryPayload {
   sessionMinutes: number;
   featureCounts: FeatureUsageCounts;
   features: TelemetryFeatureId[];
+  snapshotMode: 'throttled';
   trackedModels?: string[];
 }
 
@@ -376,13 +377,48 @@ export function hashTrackedModels(models: readonly string[]): string {
 }
 
 export function shouldSendTelemetryPing(params: {
-  telemetryEnabled?: boolean;
   isPackaged: boolean;
   forceInDev?: boolean;
 }): boolean {
-  if (params.telemetryEnabled === false) return false;
   if (!params.isPackaged && !params.forceInDev) return false;
   return true;
+}
+
+export const DEFAULT_AUTO_SNAPSHOT_TELEMETRY_COOLDOWN_MS = 60 * 60 * 1000;
+
+/**
+ * Throttles automatic background snapshot telemetry to at most once per cooldown
+ * window across all models while counting every explicit manual snapshot.
+ */
+export function shouldCountSnapshotTelemetry(params: {
+  source?: string;
+  nowMs: number;
+  lastAutoTickMs: number;
+  autoCooldownMs?: number;
+}): { count: boolean; nextLastAutoTickMs: number } {
+  if (params.source === 'manual') {
+    return {
+      count: true,
+      nextLastAutoTickMs: params.lastAutoTickMs,
+    };
+  }
+  const cooldownMs = Math.max(
+    0,
+    params.autoCooldownMs ?? DEFAULT_AUTO_SNAPSHOT_TELEMETRY_COOLDOWN_MS
+  );
+  if (
+    params.lastAutoTickMs === 0 ||
+    params.nowMs - params.lastAutoTickMs >= cooldownMs
+  ) {
+    return {
+      count: true,
+      nextLastAutoTickMs: params.nowMs,
+    };
+  }
+  return {
+    count: false,
+    nextLastAutoTickMs: params.lastAutoTickMs,
+  };
 }
 
 /**
@@ -433,6 +469,7 @@ export function buildTelemetryPayload(
           ),
     featureCounts,
     features,
+    snapshotMode: 'throttled',
   };
 
   if (input.trackedModels !== undefined) {

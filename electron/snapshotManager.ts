@@ -150,6 +150,7 @@ export class SnapshotManager {
     const intervalMs = Math.max(5, snapCfg.intervalMin) * 60 * 1000;
     const targetTierSet = new Set(snapCfg.targetTierIds || []);
     const vaultRoot = resolveVaultRoot(payload.settings?.dvr?.vaultFolder);
+    let dispatchedCount = 0;
 
     for (const model of payload.models) {
       if (this.inFlight.size >= 2) break; // keep background light across overlapping ticks
@@ -175,6 +176,7 @@ export class SnapshotManager {
 
       if (!dueInitial && !duePeriodic) continue;
 
+      dispatchedCount += 1;
       this.inFlight.add(uname);
       void this.captureBackgroundSnapshot(
         uname,
@@ -186,6 +188,12 @@ export class SnapshotManager {
         tracker
       ).finally(() => {
         this.inFlight.delete(uname);
+      });
+    }
+    if (dispatchedCount > 0) {
+      diagLog.info('snapshot', 'Dispatched auto-snapshot pass', {
+        dispatchedCount,
+        activeSessions: this.sessions.size,
       });
     }
   }

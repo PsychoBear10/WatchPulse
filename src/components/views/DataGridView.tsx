@@ -20,9 +20,11 @@ import {
   createModelReviewStatusHelper,
 } from '../../utils/review';
 import { usePersistedState } from '../../utils/viewState';
+import { collectTagCounts, matchesModelQuery, modelHasTag } from '../../utils/tagSearch';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
 import { ModelAvatar } from '../common/ModelAvatar';
+import { TagFilterDropdown } from '../common/TagFilterDropdown';
 
 interface DataGridViewProps {
   onEditModel: (model: ModelRecord) => void;
@@ -46,13 +48,14 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
 }) => {
   const {
     data,
-    allKnownTags,
     liveRoomsByUsername,
     updateModel,
     moveModelToTier,
     toggleCbexplorer,
     bulkUpdateModels,
   } = useAppStore();
+
+  const tagStats = useMemo(() => collectTagCounts(data.models), [data.models]);
 
   const [search, setSearch] = usePersistedState('datagrid.search', '');
   const [tierFilter, setTierFilter] = usePersistedState('datagrid.tierFilter', 'all');
@@ -110,10 +113,9 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
   );
 
   const filteredAndSorted = useMemo(() => {
-    const q = search.trim().toLowerCase();
     const filtered = data.models.filter((m) => {
       if (tierFilter !== 'all' && m.tierId !== tierFilter) return false;
-      if (tagFilter !== 'all' && !m.tags.includes(tagFilter)) return false;
+      if (!modelHasTag(m, tagFilter)) return false;
       if (cbFilter === 'added' && !m.cbexplorerAdded) return false;
       if (cbFilter === 'pending' && m.cbexplorerAdded) return false;
       if (statusFilter === 'live' && !liveRoomsByUsername[m.username.toLowerCase()]) {
@@ -132,10 +134,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
         if (statusFilter === 'offline2w' && st.offlineBadge !== 'pink') return false;
         if (statusFilter === 'offline1mo' && st.offlineBadge !== 'red') return false;
       }
-      if (q) {
-        const hay = `${m.username} ${m.displayName} ${m.notes} ${m.tags.join(' ')} ${m.originalLink}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
+      if (!matchesModelQuery(m, search, [m.originalLink])) return false;
       return true;
     });
 
@@ -295,7 +294,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             <button
               type="button"
               onClick={onOpenRapidSorter}
-              title="Back to Triage Deck (Ctrl+2)"
+              title="Back to Triage Deck"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/35 transition-all active:scale-95 shadow-sm"
             >
               <Zap className="w-3.5 h-3.5 text-indigo-300" />
@@ -306,7 +305,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             <button
               type="button"
               onClick={onOpenVisualBoard}
-              title="Switch to Visual Board (Ctrl+3)"
+              title="Switch to Visual Board"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 border border-white/15 transition-all active:scale-95 shadow-sm"
             >
               <LayoutGrid className="w-3.5 h-3.5 text-indigo-300" />
@@ -314,14 +313,24 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             </button>
           )}
           <div className="relative w-64">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search username, notes, tags..."
-              className="studio-input text-xs pl-8 py-1.5 rounded-xl"
+              placeholder="Search username, notes, #tags..."
+              className="studio-input text-xs pl-8 pr-7 py-1.5 rounded-xl"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                title="Clear search"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
           </div>
 
           <select
@@ -338,18 +347,12 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
             ))}
           </select>
 
-          <select
+          <TagFilterDropdown
             value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value)}
-            className="studio-input !w-auto text-xs px-2.5 py-1.5 rounded-xl border border-white/15 focus:outline-none focus:border-indigo-500 cursor-pointer"
-          >
-            <option value="all">All Tags</option>
-            {allKnownTags.map((t) => (
-              <option key={t} value={t}>
-                #{t}
-              </option>
-            ))}
-          </select>
+            onChange={setTagFilter}
+            tagStats={tagStats}
+            className="w-40"
+          />
 
           <select
             value={cbFilter}
@@ -683,7 +686,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
 
                     <td className="px-3 py-2.5">
                       <div className="flex flex-wrap gap-1 max-w-[200px]">
-                        {model.tags.length === 0 ? (
+                        {model.tags.length === 0 && (!model.liveTags || model.liveTags.length === 0) ? (
                           <button
                             type="button"
                             onClick={() => onEditModel(model)}
@@ -692,18 +695,38 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                             + tags
                           </button>
                         ) : (
-                          model.tags.slice(0, 3).map((tag) => (
-                            <span
-                              key={tag}
-                              className="px-1.5 py-0.5 rounded text-[10px] bg-indigo-500/12 text-indigo-200 border border-indigo-500/20"
-                            >
-                              #{tag}
-                            </span>
-                          ))
+                          <>
+                            {model.tags.slice(0, 3).map((tag) => (
+                              <span
+                                key={`m_${tag}`}
+                                className="px-1.5 py-0.5 rounded text-[10px] bg-indigo-500/12 text-indigo-200 border border-indigo-500/20"
+                              >
+                                #{tag}
+                              </span>
+                            ))}
+                            {(model.liveTags ?? [])
+                              .filter((lt) => !model.tags.includes(lt))
+                              .slice(0, Math.max(0, 3 - model.tags.length))
+                              .map((lt) => (
+                                <span
+                                  key={`l_${lt}`}
+                                  title="Auto-synced from Chaturbate room"
+                                  className="px-1.5 py-0.5 rounded text-[10px] bg-cyan-500/10 text-cyan-200 border border-cyan-400/25"
+                                >
+                                  #{lt}
+                                </span>
+                              ))}
+                          </>
                         )}
-                        {model.tags.length > 3 && (
+                        {model.tags.length +
+                          (model.liveTags ?? []).filter((lt) => !model.tags.includes(lt)).length >
+                          3 && (
                           <span className="text-[10px] text-slate-500">
-                            +{model.tags.length - 3}
+                            +
+                            {model.tags.length +
+                              (model.liveTags ?? []).filter((lt) => !model.tags.includes(lt))
+                                .length -
+                              3}
                           </span>
                         )}
                       </div>

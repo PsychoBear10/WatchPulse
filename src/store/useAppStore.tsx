@@ -44,6 +44,7 @@ import {
 import {
   applyModelStrike,
   clampStrikeScore,
+  isTopPlaylistTier,
   rebalanceModelsForStrikeThresholds,
   removeModelStrikeEntry,
   resolveModelTierReview,
@@ -54,7 +55,12 @@ import {
   sanitizeClientSettings,
 } from '../utils/appDataSanitizer';
 import { autoDemoteStaleOfflineModels } from '../utils/review';
-import { buildFeedPageUrl, extractRoomsFromPayload } from '../utils/liveFeed';
+import {
+  areTagListsEqual,
+  buildFeedPageUrl,
+  extractLiveRoomTags,
+  extractRoomsFromPayload,
+} from '../utils/liveFeed';
 import {
   VaultStorageHealth,
   evaluateVaultStorageHealth,
@@ -1076,7 +1082,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
             ...(moving.tierId !== targetTierId
               ? {
                   pendingTierReview: undefined,
-                  strikeScore: clampStrikeScore(moving.strikeScore ?? 0, newThresholds),
+                  strikeScore: clampStrikeScore(
+                    moving.strikeScore ?? 0,
+                    newThresholds,
+                    isTopPlaylistTier(targetTierId, prev.tiers)
+                  ),
                 }
               : {}),
             updatedAt: now,
@@ -1631,6 +1641,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const setThemeMode = useCallback(
     (mode: ThemeMode) => {
+      desktopBridge.writeDiagnosticLog({
+        level: 'INFO',
+        source: 'ui',
+        event: 'Changed theme mode',
+        details: { mode },
+      });
       updateSettings({ themeMode: mode });
     },
     [updateSettings]
@@ -1647,6 +1663,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       undoStackRef.current = [];
       setUndoStack([]);
       commitData(() => sanitized);
+      desktopBridge.writeDiagnosticLog({
+        level: 'INFO',
+        source: 'storage',
+        event: 'Restored workspace JSON backup',
+        details: {
+          modelsCount: sanitized.models.length,
+          tiersCount: sanitized.tiers.length,
+        },
+      });
       notify('Workspace backup restored successfully.', 'success');
     },
     [commitData, notify]
@@ -1764,15 +1789,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       if (matchedSet.size > 0) {
         commitData((prev) => ({
           ...prev,
-          models: prev.models.map((m) =>
-            matchedSet.has(m.username.toLowerCase())
-              ? {
-                  ...m,
-                  lastSeenLiveAt: nowIso,
-                  presenceHours: recordPresenceTick(m.presenceHours, 1, nowDate),
-                }
-              : m
-          ),
+          models: prev.models.map((m) => {
+            const room = nextRooms[m.username.toLowerCase()];
+            if (!room || !matchedSet.has(m.username.toLowerCase())) return m;
+            const nextLiveTags = extractLiveRoomTags(room);
+            const tagsChanged = !areTagListsEqual(m.liveTags, nextLiveTags);
+            return {
+              ...m,
+              lastSeenLiveAt: nowIso,
+              presenceHours: recordPresenceTick(m.presenceHours, 1, nowDate),
+              ...(tagsChanged
+                ? { liveTags: nextLiveTags.length > 0 ? nextLiveTags : undefined }
+                : {}),
+            };
+          }),
         }));
       }
 
@@ -1925,6 +1955,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       if (fetchError && Object.keys(collected).length === 0) {
+        desktopBridge.writeDiagnosticLog({
+          level: 'WARN',
+          source: 'feed',
+          event: 'Live feed check failed',
+          details: {
+            error: fetchError,
+            lastStatus,
+            manual,
+          },
+        });
         setLivePollingState({
           loading: false,
           lastPolledAt: nowIso,
@@ -1956,8 +1996,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       const matchedCount = Object.keys(matchedMap).length;
       if (matchedCount > 0) {
         const nowMs = Date.now();
+        let anyLiveTagsChanged = false;
+        const currentModels = latestDataRef.current.models;
+        for (const m of currentModels) {
+          const room = matchedMap[m.username.toLowerCase()];
+          if (!room) continue;
+          const nextLiveTags = extractLiveRoomTags(room);
+          if (!areTagListsEqual(m.liveTags, nextLiveTags)) {
+            anyLiveTagsChanged = true;
+            break;
+          }
+        }
         const shouldFlushToDisk =
-          manual || nowMs - lastPresenceFlushRef.current >= 180_000;
+          manual || anyLiveTagsChanged || nowMs - lastPresenceFlushRef.current >= 180_000;
         if (shouldFlushToDisk) {
           lastPresenceFlushRef.current = nowMs;
         }
@@ -1968,19 +2019,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         commitData(
           (prev) => ({
             ...prev,
-            models: prev.models.map((m) =>
-              matchedMap[m.username.toLowerCase()]
-                ? {
-                    ...m,
-                    lastSeenLiveAt: nowIso,
-                    presenceHours: recordPresenceTick(
-                      m.presenceHours,
-                      minutesPerTick,
-                      nowDate
-                    ),
-                  }
-                : m
-            ),
+            models: prev.models.map((m) => {
+              const room = matchedMap[m.username.toLowerCase()];
+              if (!room) return m;
+              const nextLiveTags = extractLiveRoomTags(room);
+              const tagsChanged = !areTagListsEqual(m.liveTags, nextLiveTags);
+              return {
+                ...m,
+                lastSeenLiveAt: nowIso,
+                presenceHours: recordPresenceTick(
+                  m.presenceHours,
+                  minutesPerTick,
+                  nowDate
+                ),
+                ...(tagsChanged
+                  ? { liveTags: nextLiveTags.length > 0 ? nextLiveTags : undefined }
+                  : {}),
+              };
+            }),
           }),
           undefined,
           { suppressPersist: !shouldFlushToDisk }
@@ -1988,6 +2044,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       }
 
       const finalFeedRooms = Math.max(totalFeedRooms, Object.keys(collected).length);
+      const prevMatched = livePollingState.totalMatched;
       setLivePollingState({
         loading: false,
         lastPolledAt: nowIso,
@@ -1996,6 +2053,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         totalFeedRooms: finalFeedRooms,
         lastStatus: lastStatus ?? 200,
       });
+
+      if (manual || matchedCount !== prevMatched) {
+        desktopBridge.writeDiagnosticLog({
+          level: 'INFO',
+          source: 'feed',
+          event: 'Live feed synced',
+          details: {
+            totalFeedRooms: finalFeedRooms,
+            matchedCount,
+            manual,
+            status: lastStatus ?? 200,
+          },
+        });
+      }
 
       if (manual) {
         notify(
@@ -2874,6 +2945,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     for (const model of data.models) {
       for (const tag of model.tags) {
         if (tag.trim()) set.add(tag.trim());
+      }
+      for (const liveTag of model.liveTags ?? []) {
+        if (liveTag.trim()) set.add(liveTag.trim());
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b));

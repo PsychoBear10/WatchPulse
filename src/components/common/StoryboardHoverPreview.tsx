@@ -126,15 +126,23 @@ export const StoryboardHoverOverlay: React.FC<StoryboardHoverOverlayProps> = ({
     return (
       <>
         <div
-          className="absolute inset-0 bg-no-repeat bg-black pointer-events-none transition-[background-position] duration-75"
+          className="animate-fade-in absolute inset-0 bg-no-repeat bg-black pointer-events-none transition-[background-position] duration-75"
           style={{
             backgroundImage: `url("${storyboardUrl}")`,
             backgroundSize: `${tileCount * 100}% 100%`,
             backgroundPosition: `${bgPosX} center`,
           }}
         />
-        <div className="absolute inset-x-0 bottom-0 h-1 bg-black/60 pointer-events-none">
-          <div className="h-full bg-indigo-400" style={{ width: `${pct}%` }} />
+        <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/65 pointer-events-none">
+          <div
+            className="h-full bg-indigo-400 transition-[width] duration-75 ease-out"
+            style={{ width: `${pct}%` }}
+          />
+          <span
+            aria-hidden="true"
+            style={{ left: `${pct}%` }}
+            className="absolute bottom-0 -translate-x-1/2 w-0.5 h-3 bg-white shadow-[0_0_8px_rgba(255,255,255,0.95)] transition-[left] duration-75 ease-out rounded-full"
+          />
         </div>
         {label && (
           <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-mono text-indigo-200 border border-indigo-400/35 pointer-events-none">
@@ -155,10 +163,18 @@ export const StoryboardHoverOverlay: React.FC<StoryboardHoverOverlayProps> = ({
       <img
         src={activeSnap}
         alt="Vault frame preview"
-        className="absolute inset-0 w-full h-full object-cover bg-black pointer-events-none"
+        className="animate-fade-in absolute inset-0 w-full h-full object-cover bg-black pointer-events-none"
       />
-      <div className="absolute inset-x-0 bottom-0 h-1 bg-black/60 pointer-events-none">
-        <div className="h-full bg-emerald-400" style={{ width: `${pct}%` }} />
+      <div className="absolute inset-x-0 bottom-0 h-1.5 bg-black/65 pointer-events-none">
+        <div
+          className="h-full bg-emerald-400 transition-[width] duration-75 ease-out"
+          style={{ width: `${pct}%` }}
+        />
+        <span
+          aria-hidden="true"
+          style={{ left: `${pct}%` }}
+          className="absolute bottom-0 -translate-x-1/2 w-0.5 h-3 bg-white shadow-[0_0_8px_rgba(255,255,255,0.95)] transition-[left] duration-75 ease-out rounded-full"
+        />
       </div>
       <div className="absolute bottom-2 left-2 px-1.5 py-0.5 rounded bg-black/80 text-[9px] font-mono text-emerald-200 border border-emerald-400/35 pointer-events-none">
         {label || `Snap ${snapIdx + 1}/${sampledSnapshots.length}`}

@@ -1,12 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Clock,
   ExternalLink,
   FileText,
-  FolderOpen,
-  Image as ImageIcon,
   LayoutGrid,
   Link2,
   MonitorPlay,
@@ -19,14 +18,18 @@ import {
   Sparkles,
   Table2,
   Trash2,
+  TrendingDown,
+  TrendingUp,
   Upload,
   X,
 } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
+import { HoldToDeleteButton } from '../common/HoldToDeleteButton';
 import {
   CustomLink,
   ModelRecord,
+  VaultOverviewData,
   VaultRecordingItem,
   VaultSnapshotItem,
 } from '../../types/models';
@@ -36,13 +39,19 @@ import {
 } from '../common/StoryboardHoverPreview';
 import { computeActivitySummary } from '../../utils/activityStats';
 import {
+  buildTierPeerHoursIndex,
+  computeCaseFileAnalytics,
+} from '../../utils/caseFileAnalytics';
+import {
   DEFAULT_REVIEW_SPREAD_DAYS,
   createModelReviewStatusHelper,
+  formatAddedOnLabel,
   formatRelativeAge,
 } from '../../utils/review';
-import { normalizeExternalUrl, sanitizeUsername } from '../../utils/sanitizer';
+import { normalizeExternalUrl } from '../../utils/sanitizer';
 import { getAvatarGradient, getInitials, resolveMediaSrc } from '../../utils/media';
 import { ActivityHeatmap } from '../common/ActivityHeatmap';
+import { AnimatedNumber } from '../common/AnimatedNumber';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
 import { TierReviewVerdictPanel } from '../common/TierReviewVerdictPanel';
@@ -57,7 +66,7 @@ interface RapidSorterViewProps {
   onOpenVisualBoard?: () => void;
   onSilentPreview: (model: ModelRecord) => void;
   onEditModel?: (model: ModelRecord) => void;
-  onRequestDelete: (models: ModelRecord[]) => void;
+  onRequestDelete: (models: ModelRecord[], options?: { skipConfirm?: boolean }) => void;
 }
 
 interface DeckHistoryEntry {
@@ -102,7 +111,12 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
   const [sessionSorted, setSessionSorted] = useState(0);
   const [showInspector, setShowInspector] = useState(false);
   const [flashColor, setFlashColor] = useState<string | null>(null);
-  const [usernameDraft, setUsernameDraft] = useState('');
+  const [dismissAnim, setDismissAnim] = useState<{
+    modelId: string;
+    mode: 'promote' | 'skip' | 'trash';
+  } | null>(null);
+  const dismissTimerRef = useRef<number | null>(null);
+  const [vaultOverview, setVaultOverview] = useState<VaultOverviewData | null>(null);
   const [vaultSnapshots, setVaultSnapshots] = useState<VaultSnapshotItem[]>([]);
   const [vaultRecordings, setVaultRecordings] = useState<VaultRecordingItem[]>([]);
   const [cardScrubRatio, setCardScrubRatio] = useState<number | null>(null);
@@ -130,6 +144,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
       try {
         const overview = await desktopBridge.listVaultMedia();
         if (!cancelled) {
+          setVaultOverview(overview);
           setVaultSnapshots(overview.snapshots || []);
           setVaultRecordings(overview.recordings || []);
         }
@@ -173,6 +188,11 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
   const sortedTiers = useMemo(
     () => [...data.tiers].sort((a, b) => a.order - b.order),
     [data.tiers]
+  );
+
+  const tierPeerHoursIndex = useMemo(
+    () => buildTierPeerHoursIndex(data.models),
+    [data.models]
   );
 
   const rawSourceFilter = data.settings.deckSourceFilter || '__due__';
@@ -332,94 +352,151 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     }, 260);
   }, []);
 
+  const cancelPendingDismiss = useCallback(() => {
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
+    setDismissAnim(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (dismissTimerRef.current !== null) {
+        window.clearTimeout(dismissTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    cancelPendingDismiss();
+  }, [cancelPendingDismiss, sourceFilter]);
+
+  const scheduleCardDismiss = useCallback(
+    (modelId: string, mode: 'promote' | 'skip' | 'trash', commit: () => void) => {
+      if (dismissAnim) return;
+      const motionOff =
+        typeof document !== 'undefined' &&
+        (document.documentElement.dataset.gpuDegraded === 'true' ||
+          (typeof window.matchMedia === 'function' &&
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches));
+      if (motionOff) {
+        commit();
+        return;
+      }
+      setDismissAnim({ modelId, mode });
+      if (dismissTimerRef.current !== null) {
+        window.clearTimeout(dismissTimerRef.current);
+      }
+      dismissTimerRef.current = window.setTimeout(() => {
+        dismissTimerRef.current = null;
+        setDismissAnim(null);
+        commit();
+      }, 190);
+    },
+    [dismissAnim]
+  );
+
   const handleAssignTier = useCallback(
     (targetTierId: string, color: string) => {
-      if (!activeModel) return;
+      if (!activeModel || dismissAnim) return;
 
       const currentModelId = activeModel.id;
       const currentTierId = activeModel.tierId;
       const currentOrder = activeModel.order;
       const currentReviewedAt = activeModel.lastReviewedAt;
 
-      setDeckHistory((prev) => [
-        ...prev.slice(-49),
-        {
-          action: 'sort',
-          modelId: currentModelId,
-          previousTierId: currentTierId,
-          previousOrder: currentOrder,
-          previousReviewedAt: currentReviewedAt,
-          previousSkippedIds: [...skippedIds],
-          previousSortedIds: [...sessionSortedIds],
-          previousBypassedIds: [...bypassedIds],
-        },
-      ]);
-
-      // Remove from skipped list if it was skipped earlier
-      setSkippedIds((prev) => prev.filter((id) => id !== currentModelId));
-
-      // Mark model as sorted for this session so it never loops back
-      setSessionSortedIds((prev) =>
-        prev.includes(currentModelId) ? prev : [...prev, currentModelId]
-      );
-
       triggerFlash(color);
 
-      if (currentTierId === targetTierId) {
-        // Confirmed in current tier: mark reviewed
-        markModelReviewed(currentModelId, false);
-      } else {
-        moveModelToTier(currentModelId, targetTierId);
-      }
+      scheduleCardDismiss(currentModelId, 'promote', () => {
+        setSkippedIds((prevSkipped) => {
+          setSessionSortedIds((prevSorted) => {
+            setBypassedIds((prevBypassed) => {
+              setDeckHistory((prev) => [
+                ...prev.slice(-49),
+                {
+                  action: 'sort',
+                  modelId: currentModelId,
+                  previousTierId: currentTierId,
+                  previousOrder: currentOrder,
+                  previousReviewedAt: currentReviewedAt,
+                  previousSkippedIds: [...prevSkipped],
+                  previousSortedIds: [...prevSorted],
+                  previousBypassedIds: [...prevBypassed],
+                },
+              ]);
+              return prevBypassed;
+            });
+            return prevSorted.includes(currentModelId)
+              ? prevSorted
+              : [...prevSorted, currentModelId];
+          });
+          return prevSkipped.filter((id) => id !== currentModelId);
+        });
 
-      setSessionSorted((c) => c + 1);
+        if (currentTierId === targetTierId) {
+          markModelReviewed(currentModelId, false);
+        } else {
+          moveModelToTier(currentModelId, targetTierId);
+        }
+
+        setSessionSorted((c) => c + 1);
+      });
     },
     [
       activeModel,
-      bypassedIds,
+      dismissAnim,
       markModelReviewed,
       moveModelToTier,
-      sessionSortedIds,
-      skippedIds,
+      scheduleCardDismiss,
       triggerFlash,
     ]
   );
 
   const handleSkip = useCallback(() => {
-    if (!activeModel) return;
+    if (!activeModel || dismissAnim) return;
 
     const currentModelId = activeModel.id;
     const currentTierId = activeModel.tierId;
     const currentOrder = activeModel.order;
     const currentReviewedAt = activeModel.lastReviewedAt;
 
-    setDeckHistory((prev) => [
-      ...prev.slice(-49),
-      {
-        action: 'skip',
-        modelId: currentModelId,
-        previousTierId: currentTierId,
-        previousOrder: currentOrder,
-        previousReviewedAt: currentReviewedAt,
-        previousSkippedIds: [...skippedIds],
-        previousSortedIds: [...sessionSortedIds],
-        previousBypassedIds: [...bypassedIds],
-      },
-    ]);
-
-    // If already skipped once during this pass, bypass it from the queue so it doesn't loop endlessly
-    if (skippedIds.includes(currentModelId)) {
-      setSkippedIds((prev) => prev.filter((id) => id !== currentModelId));
-      setBypassedIds((prev) =>
-        prev.includes(currentModelId) ? prev : [...prev, currentModelId]
-      );
-    } else {
-      // Put at the back of the queue for the current pass
-      setSkippedIds((prev) => [...prev, currentModelId]);
-    }
-  }, [activeModel, bypassedIds, sessionSortedIds, skippedIds]);
+    scheduleCardDismiss(currentModelId, 'skip', () => {
+      setSkippedIds((prevSkipped) => {
+        const alreadySkipped = prevSkipped.includes(currentModelId);
+        setSessionSortedIds((prevSorted) => {
+          setBypassedIds((prevBypassed) => {
+            setDeckHistory((prev) => [
+              ...prev.slice(-49),
+              {
+                action: 'skip',
+                modelId: currentModelId,
+                previousTierId: currentTierId,
+                previousOrder: currentOrder,
+                previousReviewedAt: currentReviewedAt,
+                previousSkippedIds: [...prevSkipped],
+                previousSortedIds: [...prevSorted],
+                previousBypassedIds: [...prevBypassed],
+              },
+            ]);
+            if (alreadySkipped) {
+              return prevBypassed.includes(currentModelId)
+                ? prevBypassed
+                : [...prevBypassed, currentModelId];
+            }
+            return prevBypassed;
+          });
+          return prevSorted;
+        });
+        return alreadySkipped
+          ? prevSkipped.filter((id) => id !== currentModelId)
+          : [...prevSkipped, currentModelId];
+      });
+    });
+  }, [activeModel, dismissAnim, scheduleCardDismiss]);
 
   const handleUndo = useCallback(() => {
+    cancelPendingDismiss();
     if (deckHistory.length === 0) return;
     const last = deckHistory[deckHistory.length - 1];
     setDeckHistory((prev) => prev.slice(0, -1));
@@ -438,62 +515,24 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
     } else {
       notify('Restored skipped card', 'info');
     }
-  }, [data.models, deckHistory, moveModelToTier, notify, updateModel]);
+  }, [cancelPendingDismiss, data.models, deckHistory, moveModelToTier, notify, updateModel]);
 
   const handleRestartDeck = useCallback(() => {
+    cancelPendingDismiss();
     setSkippedIds([]);
     setSessionSortedIds([]);
     setBypassedIds([]);
     setDeckHistory([]);
     setSessionSorted(0);
     notify('Deck session restarted', 'info');
-  }, [notify]);
+  }, [cancelPendingDismiss, notify]);
 
   const handleReviewSkipped = useCallback(() => {
+    cancelPendingDismiss();
     setSkippedIds([]);
     setBypassedIds([]);
     notify('Reviewing skipped cards', 'info');
-  }, [notify]);
-
-  const skipUsernameBlurCommitRef = useRef(false);
-
-  useEffect(() => {
-    setUsernameDraft(activeModel?.username ?? '');
-  }, [activeModel?.id, activeModel?.username]);
-
-  const commitUsernameDraft = useCallback(() => {
-    if (skipUsernameBlurCommitRef.current) {
-      skipUsernameBlurCommitRef.current = false;
-      return;
-    }
-    if (!activeModel) return;
-    const clean = sanitizeUsername(usernameDraft);
-    if (!clean) {
-      setUsernameDraft(activeModel.username);
-      notify('Username cannot be empty.', 'error');
-      return;
-    }
-    if (clean === activeModel.username) {
-      setUsernameDraft(clean);
-      return;
-    }
-    const res = updateModel(activeModel.id, { username: clean }, true);
-    if (!res.ok) {
-      setUsernameDraft(activeModel.username);
-      notify(res.error || 'Could not update username.', 'error');
-      return;
-    }
-    setUsernameDraft(clean);
-  }, [activeModel, notify, updateModel, usernameDraft]);
-
-  const handlePickImage = async () => {
-    if (!activeModel) return;
-    const res = await desktopBridge.openImageFile();
-    if (!res.canceled && res.mediaUrl) {
-      updateModel(activeModel.id, { thumbnail: res.mediaUrl });
-      notify('Thumbnail updated', 'success');
-    }
-  };
+  }, [cancelPendingDismiss, notify]);
 
   const handleAddCustomLink = () => {
     if (!activeModel) return;
@@ -519,8 +558,11 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
   };
 
   const handleDeleteCurrent = () => {
-    if (!activeModel) return;
-    onRequestDelete([activeModel]);
+    if (!activeModel || dismissAnim) return;
+    const target = activeModel;
+    scheduleCardDismiss(target.id, 'trash', () => {
+      onRequestDelete([target], { skipConfirm: true });
+    });
   };
 
   const countForFilter = (id: string) =>
@@ -791,7 +833,15 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
 
                   <div
                     key={activeModel.id}
-                    className="relative rounded-2xl liquid-card-3d p-3.5 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch animate-card-enter transition-shadow"
+                    className={`relative rounded-2xl liquid-card-3d p-3.5 sm:p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch transition-shadow ${
+                      dismissAnim?.modelId === activeModel.id
+                        ? dismissAnim.mode === 'promote'
+                          ? 'animate-triage-out-promote'
+                          : dismissAnim.mode === 'skip'
+                            ? 'animate-triage-out-skip'
+                            : 'animate-triage-out-trash'
+                        : 'animate-card-enter'
+                    }`}
                     style={
                       flashColor
                         ? {
@@ -921,7 +971,10 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                         <div className="flex items-start justify-between gap-3">
                           <div className="min-w-0 space-y-1">
                             <div className="flex flex-wrap items-center gap-2 min-w-0">
-                              <h2 className="text-lg sm:text-xl font-bold tracking-tight text-white truncate">
+                              <h2
+                                title={`@${activeModel.username}`}
+                                className="text-lg sm:text-xl font-bold tracking-tight text-white truncate"
+                              >
                                 {activeModel.displayName || activeModel.username}
                               </h2>
                               <span
@@ -940,10 +993,12 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                               </span>
                             </div>
 
-                            <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono text-indigo-300/90">
-                              <span>@{activeModel.username}</span>
-                              <span className="text-slate-500 font-sans">•</span>
-                              <span className="font-sans text-[11px] text-slate-400">
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-300">
+                              <span className="font-medium text-indigo-300/95">
+                                {formatAddedOnLabel(activeModel.createdAt)}
+                              </span>
+                              <span className="text-slate-500">•</span>
+                              <span className="text-slate-400">
                                 Reviewed{' '}
                                 {formatRelativeAge(
                                   activeModel.lastReviewedAt || activeModel.updatedAt
@@ -1023,14 +1078,14 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                                 <span>Case File</span>
                               </button>
                             )}
-                            <button
-                              type="button"
-                              onClick={handleDeleteCurrent}
-                              title="Delete model"
+                            <HoldToDeleteButton
+                              key={activeModel.id}
+                              compact
+                              onConfirmDelete={handleDeleteCurrent}
+                              iconSizeClass="w-4 h-4"
+                              title="Left-click & hold 5s to delete model"
                               className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 border border-white/[0.08] transition-colors"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            />
                           </div>
                         </div>
 
@@ -1039,13 +1094,17 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                           <div className="px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.07] min-w-0">
                             <div className="text-[10px] text-slate-400">30d Hours</div>
                             <div className="text-xs font-mono font-semibold text-white mt-0.5">
-                              {activitySummary.tracked30DayHours.toFixed(1)}h
+                              <AnimatedNumber
+                                value={activitySummary.tracked30DayHours}
+                                decimals={1}
+                                suffix="h"
+                              />
                             </div>
                           </div>
                           <div className="px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.07] min-w-0">
                             <div className="text-[10px] text-slate-400">Active Days</div>
                             <div className="text-xs font-mono font-semibold text-white mt-0.5">
-                              {activitySummary.activeDaysLast30} / 30d
+                              <AnimatedNumber value={activitySummary.activeDaysLast30} /> / 30d
                             </div>
                           </div>
                           <div className="px-2 py-1.5 rounded-lg bg-black/30 border border-white/[0.07] min-w-0">
@@ -1152,9 +1211,9 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                         )
                       }
                       title="Keep in current playlist and mark reviewed"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-100 border border-emerald-400/45 transition-all active:scale-[0.98]"
+                      className="triage-keep-btn inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-all active:scale-[0.98]"
                     >
-                      <Check className="w-3.5 h-3.5 text-emerald-300" />
+                      <Check className="w-3.5 h-3.5" />
                       <span>Keep</span>
                     </button>
 
@@ -1207,7 +1266,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                     <button
                       type="button"
                       onClick={handleSkip}
-                      className="inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium bg-white/[0.04] hover:bg-white/[0.09] text-slate-300 border border-white/10 transition-all active:scale-[0.98]"
+                      className="triage-skip-btn inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold border transition-all active:scale-[0.98]"
                     >
                       <SkipForward className="w-3.5 h-3.5" />
                       <span>Skip</span>
@@ -1219,16 +1278,27 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
           })()}
         </div>
 
-        {/* Right Quick-Edit Panel — 3D Opaque Liquid Glass Floating (Overlay Drawer on <= 1024px) */}
-        {showInspector && (
-          <>
-            {/* Backdrop for overlay drawer on screens <= 1024px */}
-            <div
-              className="absolute inset-0 bg-black/60 backdrop-blur-sm z-20 xl:hidden transition-opacity"
-              onClick={() => setShowInspector(false)}
-              aria-hidden="true"
-            />
-            <aside className="absolute inset-y-0 right-0 z-30 w-80 max-w-[calc(100%-1.5rem)] my-2 mr-2.5 mb-2.5 rounded-2xl liquid-sidebar-3d flex flex-col min-h-0 overflow-hidden shadow-2xl xl:relative xl:inset-auto xl:z-10 xl:w-80 2xl:w-96 xl:shrink-0 xl:shadow-none transition-all duration-300">
+        {/* Right Quick-Edit Panel — Animated Slide & Width Drawer */}
+        <>
+          {/* Backdrop for overlay drawer on screens <= 1024px */}
+          <div
+            className={`absolute inset-0 bg-black/60 backdrop-blur-sm z-20 xl:hidden transition-opacity duration-[380ms] ${
+              showInspector
+                ? 'opacity-100 pointer-events-auto'
+                : 'opacity-0 pointer-events-none'
+            }`}
+            onClick={() => setShowInspector(false)}
+            aria-hidden="true"
+          />
+          <div
+            aria-hidden={!showInspector}
+            className={`absolute inset-y-0 right-0 z-30 flex min-h-0 transition-[transform,opacity,max-width] duration-[400ms] ease-[cubic-bezier(0.22,1,0.36,1)] xl:relative xl:inset-auto xl:z-10 xl:shrink-0 xl:overflow-hidden ${
+              showInspector
+                ? 'translate-x-0 opacity-100 max-w-[calc(100%-1.5rem)] xl:max-w-[400px] pointer-events-auto'
+                : 'translate-x-full opacity-0 max-w-[calc(100%-1.5rem)] xl:translate-x-12 xl:max-w-0 pointer-events-none'
+            }`}
+          >
+            <aside className="w-80 2xl:w-96 max-w-full my-2 mr-2.5 mb-2.5 rounded-2xl liquid-sidebar-3d flex flex-col min-h-0 overflow-hidden shadow-2xl xl:shadow-none">
               <div className="px-4 py-3 border-b border-white/[0.08] bg-white/[0.02] backdrop-blur-md flex items-center justify-between">
                 <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
                   Inspector &amp; Heatmap
@@ -1249,106 +1319,184 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
               <div className="p-6 text-xs text-slate-500 text-center my-auto">
                 Select or import a model to edit notes, tags, thumbnail, and recording links here.
               </div>
-            ) : (
-              <div className="flex-1 overflow-y-auto p-4 space-y-5">
-                {/* Identity */}
-                <div className="space-y-2.5">
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                        Username
-                      </label>
-                      <input
-                        type="text"
-                        value={usernameDraft}
-                        onChange={(e) => setUsernameDraft(e.target.value)}
-                        onBlur={commitUsernameDraft}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            commitUsernameDraft();
-                            (e.target as HTMLInputElement).blur();
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            skipUsernameBlurCommitRef.current = true;
-                            setUsernameDraft(activeModel.username);
-                            (e.target as HTMLInputElement).blur();
-                          }
-                        }}
-                        className="studio-input text-xs font-mono py-1.5"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                        Display Name
-                      </label>
-                      <input
-                        type="text"
-                        value={activeModel.displayName}
-                        onChange={(e) =>
-                          updateModel(activeModel.id, { displayName: e.target.value })
-                        }
-                        placeholder="Optional label"
-                        className="studio-input text-xs py-1.5"
-                      />
-                    </div>
-                  </div>
+            ) : (() => {
+              const activeTierObj = data.tiers.find((t) => t.id === activeModel.tierId);
+              const isInspectorLive = Boolean(
+                liveRoomsByUsername[activeModel.username.toLowerCase()]
+              );
+              const inspectorAnalytics = computeCaseFileAnalytics({
+                model: activeModel,
+                allModels: data.models,
+                tier: activeTierObj,
+                inboxName: data.inbox.name,
+                staleOfflineDays: data.settings.staleOfflineDays,
+                defaultReviewCadenceDays: data.settings.defaultReviewCadenceDays,
+                reviewSpreadDays:
+                  data.settings.reviewSpreadDays ?? DEFAULT_REVIEW_SPREAD_DAYS,
+                isLiveNow: isInspectorLive,
+                vaultStats: vaultOverview,
+                tierPeerHoursIndex,
+              });
+              const activeSummary = computeActivitySummary(activeModel);
 
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-400 mb-1">
-                      Original Link
-                    </label>
-                    <input
-                      type="text"
-                      value={activeModel.originalLink}
-                      onChange={(e) =>
-                        updateModel(activeModel.id, { originalLink: e.target.value })
-                      }
-                      placeholder="https://chaturbate.com/..."
-                      className="studio-input text-xs py-1.5"
-                    />
-                  </div>
-                </div>
-
-                {/* Thumbnail */}
-                <div className="space-y-2">
-                  <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
-                    <ImageIcon className="w-3.5 h-3.5" />
-                    Profile Thumbnail (URL or Local File)
-                  </label>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="text"
-                      value={activeModel.thumbnail}
-                      onChange={(e) =>
-                        updateModel(activeModel.id, { thumbnail: e.target.value })
-                      }
-                      placeholder="https://... or local path"
-                      className="studio-input text-xs py-1.5"
-                    />
-                    <button
-                      type="button"
-                      onClick={handlePickImage}
-                      title="Browse local image file"
-                      className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.06] border border-white/10 text-slate-200 hover:bg-white/[0.12] shrink-0 inline-flex items-center gap-1"
+              return (
+              <div className="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar">
+                {/* 1. Behavioral KPIs & Insights (2x2 Grid) */}
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 min-w-0">
+                    <div className="text-[9px] font-medium uppercase tracking-wider text-slate-400">
+                      Stream Pattern
+                    </div>
+                    <div
+                      className="text-[11px] font-bold text-white mt-0.5 leading-snug break-words"
+                      title={inspectorAnalytics.archetypeTag}
                     >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      Browse
-                    </button>
+                      {inspectorAnalytics.archetypeTag}
+                    </div>
+                    <div
+                      className="text-[10px] text-slate-400 mt-0.5 leading-snug break-words"
+                      title={inspectorAnalytics.archetypeDetail}
+                    >
+                      {inspectorAnalytics.archetypeDetail}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 min-w-0">
+                    <div className="text-[9px] font-medium uppercase tracking-wider text-slate-400">
+                      7d vs 30d Trend
+                    </div>
+                    <div
+                      className={`text-[11px] font-bold mt-0.5 flex items-center gap-1 min-w-0 ${
+                        inspectorAnalytics.momentumTone === 'surge'
+                          ? 'text-emerald-300'
+                          : inspectorAnalytics.momentumTone === 'cooling'
+                            ? 'text-rose-300'
+                            : 'text-cyan-200'
+                      }`}
+                    >
+                      {inspectorAnalytics.momentumTone === 'surge' && (
+                        <TrendingUp className="w-3 h-3 shrink-0" />
+                      )}
+                      {inspectorAnalytics.momentumTone === 'cooling' && (
+                        <TrendingDown className="w-3 h-3 shrink-0" />
+                      )}
+                      <span className="leading-snug break-words">
+                        {inspectorAnalytics.momentumLabel}
+                      </span>
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 mt-0.5 leading-snug">
+                      {inspectorAnalytics.recent7dHours}h 7d ·{' '}
+                      {inspectorAnalytics.daily7dAvg.toFixed(1)}h/d
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 min-w-0">
+                    <div className="text-[9px] font-medium uppercase tracking-wider text-slate-400">
+                      Consistency
+                    </div>
+                    <div className="text-[11px] font-bold text-white mt-0.5 leading-snug">
+                      <AnimatedNumber value={inspectorAnalytics.consistencyPct} suffix="% Regularity" />
+                    </div>
+                    <div className="text-[10px] font-mono text-emerald-300/90 mt-0.5 leading-snug">
+                      Peak: {activeSummary.peakWindowLabel || 'N/A'}
+                    </div>
+                  </div>
+
+                  <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 min-w-0">
+                    <div className="text-[9px] font-medium uppercase tracking-wider text-slate-400">
+                      Playlist Rank
+                    </div>
+                    <div
+                      className="text-[11px] font-bold text-white mt-0.5 leading-snug break-words"
+                      title={inspectorAnalytics.tierBenchmarkLabel}
+                    >
+                      #<AnimatedNumber value={inspectorAnalytics.tierRank} /> of{' '}
+                      {inspectorAnalytics.tierPeerCount} (Top{' '}
+                      <AnimatedNumber value={inspectorAnalytics.tierTopPct} suffix="%" />)
+                    </div>
+                    <div className="text-[10px] font-mono text-slate-400 mt-0.5 leading-snug break-words">
+                      {activeSummary.tracked30DayHours.toFixed(1)}h ·{' '}
+                      <span
+                        className={
+                          inspectorAnalytics.strikeScore > 0
+                            ? 'text-emerald-300'
+                            : inspectorAnalytics.strikeScore < 0
+                              ? 'text-rose-300'
+                              : 'text-slate-400'
+                        }
+                      >
+                        {inspectorAnalytics.strikeScore > 0
+                          ? `+${inspectorAnalytics.strikeScore}`
+                          : inspectorAnalytics.strikeScore}
+                      </span>{' '}
+                      <span className="text-slate-500">
+                        (+{inspectorAnalytics.positiveStrikes}/−
+                        {inspectorAnalytics.negativeStrikes})
+                      </span>
+                    </div>
                   </div>
                 </div>
 
-                {/* CBExplorer Activity & Heatmap */}
+                {/* 2. Alerts & Status Checks */}
+                {inspectorAnalytics.intelFlags.length > 0 && (
+                  <div className="p-3 rounded-xl bg-black/30 border border-white/10 space-y-1.5">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
+                      <Sparkles className="w-3 h-3" />
+                      Alerts &amp; Status Checks
+                    </div>
+                    <div className="space-y-1.5">
+                      {inspectorAnalytics.intelFlags.slice(0, 4).map((flag, i) => {
+                        const tone =
+                          flag.severity === 'critical'
+                            ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
+                            : flag.severity === 'warning'
+                              ? 'bg-amber-500/10 border-amber-500/35 text-amber-200'
+                              : flag.severity === 'verified'
+                                ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
+                                : 'bg-cyan-500/10 border-cyan-500/25 text-cyan-200';
+                        return (
+                          <div
+                            key={`${flag.code}_${i}`}
+                            className={`px-2.5 py-1.5 rounded-lg border text-[11px] flex items-start gap-2 ${tone}`}
+                          >
+                            {flag.severity === 'verified' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            )}
+                            <div className="min-w-0 leading-snug">
+                              <span className="font-mono font-bold text-[10px] block">
+                                {flag.code}
+                              </span>
+                              <span className="opacity-90 text-[10px] block">
+                                {flag.message}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 3. Performance Strikes & Verdict Controls */}
+                <div className="p-3 rounded-xl bg-black/30 border border-white/10 space-y-2">
+                  <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                    Performance Strikes &amp; Verdict
+                  </div>
+                  <TierReviewVerdictPanel model={activeModel} compact showHistoryInCompact />
+                </div>
+
+                {/* 4. CBExplorer Activity & Heatmap */}
                 <ActivityHeatmap model={activeModel} compact />
 
-                {/* Notes */}
+                {/* 5. Notes */}
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-medium text-slate-400">
                     Activity Notes (hours, quality, details)
                   </label>
                   <textarea
-                    rows={4}
+                    rows={3}
                     value={activeModel.notes}
                     onChange={(e) =>
                       updateModel(activeModel.id, { notes: e.target.value })
@@ -1358,10 +1506,10 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                   />
                 </div>
 
-                {/* Tags */}
+                {/* 6. Tags */}
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-medium text-slate-400">
-                    Niche Tags
+                    Tags
                   </label>
                   <TagInput
                     tags={activeModel.tags}
@@ -1370,7 +1518,7 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                   />
                 </div>
 
-                {/* Custom Recording Links */}
+                {/* 7. Custom Recording Links */}
                 <div className="space-y-2">
                   <label className="flex items-center gap-1.5 text-[11px] font-medium text-slate-400">
                     <Link2 className="w-3.5 h-3.5" />
@@ -1438,10 +1586,11 @@ export const RapidSorterView: React.FC<RapidSorterViewProps> = ({
                   </button>
                 </div>
               </div>
-            )}
+              );
+            })()}
           </aside>
+          </div>
         </>
-      )}
       </div>
     </div>
   );

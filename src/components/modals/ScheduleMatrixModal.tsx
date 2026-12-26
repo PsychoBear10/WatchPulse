@@ -26,6 +26,7 @@ import {
   ScheduleMatrixCell,
 } from '../../utils/activityStats';
 import { ModelAvatar } from '../common/ModelAvatar';
+import { SlidingPillTrack } from '../common/SlidingPillTrack';
 
 interface ScheduleMatrixModalProps {
   open: boolean;
@@ -33,7 +34,7 @@ interface ScheduleMatrixModalProps {
   onSelectModel?: (modelId: string) => void;
 }
 
-type MetricMode = 'avg_concurrent' | 'density' | 'volume' | 'tier_weighted';
+type MetricMode = 'avg_concurrent' | 'density' | 'volume';
 type TimeFilter = 'all' | 'night' | 'morning' | 'afternoon' | 'prime';
 
 const TIME_FILTER_CONFIGS: Record<
@@ -94,6 +95,23 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
     dayIndex: number;
     hour: number;
   } | null>(null);
+  const [shouldRender, setShouldRender] = useState(open);
+  const [isClosing, setIsClosing] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setShouldRender(true);
+      setIsClosing(false);
+      return;
+    }
+    if (!shouldRender) return;
+    setIsClosing(true);
+    const timer = window.setTimeout(() => {
+      setIsClosing(false);
+      setShouldRender(false);
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [open, shouldRender]);
   const [now, setNow] = useState(() => new Date());
   const backdropMouseDownRef = useRef(false);
 
@@ -159,7 +177,7 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
     setInspectorSearch('');
   }, [selectedCellCoord?.dayIndex, selectedCellCoord?.hour]);
 
-  if (!open) return null;
+  if (!shouldRender) return null;
 
   const curDayIndex = (now.getDay() + 6) % 7; // Mon=0..Sun=6
   const curHour = now.getHours();
@@ -233,12 +251,16 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 bg-black/80 backdrop-blur-xl animate-fade-in"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 md:p-6 bg-black/80 backdrop-blur-xl ${
+        isClosing
+          ? 'animate-modal-backdrop-out pointer-events-none'
+          : 'animate-modal-backdrop-in'
+      }`}
       onMouseDown={(e) => {
         backdropMouseDownRef.current = e.target === e.currentTarget;
       }}
       onClick={(e) => {
-        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+        if (!isClosing && backdropMouseDownRef.current && e.target === e.currentTarget) {
           onClose();
         }
         backdropMouseDownRef.current = false;
@@ -247,7 +269,9 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
       <div
         role="dialog"
         aria-modal="true"
-        className="relative w-full max-w-[1400px] h-[92vh] max-h-[920px] flex flex-col rounded-3xl liquid-glass border border-white/15 shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden text-slate-100"
+        className={`relative w-full max-w-[1400px] h-[92vh] max-h-[920px] flex flex-col rounded-3xl liquid-glass border border-white/15 shadow-[0_24px_80px_rgba(0,0,0,0.85)] overflow-hidden text-slate-100 ${
+          isClosing ? 'animate-modal-panel-out' : 'animate-modal-panel-in'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Specular Ambient Header Glow (Luminous Cyan & Royal Azure Aura) */}
@@ -454,7 +478,11 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
           {/* Right: Time Filter Segment & Metric Mode Switcher */}
           <div className="flex items-center gap-2 flex-wrap">
             {/* Time Period Filter */}
-            <div className="flex items-center p-0.5 rounded-xl liquid-segmented text-xs">
+            <SlidingPillTrack
+              activeKey={timeFilter}
+              className="flex items-center p-0.5 rounded-xl liquid-segmented text-xs"
+              pillClassName="rounded-lg bg-indigo-500/30 border border-indigo-400/40 shadow-sm"
+            >
               {(Object.keys(TIME_FILTER_CONFIGS) as TimeFilter[]).map((tfKey) => {
                 const conf = TIME_FILTER_CONFIGS[tfKey];
                 const active = timeFilter === tfKey;
@@ -462,11 +490,12 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                   <button
                     key={tfKey}
                     type="button"
+                    data-pill-active={active ? 'true' : undefined}
                     onClick={() => setTimeFilter(tfKey)}
                     title={conf.desc}
-                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium transition-all ${
+                    className={`relative z-10 flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border border-transparent transition-colors ${
                       active
-                        ? 'bg-indigo-500/30 text-indigo-200 font-semibold shadow-sm border border-indigo-400/40'
+                        ? 'text-indigo-200 font-semibold'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -475,17 +504,26 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                   </button>
                 );
               })}
-            </div>
+            </SlidingPillTrack>
 
             {/* Consistency Mode Switcher */}
-            <div className="flex items-center p-0.5 rounded-xl liquid-segmented text-xs">
+            <SlidingPillTrack
+              activeKey={consistencyMode}
+              className="flex items-center p-0.5 rounded-xl liquid-segmented text-xs"
+              pillClassName={`rounded-lg shadow-sm border ${
+                consistencyMode === 'all'
+                  ? 'bg-amber-500/25 border-amber-400/40'
+                  : 'bg-cyan-500/25 border-cyan-400/40'
+              }`}
+            >
               <button
                 type="button"
+                data-pill-active={consistencyMode === 'consistent' ? 'true' : undefined}
                 onClick={() => setConsistencyMode('consistent')}
                 title="Require 2+ distinct weekday appearances in 30d (or 45m+ within 14d), filtering out stray/logoff tails"
-                className={`px-2.5 py-1 rounded-lg font-medium transition-all ${
+                className={`relative z-10 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                   consistencyMode === 'consistent'
-                    ? 'bg-cyan-500/25 text-cyan-200 font-semibold shadow-sm border border-cyan-400/40'
+                    ? 'text-cyan-200 font-semibold'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
@@ -493,27 +531,39 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
               </button>
               <button
                 type="button"
+                data-pill-active={consistencyMode === 'all' ? 'true' : undefined}
                 onClick={() => setConsistencyMode('all')}
                 title="Include all models seen even once in the last 30 days"
-                className={`px-2.5 py-1 rounded-lg font-medium transition-all ${
+                className={`relative z-10 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                   consistencyMode === 'all'
-                    ? 'bg-amber-500/25 text-amber-200 font-semibold shadow-sm border border-amber-400/40'
+                    ? 'text-amber-200 font-semibold'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 All 30d
               </button>
-            </div>
+            </SlidingPillTrack>
 
-            {/* Metric Mode (Avg Concurrent vs Pool Density vs Volume vs Tier Priority) */}
-            <div className="flex items-center p-0.5 rounded-xl liquid-segmented text-xs">
+            {/* Metric Mode (Avg Concurrent vs Pool Density vs Volume) */}
+            <SlidingPillTrack
+              activeKey={metricMode}
+              className="flex items-center p-0.5 rounded-xl liquid-segmented text-xs"
+              pillClassName={`rounded-lg shadow-sm border ${
+                metricMode === 'density'
+                  ? 'bg-teal-500/30 border-teal-400/40'
+                  : metricMode === 'volume'
+                    ? 'bg-purple-500/30 border-purple-400/40'
+                    : 'bg-emerald-500/30 border-emerald-400/40'
+              }`}
+            >
               <button
                 type="button"
+                data-pill-active={metricMode === 'avg_concurrent' ? 'true' : undefined}
                 onClick={() => setMetricMode('avg_concurrent')}
                 title="Expected weekly concurrent models (occurrences ÷ 4 or 5 weekdays in 30d)"
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-all ${
+                className={`relative z-10 flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                   metricMode === 'avg_concurrent'
-                    ? 'bg-emerald-500/30 text-emerald-200 font-semibold shadow-sm border border-emerald-400/40'
+                    ? 'text-emerald-200 font-semibold'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
@@ -522,11 +572,12 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
               </button>
               <button
                 type="button"
+                data-pill-active={metricMode === 'density' ? 'true' : undefined}
                 onClick={() => setMetricMode('density')}
                 title="Unique model pool active in this slot"
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-all ${
+                className={`relative z-10 flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                   metricMode === 'density'
-                    ? 'bg-teal-500/30 text-teal-200 font-semibold shadow-sm border border-teal-400/40'
+                    ? 'text-teal-200 font-semibold'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
@@ -535,31 +586,19 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
               </button>
               <button
                 type="button"
+                data-pill-active={metricMode === 'volume' ? 'true' : undefined}
                 onClick={() => setMetricMode('volume')}
                 title="Total broadcast hours over 30 days"
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-all ${
+                className={`relative z-10 flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                   metricMode === 'volume'
-                    ? 'bg-purple-500/30 text-purple-200 font-semibold shadow-sm border border-purple-400/40'
+                    ? 'text-purple-200 font-semibold'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <Activity className="w-3 h-3 text-purple-400" />
                 <span>Volume</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setMetricMode('tier_weighted')}
-                title="Tier-weighted weekly concurrency favoring your top playlists"
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-all ${
-                  metricMode === 'tier_weighted'
-                    ? 'bg-amber-500/30 text-amber-200 font-semibold shadow-sm border border-amber-400/40'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Flame className="w-3 h-3 text-amber-400" />
-                <span>Tier</span>
-              </button>
-            </div>
+            </SlidingPillTrack>
           </div>
         </div>
 
@@ -657,19 +696,15 @@ export const ScheduleMatrixModal: React.FC<ScheduleMatrixModalProps> = ({
                         let bgStyle = 'bg-white/[0.02] border-white/[0.04] text-slate-600';
                         let displayVal = '';
 
-                        if (metricMode === 'avg_concurrent' || metricMode === 'density' || metricMode === 'tier_weighted') {
+                        if (metricMode === 'avg_concurrent' || metricMode === 'density') {
                           const metricVal =
                             metricMode === 'avg_concurrent'
                               ? cell.avgConcurrent
-                              : metricMode === 'tier_weighted'
-                                ? cell.tierWeightedScore
-                                : cell.activeModelCount;
+                              : cell.activeModelCount;
                           const maxMetric =
                             metricMode === 'avg_concurrent'
                               ? matrixResult.maxAvgConcurrent
-                              : metricMode === 'tier_weighted'
-                                ? matrixResult.maxTierWeightedScore
-                                : matrixResult.maxModelCount;
+                              : matrixResult.maxModelCount;
                           if (metricVal > 0) {
                             displayVal =
                               metricMode === 'density'

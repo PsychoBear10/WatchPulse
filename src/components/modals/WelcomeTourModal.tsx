@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { ActiveView } from '../../types/models';
+import { writePersistedViewState } from '../../utils/viewState';
 import { SettingsTab } from './SettingsModal';
 
 interface WelcomeTourModalProps {
@@ -158,9 +159,14 @@ export const WelcomeTourModal: React.FC<WelcomeTourModalProps> = ({
   onOpenSettingsTabRef.current = onOpenSettingsTab;
   onCloseSettingsRef.current = onCloseSettings;
 
-  // Ensure the UI navigates to the view / settings tab needed for the current step
+  // Ensure the UI navigates to the view / settings tab / sidebar needed for the current step
   useEffect(() => {
     if (!open || isImportModalOpen) return;
+
+    if (step.id === 'live-sidebar') {
+      writePersistedViewState('live.railOpen', true);
+      window.dispatchEvent(new CustomEvent('watchpulse:tour-open-live-sidebar'));
+    }
 
     if (step.requiredView && activeView !== step.requiredView) {
       onNavigateViewRef.current(step.requiredView);
@@ -229,9 +235,10 @@ export const WelcomeTourModal: React.FC<WelcomeTourModalProps> = ({
     };
 
     measure();
-    // Re-measure after modal/view transition settles (e.g., Settings modal mount)
+    // Re-measure after modal/view/sidebar slide transitions settle
     const t1 = window.setTimeout(measure, 60);
     const t2 = window.setTimeout(measure, 220);
+    const t3 = window.setTimeout(measure, 430);
 
     const onViewportChange = () => {
       window.cancelAnimationFrame(rafId);
@@ -244,6 +251,7 @@ export const WelcomeTourModal: React.FC<WelcomeTourModalProps> = ({
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(t2);
+      window.clearTimeout(t3);
       window.cancelAnimationFrame(rafId);
       window.removeEventListener('resize', onViewportChange);
       window.removeEventListener('scroll', onViewportChange, true);
@@ -342,15 +350,15 @@ export const WelcomeTourModal: React.FC<WelcomeTourModalProps> = ({
       {targetRect ? (
         <>
           <div
-            className="fixed inset-x-0 top-0 bg-black/60 backdrop-blur-[1.5px] pointer-events-auto transition-all duration-200"
+            className="fixed inset-x-0 top-0 bg-black/60 backdrop-blur-[1.5px] pointer-events-auto transition-[height] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
             style={{ height: `${targetRect.top}px` }}
           />
           <div
-            className="fixed inset-x-0 bottom-0 bg-black/60 backdrop-blur-[1.5px] pointer-events-auto transition-all duration-200"
+            className="fixed inset-x-0 bottom-0 bg-black/60 backdrop-blur-[1.5px] pointer-events-auto transition-[top] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
             style={{ top: `${targetRect.top + targetRect.height}px` }}
           />
           <div
-            className="fixed left-0 bg-black/60 backdrop-blur-[1.5px] pointer-events-auto transition-all duration-200"
+            className="fixed left-0 bg-black/60 backdrop-blur-[1.5px] pointer-events-auto transition-[top,height,width] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
             style={{
               top: `${targetRect.top}px`,
               height: `${targetRect.height}px`,
@@ -358,7 +366,7 @@ export const WelcomeTourModal: React.FC<WelcomeTourModalProps> = ({
             }}
           />
           <div
-            className="fixed right-0 bg-black/60 backdrop-blur-[1.5px] pointer-events-auto transition-all duration-200"
+            className="fixed right-0 bg-black/60 backdrop-blur-[1.5px] pointer-events-auto transition-[top,height,left] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
             style={{
               top: `${targetRect.top}px`,
               height: `${targetRect.height}px`,
@@ -367,7 +375,7 @@ export const WelcomeTourModal: React.FC<WelcomeTourModalProps> = ({
           />
           {/* Animated Focus Ring around the Active UI Element */}
           <div
-            className="fixed rounded-2xl border-2 border-indigo-400 shadow-[0_0_0_3px_rgba(99,102,241,0.35),0_0_24px_rgba(99,102,241,0.5)] pointer-events-none transition-all duration-200 animate-pulse"
+            className="fixed rounded-2xl border-2 border-indigo-400 shadow-[0_0_0_3px_rgba(99,102,241,0.35),0_0_24px_rgba(99,102,241,0.5)] pointer-events-none transition-[top,left,width,height] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)] animate-pulse"
             style={{
               top: `${targetRect.top}px`,
               left: `${targetRect.left}px`,
@@ -386,7 +394,7 @@ export const WelcomeTourModal: React.FC<WelcomeTourModalProps> = ({
         aria-modal="false"
         aria-label={step.title}
         style={cardStyle}
-        className="fixed pointer-events-auto rounded-2xl bg-[var(--bg-surface)] border border-indigo-400/45 shadow-[0_24px_60px_rgba(0,0,0,0.65)] p-4 space-y-3 transition-all duration-200"
+        className="fixed pointer-events-auto rounded-2xl bg-[var(--bg-surface)] border border-indigo-400/45 shadow-[0_24px_60px_rgba(0,0,0,0.65)] p-4 space-y-3 transition-[top,left] duration-[380ms] ease-[cubic-bezier(0.22,1,0.36,1)]"
       >
         <div className="flex items-start justify-between gap-2">
           <div className="space-y-1 min-w-0">

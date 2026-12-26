@@ -6,7 +6,6 @@ import {
   Camera,
   Check,
   CheckCircle2,
-  CircleDot,
   Download,
   ExternalLink,
   FileText,
@@ -43,6 +42,16 @@ import {
 } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
 import { AppData, DvrDiskCapPolicy, DvrQualityCap, FfmpegStatus, LiveFetchResult, SnapshotScope } from '../../types/models';
+import { OriginRect, getElementCenterOrigin } from '../../utils/viewTransition';
+import {
+  BACKGROUND_DESIGNS,
+  THEME_PALETTE_DEFINITIONS,
+  buildBackgroundDesignPreview,
+  getPaletteDefinition,
+  sanitizeBackgroundPreset,
+  sanitizeThemePalette,
+} from '../../utils/themePalettes';
+import { SlidingPillTrack } from '../common/SlidingPillTrack';
 import { buildFeedPageUrl, extractRoomsFromPayload } from '../../utils/liveFeed';
 import {
   DEFAULT_STRIKE_PRESETS,
@@ -64,6 +73,7 @@ interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   initialTab?: SettingsTab;
+  originRect?: OriginRect | null;
   onOpenReleaseNotes?: () => void;
   onReplayTour?: () => void;
 }
@@ -233,6 +243,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
   initialTab = 'general',
+  originRect,
   onOpenReleaseNotes,
   onReplayTour,
 }) => {
@@ -242,6 +253,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     updateInbox,
     updateTier,
     updateSettings,
+    setThemeMode,
+    setThemePalette,
     restoreBackupData,
     loadDemoModels,
     refreshLiveFeed,
@@ -403,11 +416,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     <button
       key={id}
       type="button"
+      data-pill-active={tab === id ? 'true' : undefined}
       onClick={() => setTab(id)}
-      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+      className={`relative z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-transparent transition-colors ${
         tab === id
-          ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
-          : 'text-slate-400 hover:text-white border border-transparent'
+          ? 'text-indigo-200'
+          : 'text-slate-400 hover:text-white'
       }`}
     >
       {icon}
@@ -419,6 +433,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     <ModalShell
       open={open}
       onClose={onClose}
+      originRect={originRect}
       title="Settings & Under-the-Hood Config"
       subtitle={`WatchPulse v${appInfo?.version ?? '4.0.8'}`}
       maxWidthClass="max-w-4xl"
@@ -435,15 +450,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     >
       <div className="space-y-5">
         {/* Merged 4-Tab Settings Bar */}
-        <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-black/40 border border-white/[0.08] w-fit">
+        <SlidingPillTrack
+          activeKey={tab}
+          className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-black/40 border border-white/[0.08] w-fit"
+          pillClassName="rounded-lg bg-indigo-500/25 border border-indigo-500/40 shadow-sm"
+        >
           {tabButton('general', 'General', <Sliders className="w-3.5 h-3.5" />)}
           {tabButton('playlists', 'Playlists, Strikes & Review', <SlidersHorizontal className="w-3.5 h-3.5" />)}
           {tabButton('live', 'Live, DVR & Snapshots', <Radio className="w-3.5 h-3.5" />)}
           {tabButton('advanced', 'Advanced', <Wrench className="w-3.5 h-3.5" />)}
-        </div>
+        </SlidingPillTrack>
 
         {tab === 'playlists' && (
-          <div className="space-y-6">
+          <div key="settings-playlists" className="space-y-6 animate-panel-enter">
             <TierPlaylistManagerPanel
               active={open && tab === 'playlists'}
             />
@@ -951,67 +970,186 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Tab 1: General */}
         {tab === 'general' && (
-          <div className="space-y-5">
-            {/* Appearance & Theme (Dark, Grey, Light) */}
-            <div className="p-4 rounded-xl liquid-glass border border-white/[0.08] space-y-3">
+          <div key="settings-general" className="space-y-5 animate-panel-enter">
+            {/* Appearance, 5 Signature Palettes & Palette-Driven Dynamic Backgrounds */}
+            <div className="p-4 rounded-xl liquid-glass border border-white/[0.08] space-y-4">
               <div className="flex items-center gap-2">
                 <Palette className="w-4 h-4 text-indigo-400" />
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  Appearance &amp; Theme
+                  Appearance &amp; Color Palette
                 </h3>
               </div>
               <p className="text-[11px] text-slate-400">
-                Choose between Deep Obsidian Dark, Frosted Grey, or Modern Light mode with Apple liquid glass materials.
+                Choose Dark or Light polarity paired with any of the 5 curated palettes. Surfaces, accents, controls, and dynamic wallpapers adapt cohesively from your chosen palette.
               </p>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
-                {(
-                  [
-                    {
-                      id: 'dark',
-                      label: 'Dark Mode',
-                      desc: 'Deep obsidian acrylic',
-                      icon: Moon,
-                    },
-                    {
-                      id: 'grey',
-                      label: 'Grey Mode',
-                      desc: 'Subtle slate studio glass',
-                      icon: CircleDot,
-                    },
-                    {
-                      id: 'light',
-                      label: 'Light Mode',
-                      desc: 'Bright high-contrast liquid',
-                      icon: Sun,
-                    },
-                  ] as const
-                ).map(({ id, label, desc, icon: Icon }) => {
-                  const active = (data.settings.themeMode ?? 'dark') === id;
+
+              {/* Polarity Switch (Dark Mode / Light Mode) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {(() => {
+                  const activeMode = data.settings.themeMode === 'light' ? 'light' : 'dark';
+                  const activePal = getPaletteDefinition(data.settings.themePalette);
                   return (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => updateSettings({ themeMode: id })}
-                      className={`flex flex-col items-start gap-1 p-3 rounded-xl border text-left transition-all ${
-                        active
-                          ? 'border-indigo-400/80 bg-indigo-500/15 shadow-[0_0_16px_rgba(99,102,241,0.25)] ring-1 ring-indigo-400/50'
-                          : 'border-white/10 bg-black/20 hover:bg-white/[0.04] hover:border-white/20'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2">
-                        <Icon
-                          className={`w-4 h-4 ${
-                            active ? 'text-indigo-300' : 'text-slate-400'
-                          }`}
+                    [
+                      {
+                        id: 'dark' as const,
+                        label: 'Dark Mode',
+                        desc: `${activePal.name} · Base ${activePal.darkMain}`,
+                        swatch: activePal.darkMain,
+                        icon: Moon,
+                      },
+                      {
+                        id: 'light' as const,
+                        label: 'Light Mode',
+                        desc: `${activePal.name} · Base ${activePal.lightMain}`,
+                        swatch: activePal.lightMain,
+                        icon: Sun,
+                      },
+                    ] as const
+                  ).map(({ id, label, desc, swatch, icon: Icon }) => {
+                    const active = activeMode === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={(e) =>
+                          setThemeMode(id, getElementCenterOrigin(e.currentTarget))
+                        }
+                        className={`flex items-center justify-between gap-2.5 p-3 rounded-xl border text-left transition-all ${
+                          active
+                            ? 'border-indigo-400/80 bg-indigo-500/15 shadow-[0_0_16px_rgba(99,102,241,0.22)] ring-1 ring-indigo-400/50'
+                            : 'border-white/10 bg-black/20 hover:bg-white/[0.04] hover:border-white/20'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <Icon
+                              className={`w-4 h-4 shrink-0 ${
+                                active ? 'text-indigo-300' : 'text-slate-400'
+                              }`}
+                            />
+                            <span className="text-xs font-semibold text-white">
+                              {label}
+                            </span>
+                          </div>
+                          <span className="text-[10px] text-slate-400 font-mono block mt-0.5 truncate">
+                            {desc}
+                          </span>
+                        </div>
+                        <span
+                          aria-hidden="true"
+                          className="w-7 h-7 rounded-lg shrink-0 border border-white/20 shadow-inner"
+                          style={{ backgroundColor: swatch }}
                         />
-                        <span className="text-xs font-semibold text-white">
-                          {label}
-                        </span>
-                      </div>
-                      <span className="text-[10px] text-slate-400">{desc}</span>
-                    </button>
-                  );
-                })}
+                      </button>
+                    );
+                  });
+                })()}
+              </div>
+
+              {/* 5 Signature Color Palettes */}
+              <div className="pt-3 border-t border-white/[0.08] space-y-2">
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                    Theme Color Palette
+                  </div>
+                  <p className="text-[10px] text-slate-400">
+                    Updates canvas, cards, frosted glass borders, buttons, pills, and every dynamic background in unison.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                  {THEME_PALETTE_DEFINITIONS.map((pal) => {
+                    const currentPalette = sanitizeThemePalette(data.settings.themePalette);
+                    const active = currentPalette === pal.id;
+                    return (
+                      <button
+                        key={pal.id}
+                        type="button"
+                        onClick={(e) =>
+                          setThemePalette(pal.id, getElementCenterOrigin(e.currentTarget))
+                        }
+                        className={`flex flex-col gap-2 p-2.5 rounded-xl border text-left transition-all ${
+                          active
+                            ? 'border-indigo-400/80 bg-indigo-500/15 ring-1 ring-indigo-400/45 shadow-sm'
+                            : 'border-white/10 bg-black/20 hover:bg-white/[0.04] hover:border-white/20'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 w-full">
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-semibold text-white truncate">
+                              {pal.indexLabel}. {pal.name}
+                            </div>
+                            <div className="text-[9.5px] text-slate-400 truncate">
+                              {pal.tagline}
+                            </div>
+                          </div>
+                          {active && (
+                            <Check className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 w-full">
+                          {pal.stops.map((hex) => (
+                            <span
+                              key={hex}
+                              title={hex}
+                              className="h-3.5 flex-1 rounded-full border border-white/15"
+                              style={{ backgroundColor: hex }}
+                            />
+                          ))}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 4 Distinct Palette-Harmonized Dynamic Motion Backgrounds */}
+              <div className="pt-3 border-t border-white/[0.08] space-y-2">
+                <div>
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-300">
+                    Dynamic Background Designs
+                  </div>
+                  <p className="text-[10px] text-slate-400">
+                    4 distinct silhouettes &amp; neighboring color moods — each tuned dynamically to your active palette &amp; Dark/Light mode.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {BACKGROUND_DESIGNS.map((bg) => {
+                    const currentBg = sanitizeBackgroundPreset(data.settings.backgroundPreset);
+                    const active = currentBg === bg.id;
+                    const activeMode = data.settings.themeMode === 'light' ? 'light' : 'dark';
+                    const activePal = getPaletteDefinition(data.settings.themePalette);
+                    const swatchGradient = buildBackgroundDesignPreview(
+                      bg.id,
+                      activePal,
+                      activeMode
+                    );
+                    return (
+                      <button
+                        key={bg.id}
+                        type="button"
+                        onClick={() => updateSettings({ backgroundPreset: bg.id })}
+                        className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-left transition-all ${
+                          active
+                            ? 'border-indigo-400/80 bg-indigo-500/15 ring-1 ring-indigo-400/45 shadow-sm'
+                            : 'border-white/10 bg-black/20 hover:bg-white/[0.04] hover:border-white/20'
+                        }`}
+                      >
+                        <span
+                          className="w-8 h-8 rounded-lg shrink-0 border border-white/20 shadow-inner"
+                          style={{ background: swatchGradient }}
+                        />
+                        <div className="min-w-0">
+                          <div className="text-[11px] font-semibold text-white truncate">
+                            {bg.label}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {bg.desc}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
@@ -1032,17 +1170,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
 
-              <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
-                <span>Confirm before deleting models</span>
-                <input
-                  type="checkbox"
-                  checked={data.settings.confirmDelete}
-                  onChange={(e) =>
-                    updateSettings({ confirmDelete: e.target.checked })
-                  }
-                  className="rounded border-white/20 bg-black/40 text-indigo-500"
-                />
-              </label>
+              <div className="flex items-center justify-between gap-3 text-xs text-slate-300 bg-white/[0.03] border border-white/10 rounded-lg px-2.5 py-2">
+                <div>
+                  <span className="font-medium text-slate-200">5s Hold-to-Delete Safeguard</span>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    Left-click and hold any Delete Model button for 5s to move directly to the Recycling Bin
+                  </p>
+                </div>
+              </div>
 
               <label className="flex items-center justify-between gap-3 text-xs text-slate-200 cursor-pointer">
                 <div>
@@ -1149,7 +1284,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] font-mono text-slate-400">
-                      Installed: v{appInfo?.version || '4.1.1'}
+                      Installed: v{appInfo?.version || '5.0.4'}
+                      {(appInfo?.buildType || updateInfo?.buildType) === 'portable'
+                        ? ' · Portable'
+                        : (appInfo?.buildType || updateInfo?.buildType) === 'installed'
+                          ? ' · Installed'
+                          : ''}
                     </span>
                     {updateInfo?.hasUpdate ? (
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40">
@@ -1231,7 +1371,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-100"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        Download v{updateInfo.latestVersion}
+                        Download v{updateInfo.latestVersion}{' '}
+                        {(appInfo?.buildType || updateInfo.buildType) === 'portable'
+                          ? 'Portable'
+                          : 'Installer'}
                       </button>
                     </div>
                   ) : (
@@ -1262,7 +1405,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Tab 3: Live, DVR & Snapshots (Everyday Monitoring & Capture) */}
         {tab === 'live' && (
-          <div className="space-y-4">
+          <div key="settings-live" className="space-y-4 animate-panel-enter">
             {/* Live Monitor Quick Controls */}
             <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1555,7 +1698,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Tab 4: Advanced Technical Settings */}
         {tab === 'advanced' && (
-          <div className="space-y-4">
+          <div key="settings-advanced" className="space-y-4 animate-panel-enter">
             {/* Windows System Tray & Startup Behaviour */}
             <div className="p-4 rounded-xl bg-black/30 border border-white/[0.08] space-y-3">
               <div className="flex items-center gap-2">

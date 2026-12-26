@@ -186,7 +186,7 @@ export const ActivityHeatmap: React.FC<ActivityHeatmapProps> = ({
           <span className="shrink-0">{summary.activeDaysLast30} active days logged</span>
         </div>
 
-        <div className="space-y-1 overflow-x-auto">
+        <div key={`hm-grid-${model.id}`} className="space-y-1 overflow-x-auto animate-heatmap-sweep">
           {DAY_LABELS.map((day, dIdx) => {
             const isToday = dIdx === currentDayIdx;
             return (

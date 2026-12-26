@@ -30,12 +30,14 @@ import {
 interface TierReviewVerdictPanelProps {
   model: ModelRecord;
   compact?: boolean;
+  showHistoryInCompact?: boolean;
   onVerdictComplete?: () => void;
 }
 
 export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
   model,
   compact = false,
+  showHistoryInCompact = false,
   onVerdictComplete,
 }) => {
   const {
@@ -194,6 +196,7 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
 
         {/* Visual Dynamic Strike Balance Bar */}
         <div
+          key={`meter-${model.id}-${netScore}`}
           className="flex items-center gap-1 flex-wrap"
           title={
             topPlaylist
@@ -204,11 +207,11 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
           {Array.from({ length: demoThreshold }, (_, idx) => -(demoThreshold - idx)).map((slot) => (
             <span
               key={`neg_${slot}`}
-              className={`h-2.5 rounded-sm border transition-colors ${
+              className={`h-2.5 rounded-sm border transition-all duration-200 ${
                 demoThreshold + promoThreshold > 8 ? 'w-3' : 'w-4'
               } ${
                 netScore <= slot
-                  ? 'bg-rose-500 border-rose-300 shadow-[0_0_8px_rgba(244,63,94,0.45)]'
+                  ? 'animate-strike-pop bg-rose-500 border-rose-300 shadow-[0_0_8px_rgba(244,63,94,0.45)]'
                   : 'bg-white/[0.04] border-white/10'
               }`}
             />
@@ -217,11 +220,11 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
           {Array.from({ length: promoThreshold }, (_, idx) => idx + 1).map((slot) => (
             <span
               key={`pos_${slot}`}
-              className={`h-2.5 rounded-sm border transition-colors ${
+              className={`h-2.5 rounded-sm border transition-all duration-200 ${
                 demoThreshold + promoThreshold > 8 ? 'w-3' : 'w-4'
               } ${
                 netScore >= slot
-                  ? 'bg-emerald-500 border-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.45)]'
+                  ? 'animate-strike-pop bg-emerald-500 border-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.45)]'
                   : 'bg-white/[0.04] border-white/10'
               }`}
             />
@@ -470,12 +473,12 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
       )}
 
       {/* Strike & Verdict History Ledger */}
-      {!compact && allHistory.length > 0 && (
+      {(!compact || showHistoryInCompact) && allHistory.length > 0 && (
         <div className="pt-2 border-t border-white/[0.07] space-y-1.5">
           <div className="flex items-center justify-between text-[11px] text-slate-400">
             <span className="inline-flex items-center gap-1 font-medium">
               <History className="w-3 h-3" />
-              Case File Strike Ledger ({allHistory.length})
+              Strike Reasons &amp; Ledger ({allHistory.length})
             </span>
             {allHistory.length > 4 && (
               <button
@@ -519,7 +522,7 @@ export const TierReviewVerdictPanel: React.FC<TierReviewVerdictPanelProps> = ({
                     </div>
                   )}
                 </div>
-                {!entry.verdictAction && (
+                {!compact && !entry.verdictAction && (
                   <button
                     type="button"
                     onClick={() => removeModelStrike(model.id, entry.id)}

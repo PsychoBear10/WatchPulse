@@ -1,21 +1,26 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  CheckCircle2,
   ClipboardPaste,
   FileSpreadsheet,
   Link2,
   Plus,
   RefreshCw,
+  ShieldCheck,
   Sparkles,
   UserPlus,
+  XCircle,
 } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { DuplicatePolicy, useAppStore } from '../../store/useAppStore';
+import { ImportVerificationResult } from '../../types/models';
 import { parseImportInput } from '../../utils/csvImporter';
 import { extractCbexplorerListId } from '../../utils/liveFeed';
 import { buildModelUrls, buildOriginalProfileUrl, isLikelyUrl, normalizeExternalUrl, sanitizeUsername } from '../../utils/sanitizer';
 import { ModalShell } from '../common/ModalShell';
 import { TagInput } from '../common/TagInput';
+import { SlidingPillTrack } from '../common/SlidingPillTrack';
 
 interface ImportModalProps {
   open: boolean;
@@ -43,6 +48,16 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
   const [targetTierId, setTargetTierId] = useState('inbox');
   const [duplicatePolicy, setDuplicatePolicy] = useState<DuplicatePolicy>('skip');
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  // Two-step bulk verification state
+  const [verifyingBulk, setVerifyingBulk] = useState(false);
+  const [verifiedSignature, setVerifiedSignature] = useState<string | null>(null);
+  const [verificationByUser, setVerificationByUser] = useState<
+    Record<string, ImportVerificationResult>
+  >({});
+  const [rowSelectedByUser, setRowSelectedByUser] = useState<
+    Record<string, boolean>
+  >({});
 
   // Single-model form state
   const [singleInput, setSingleInput] = useState('');
@@ -106,6 +121,48 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
     0,
     parsed.candidates.length - duplicateCount - trashedMatchCount
   );
+
+  const candidatesSignature = useMemo(
+    () => parsed.candidates.map((c) => c.username.toLowerCase()).join('|'),
+    [parsed.candidates]
+  );
+
+  const isVerifiedForInput =
+    parsed.candidates.length > 0 && verifiedSignature === candidatesSignature;
+
+  useEffect(() => {
+    setVerifiedSignature(null);
+    setVerificationByUser({});
+    setRowSelectedByUser({});
+  }, [candidatesSignature]);
+
+  const notFoundUsernames = useMemo(() => {
+    if (!isVerifiedForInput) return [] as string[];
+    return parsed.candidates
+      .filter(
+        (c) => verificationByUser[c.username.toLowerCase()]?.status === 'not_found'
+      )
+      .map((c) => c.username);
+  }, [isVerifiedForInput, parsed.candidates, verificationByUser]);
+
+  const unverifiedUsernames = useMemo(() => {
+    if (!isVerifiedForInput) return [] as string[];
+    return parsed.candidates
+      .filter(
+        (c) => verificationByUser[c.username.toLowerCase()]?.status === 'unverified'
+      )
+      .map((c) => c.username);
+  }, [isVerifiedForInput, parsed.candidates, verificationByUser]);
+
+  const importableSelectedCandidates = useMemo(() => {
+    return parsed.candidates.filter((c) => {
+      const lower = c.username.toLowerCase();
+      if (duplicatePolicy === 'skip' && (c.isDuplicate || trashedUsernameSet.has(lower))) {
+        return false;
+      }
+      return rowSelectedByUser[lower] !== false;
+    });
+  }, [duplicatePolicy, parsed.candidates, rowSelectedByUser, trashedUsernameSet]);
 
   const singleSanitized = sanitizeUsername(singleInput);
   const singleUrls = singleSanitized
@@ -198,10 +255,86 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
     }
   };
 
+  const handleVerifyBulk = async () => {
+    if (parsed.candidates.length === 0 || verifyingBulk) return;
+    const targetUsernames = Array.from(
+      new Set(
+        parsed.candidates
+          .filter((c) => {
+            const lower = c.username.toLowerCase();
+            if (duplicatePolicy === 'skip' && (c.isDuplicate || trashedUsernameSet.has(lower))) {
+              return false;
+            }
+            return true;
+          })
+          .map((c) => c.username)
+      )
+    );
+
+    if (targetUsernames.length === 0) {
+      setVerifiedSignature(candidatesSignature);
+      notify('All listed models already exist in your workspace.', 'info');
+      return;
+    }
+
+    setVerifyingBulk(true);
+    try {
+      const results = await desktopBridge.verifyImportUsernames(targetUsernames);
+      const nextVerifyMap: Record<string, ImportVerificationResult> = {};
+      const nextSelectedMap: Record<string, boolean> = {};
+      let foundCount = 0;
+      let missingCount = 0;
+      let unavailableCount = 0;
+
+      for (const item of results) {
+        const key = item.username.toLowerCase();
+        nextVerifyMap[key] = item;
+        if (item.status === 'not_found') {
+          nextSelectedMap[key] = false;
+          missingCount += 1;
+        } else {
+          nextSelectedMap[key] = true;
+          if (item.status === 'unverified') unavailableCount += 1;
+          else foundCount += 1;
+        }
+      }
+
+      setVerificationByUser(nextVerifyMap);
+      setRowSelectedByUser(nextSelectedMap);
+      setVerifiedSignature(candidatesSignature);
+
+      if (missingCount > 0) {
+        notify(
+          `Verified ${foundCount} model(s). ${missingCount} not found and unchecked for review.`,
+          'warning'
+        );
+      } else if (unavailableCount > 0) {
+        notify(
+          `Verified ${foundCount} model(s); ${unavailableCount} could not be checked right now.`,
+          'info'
+        );
+      } else {
+        notify(
+          `All ${foundCount} model(s) verified on Chaturbate. Click Confirm & Import to add.`,
+          'success'
+        );
+      }
+    } finally {
+      setVerifyingBulk(false);
+    }
+  };
+
   const handleCommitBulk = () => {
-    if (parsed.candidates.length === 0) return;
+    if (!isVerifiedForInput) {
+      void handleVerifyBulk();
+      return;
+    }
+    if (importableSelectedCandidates.length === 0) {
+      notify('No models selected to import.', 'warning');
+      return;
+    }
     const res = addModelsFromImport(
-      parsed.candidates,
+      importableSelectedCandidates,
       targetTierId,
       duplicatePolicy
     );
@@ -212,6 +345,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
     setRawText('');
     setCbexListUrl('');
     setFetchedListInfo(null);
+    setVerifiedSignature(null);
+    setVerificationByUser({});
+    setRowSelectedByUser({});
     onClose();
   };
 
@@ -276,14 +412,48 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
             >
               Cancel
             </button>
+            {isVerifiedForInput && (
+              <button
+                type="button"
+                onClick={() => void handleVerifyBulk()}
+                disabled={verifyingBulk || parsed.candidates.length === 0}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-slate-200 disabled:opacity-40 transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${verifyingBulk ? 'animate-spin' : ''}`} />
+                Re-Verify
+              </button>
+            )}
             <button
               type="button"
               onClick={handleCommitBulk}
-              disabled={parsed.candidates.length === 0}
-              className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40 transition-colors"
+              disabled={
+                verifyingBulk ||
+                parsed.candidates.length === 0 ||
+                (isVerifiedForInput && importableSelectedCandidates.length === 0)
+              }
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-semibold text-white disabled:opacity-40 transition-colors ${
+                isVerifiedForInput
+                  ? 'bg-emerald-600 hover:bg-emerald-500'
+                  : 'bg-indigo-600 hover:bg-indigo-500'
+              }`}
             >
-              Import {duplicatePolicy === 'skip' ? freshCount : parsed.candidates.length}{' '}
-              Model(s)
+              {verifyingBulk ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  Verifying Models...
+                </>
+              ) : isVerifiedForInput ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Confirm &amp; Import {importableSelectedCandidates.length} Model(s)
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  Verify {duplicatePolicy === 'skip' ? freshCount : parsed.candidates.length}{' '}
+                  Model(s) Before Adding
+                </>
+              )}
             </button>
           </>
         ) : undefined
@@ -291,32 +461,38 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
     >
       <div className="space-y-5">
         {/* Tabs */}
-        <div className="flex items-center gap-2 p-1 rounded-xl bg-black/40 border border-white/[0.08] w-fit">
+        <SlidingPillTrack
+          activeKey={tab}
+          className="flex items-center gap-2 p-1 rounded-xl bg-black/40 border border-white/[0.08] w-fit"
+          pillClassName="rounded-lg bg-indigo-500/25 border border-indigo-500/40 shadow-sm"
+        >
           <button
             type="button"
+            data-pill-active={tab === 'bulk' ? 'true' : undefined}
             onClick={() => setTab('bulk')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            className={`relative z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-transparent transition-colors ${
               tab === 'bulk'
-                ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
+                ? 'text-indigo-200'
                 : 'text-slate-400 hover:text-white'
             }`}
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
-            CSV / Clipboard Import
+            Quick Multi-Add / CSV
           </button>
           <button
             type="button"
+            data-pill-active={tab === 'single' ? 'true' : undefined}
             onClick={() => setTab('single')}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+            className={`relative z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-transparent transition-colors ${
               tab === 'single'
-                ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
+                ? 'text-indigo-200'
                 : 'text-slate-400 hover:text-white'
             }`}
           >
             <UserPlus className="w-3.5 h-3.5" />
             Add Single Model
           </button>
-        </div>
+        </SlidingPillTrack>
 
         {tab === 'bulk' ? (
           <div className="space-y-4">
@@ -378,13 +554,13 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                   type="button"
                   onClick={() =>
                     setRawText(
-                      'Model Name,Original Link\nSeduza Hyun,https://chaturbate.com/seduza_hyun/\n@luna_vibe,\nhttps://www.cbhours.com/user/neon_kairo.html\nhttps://archivebate.com/profile/aria_solstice'
+                      'seduza_hyun, @luna_vibe, https://www.cbhours.com/user/neon_kairo.html, aria_solstice'
                     )
                   }
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-slate-400 hover:text-indigo-200 bg-white/[0.03] border border-white/[0.07]"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                  Insert Sample CSV
+                  Insert Sample List
                 </button>
               </div>
 
@@ -425,7 +601,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                   }
                 }}
                 placeholder={
-                  'Drop a .csv/.txt file here, or paste CSV rows / usernames / URLs...\n\nExamples:\nModel Name,Original Link\nseduza_hyun,https://chaturbate.com/seduza_hyun/\nhttps://www.cbhours.com/user/example_user.html\n@another_model'
+                  'Paste comma-separated usernames, URLs, or drop a .csv/.txt file...\n\nQuick List Example:\nusername1, username2, username3, username4\n\nOr one per line / Profile URLs / Optional CSV:\nhttps://chaturbate.com/username1/\n@username2'
                 }
                 className="w-full bg-transparent px-3.5 py-3 text-xs font-mono text-slate-200 placeholder:text-slate-600 focus:outline-none resize-y"
               />
@@ -483,6 +659,29 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
               </div>
             )}
 
+            {/* Verification Result Notices (Not Found / Unverified) */}
+            {isVerifiedForInput && notFoundUsernames.length > 0 && (
+              <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/40 text-xs text-rose-200 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-rose-100">
+                    <XCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>
+                      {notFoundUsernames.length} model(s) not found on Chaturbate (unchecked by default)
+                    </span>
+                  </div>
+                </div>
+                <div className="text-[11px] font-mono text-rose-200/90 break-words">
+                  Not found: {notFoundUsernames.map((u) => `@${u}`).join(', ')}
+                </div>
+              </div>
+            )}
+
+            {isVerifiedForInput && unverifiedUsernames.length > 0 && (
+              <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200">
+                Could not reach verification API for {unverifiedUsernames.length} username(s) ({unverifiedUsernames.map((u) => `@${u}`).join(', ')}). Checkboxes remain editable below.
+              </div>
+            )}
+
             {/* Live Regex Sanitizer Preview Table */}
             {parsed.candidates.length > 0 && (
               <div className="space-y-2">
@@ -507,6 +706,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                   <table className="w-full text-left border-collapse text-xs">
                     <thead className="sticky top-0 bg-[#121622] border-b border-white/[0.08] text-[10px] uppercase text-slate-400">
                       <tr>
+                        <th className="px-3 py-2 w-8">Include</th>
                         <th className="px-3 py-2">Sanitized Username</th>
                         <th className="px-3 py-2">Original Link</th>
                         <th className="px-3 py-2">Auto-Generated Links</th>
@@ -519,8 +719,29 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                           cand.username,
                           data.settings.urlTemplates
                         );
+                        const lower = cand.username.toLowerCase();
+                        const verifyRes = verificationByUser[lower];
+                        const isBlockedBySkip =
+                          duplicatePolicy === 'skip' &&
+                          (cand.isDuplicate || trashedUsernameSet.has(lower));
+                        const isChecked =
+                          !isBlockedBySkip && rowSelectedByUser[lower] !== false;
                         return (
                           <tr key={cand.tempId} className="hover:bg-white/[0.02]">
+                            <td className="px-3 py-2">
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                disabled={isBlockedBySkip}
+                                onChange={(e) =>
+                                  setRowSelectedByUser((prev) => ({
+                                    ...prev,
+                                    [lower]: e.target.checked,
+                                  }))
+                                }
+                                className="rounded border-white/20 bg-black/40 accent-indigo-500 disabled:opacity-40"
+                              />
+                            </td>
                             <td className="px-3 py-2 font-mono font-semibold text-indigo-300">
                               {cand.username}
                               {cand.displayName && (
@@ -529,24 +750,54 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                                 </div>
                               )}
                             </td>
-                            <td className="px-3 py-2 text-[11px] text-slate-400 truncate max-w-[200px]">
+                            <td className="px-3 py-2 text-[11px] text-slate-400 truncate max-w-[180px]">
                               {cand.originalLink || '—'}
                             </td>
-                            <td className="px-3 py-2 text-[10px] font-mono text-slate-500 truncate max-w-[240px]">
+                            <td className="px-3 py-2 text-[10px] font-mono text-slate-500 truncate max-w-[200px]">
                               {gen.cbhours}
                             </td>
-                            <td className="px-3 py-2 text-right">
+                            <td className="px-3 py-2 text-right whitespace-nowrap">
                               {cand.isDuplicate ? (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30">
                                   Exists
                                 </span>
-                              ) : trashedUsernameSet.has(cand.username.toLowerCase()) ? (
+                              ) : trashedUsernameSet.has(lower) ? (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-500/15 text-rose-300 border border-rose-500/30">
                                   In Bin
                                 </span>
+                              ) : verifyRes?.status === 'verified_live' ? (
+                                <span
+                                  key={`v-${lower}-live`}
+                                  className="animate-badge-bump inline-block px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 font-semibold"
+                                >
+                                  Verified · Live
+                                </span>
+                              ) : verifyRes?.status === 'verified_offline' ? (
+                                <span
+                                  key={`v-${lower}-off`}
+                                  className="animate-badge-bump inline-block px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/35"
+                                >
+                                  Verified · Offline
+                                </span>
+                              ) : verifyRes?.status === 'not_found' ? (
+                                <span
+                                  key={`v-${lower}-404`}
+                                  title={verifyRes.error || 'Account not found on Chaturbate'}
+                                  className="animate-badge-bump inline-block px-2 py-0.5 rounded-full text-[10px] bg-rose-500/20 text-rose-200 border border-rose-400/45 font-semibold"
+                                >
+                                  Not Found
+                                </span>
+                              ) : verifyRes?.status === 'unverified' ? (
+                                <span
+                                  key={`v-${lower}-unv`}
+                                  title={verifyRes.error || 'Verification unavailable'}
+                                  className="animate-badge-bump inline-block px-2 py-0.5 rounded-full text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                                >
+                                  Unverified
+                                </span>
                               ) : (
-                                <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                                  New
+                                <span className="px-2 py-0.5 rounded-full text-[10px] bg-slate-500/15 text-slate-300 border border-slate-500/30">
+                                  Pending Verify
                                 </span>
                               )}
                             </td>

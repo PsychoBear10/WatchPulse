@@ -2,10 +2,308 @@
   "appName": "WatchPulse",
   "versioningPolicy": {
     "majorFormat": "vX.0.1 (vX.Y.Z) — X = Major Update; Y resets to 0; Z starts at 1 as the public base",
-    "minorFormat": "vX.Y.Z — Y = Minor Public Update (starting from 0 right after a Major Update); Z = Developer Versions (starting from 1, base shared with public release)",
+    "minorFormat": "vX.Y.Z — Y = Minor Public Update; Z = Developer Versions; pre-public candidates use -c (3rd last), -b (2nd last), -a (last before public release)",
     "upgradeSafety": "All installers preserve appId (com.modelsort.studio) for seamless in-place NSIS upgrades and automatically migrate legacy v1 data (%APPDATA%\\modelsort-studio) into %APPDATA%\\watchpulse\\watchpulse-data.json without losing models, tiers, hotkeys, or thumbnails."
   },
   "releases": [
+    {
+      "displayVersion": "v5.1.1",
+      "semver": "5.1.1",
+      "date": "2026-12-26",
+      "releaseType": "Public Release — Rebuilt from Pre-Public Candidate v5.0.9a",
+      "summary": "Public milestone release promoting v5.0.9a with all pre-public QA refinements: 4 distinct palette-driven dynamic wallpapers with reduced matte glass and a 720ms circular radial reveal on theme switch, eased 5-tier viewer spikes with a faint YouTube-style audience wave above the scrub bar, edit-only user chapter colors, live + DVR Case File viewer KPIs & insights, plateau-safe 3h/day fairness ranking across Playlists and the full library (Global Rank + exact climb/drop deltas), and 5s mouse left-click blood-red Hold-to-Delete everywhere.",
+      "dataMigrationNote": "Seamless in-place upgrade over any v5.x or v4.x installation — preserves all models, playlists, strikes, Vault media, chapters, and viewer telemetry.",
+      "changes": [
+        {
+          "category": "Public QA Hardening & Release Polish (Finalized in v5.1.1)",
+          "items": [
+            "Replaced the legacy 'Confirm before deleting models' toggle in Settings -> General with a clear 5s Hold-to-Delete safeguard summary so there are no obsolete controls.",
+            "Hardened HoldToDeleteButton with pointer-drag-out bounds cancellation, right-click context menu suppression, and active-card reset keying in Triage.",
+            "Moved Global Model Rank baseline persistence in HomeView cleanly into useEffect with an empty-library guard so renders stay side-effect free."
+          ]
+        },
+        {
+          "category": "Major Highlights Included From Pre-Public Cycle (v5.0.9 -> v5.0.9b -> v5.0.9a)",
+          "items": [
+            "4 distinct GPU-composited dynamic wallpapers per palette (Liquid Nebula Blooms, Silk Horizon Dunes, Prism Light Curtains, Celestial Orbit & Bokeh), reduced frosted glass matteness, and a 720ms circular radial reveal expanding outward from clicked theme/palette toggles.",
+            "Eased 5-tier viewer spikes (Surge, Breakout, Mega Viral, Session Peak, Fast Dropoff), faint SVG audience trend wave above player & trimmer scrub bars, Pink-by-default chapter creation with Edit-only recoloring (spike colors excluded from presets), and live + DVR viewer telemetry in Case File KPIs & Insights.",
+            "Plateau-safe 3h/day fairness ranking across Playlists and Full Library ('Rank' preset in Home with exact ▲ +N / ▼ -N movement badges), per-view ErrorBoundary isolation, CrashLoopTracker circuit breaker, and 5s Hold-to-Delete blood-red liquid fill across every delete button."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.9a",
+      "semver": "5.0.9-a",
+      "date": "2026-12-25",
+      "releaseType": "Pre-Public Candidate A — Everywhere 5s Hold-to-Delete, Plateau-Safe Model Ranking & Global Rank Deltas",
+      "summary": "Final pre-public candidate before v5.1.0: replaces model delete clicks everywhere with a 5-second left-click hold blood-red liquid fill animation (bypassing the confirmation dialog once completed), upgrades Model & Playlist Ranking with a 3h/day cap, newcomer velocity normalization, schedule consistency, and plateau-safe Sustained High-Hold protection, and launches full-library Global Model Ranking with a Home 'Rank' preset and climb/drop delta badges.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.9b — preserves all models, playlists, strikes, Vault media, chapters, and viewer telemetry.",
+      "changes": [
+        {
+          "category": "Everywhere 5s Left-Click Hold-to-Confirm Blood-Red Liquid Delete",
+          "items": [
+            "Created reusable HoldToDeleteButton with smooth 5-second left-to-right blood-red liquid fill (#7F1D1D to #DC2626), undulating meniscus wave, countdown timer, smooth early-release drain, first-failed-attempt guidance toast, and strict mouse left-click enforcement (no keyboard triggers).",
+            "Applied HoldToDeleteButton across Case File (ModelEditorModal), Visual Board (KanbanView), Data Grid row & batch delete (DataGridView), and Triage (RapidSorterView), routing directly to soft-delete in the Recycling Bin without popping a redundant confirmation window."
+          ]
+        },
+        {
+          "category": "Plateau-Safe Playlist & Global Model Ranking (3h/day Cap + Newcomer Fairness)",
+          "items": [
+            "Capped raw monthly hours at 3h/day (90h/30d) with steep diminishing returns above 90h so 200h+ marathon streamers cannot bury consistent 2-3h/day performers.",
+            "Added Schedule Consistency % + Active Days as a routine pillar, projected daily pace for models added under 21 days ago, enabled week-1 early viewer velocity comparison, scored spikes per hour (spikesPerHour), and protected established stars from the Ceiling/Plateau Trap via a Sustained High-Hold Credit (+8..+14 pts) alongside scale-aware Growth Momentum."
+          ]
+        },
+        {
+          "category": "Global Model Ranking ('Rank' Preset in Home) & Climb / Drop Badges",
+          "items": [
+            "Added buildGlobalModelRankMap ranking the full library (#1..#N) regardless of playlist, displayed in Case File alongside Playlist Rank and in Home under the new 'Rank' sort preset.",
+            "Added persisted rolling global rank baseline tracking displaying exact climb (▲ +N) and drop (▼ -N) pills next to #rank exclusively in Home's Model Ranking view."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.9b",
+      "semver": "5.0.9-b",
+      "date": "2026-12-25",
+      "releaseType": "Pre-Public Candidate B — Multi-Tier Viewer Spikes, Faint Timeline Wave & Case File Viewership KPIs",
+      "summary": "Introduces the a/b/c pre-public release cadence starting at v5.0.9b (5.0.9-b), eases spike thresholds with 5 color-coded auto-bookmark types (Surge, Breakout, Mega Viral, Session Peak, Fast Dropoff), adds a faint YouTube-style viewer wave above the scrub bar, separates spike colors from user chapter presets with edit-only chapter recoloring, records live & DVR viewership into Model Telemetry, surfaces audience KPIs/insights in Case File, and integrates viewer reach, momentum & spikes into Playlist Model Ranking.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.9 — preserves all existing models, playlists, strikes, Vault media, chapters, and palette selections while accumulating new viewer telemetry going forward.",
+      "changes": [
+        {
+          "category": "Multi-Tier Viewer Spikes & Faint Audience Trend Wave",
+          "items": [
+            "Eased viewer spike detection in DvrManager with a 2-minute rolling floor and 5 distinct auto-bookmark types: Surge (Cyan #22D3EE), Breakout (Yellow #FBBF24), Mega Viral (Orange-Red #F97316), Session Peak (Emerald #10B981), and Fast Dropoff (Indigo #818CF8).",
+            "Added a faint YouTube-Most-Replayed-style SVG viewer wave directly above the WatchPulsePlayerHud scrub track (and Clip Trimmer), hovering with exact timestamp & viewer count readouts and falling back cleanly to recorded model telemetry when DVR timeline arrays aren't present."
+          ]
+        },
+        {
+          "category": "User Chapter Color Workflow & Separation",
+          "items": [
+            "Removed the color selector from Add Chapter so new user chapters always start Pink (#EC4899) by default, restricting recoloring strictly to Edit Chapter.",
+            "Removed all 5 spike colors from CHAPTER_COLOR_PRESETS so user chapter presets remain visually unmistakable, while preserving the custom hex color picker for deliberate user choices."
+          ]
+        },
+        {
+          "category": "Live + DVR Model Viewer Telemetry, Case File Insights & Playlist Model Rating",
+          "items": [
+            "Recorded rolling 90-day hourlyViewers (avg, peak, samples), peakViewersAllTime, and recentSpikeCount30d onto ModelRecord from both live polling and finished DVR sessions.",
+            "Expanded Case File KPIs & Activity tab with Audience Size & 7d/30d Momentum, Playlist Audience Median Ratio, Best Crowd Window, Spike Frequency (/hr), and automated intelFlags (AUDIENCE SURGE, AUDIENCE COOLING, OUTPERFORMING PLAYLIST, HIGH SPIKE CONVERSION, PRIME CROWD), and folded these audience KPIs into Playlist Model Ranking."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.9",
+      "semver": "5.0.9",
+      "date": "2026-12-25",
+      "releaseType": "Distinct Dynamic Wallpaper Characters, Reduced Matte Glass, Theme Radial Reveal & Pre-Public Stability Hardening",
+      "summary": "Replaces overlapping background styles with 4 genuinely distinct palette-driven architectures and neighboring color harmonies, dials back glass matteness across all panels (including Live Monitor), introduces a noticeable 720ms circular radial reveal radiating outward from clicked theme/palette toggles, and hardens runtime crash recovery and malformed JSON safety ahead of public release.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.8 — preserves all models, playlists, strikes, Vault media, chapters, and palette selections; automatically maps prior background presets onto the 4 new dynamic wallpaper engines.",
+      "changes": [
+        {
+          "category": "4 Distinct Dynamic Wallpaper Architectures & Reduced Glass Haze",
+          "items": [
+            "Replaced the dynamic background lineup with 4 visually distinct GPU-composited designs per palette using curated neighboring accents (--pal-jewel, --pal-warm, --pal-cool, --pal-spark): Liquid Nebula Blooms (deep jewel drift), Silk Horizon Dunes (warm sunlit layered horizon waves), Prism Light Curtains (cool crystalline diagonal beams), and Celestial Orbit & Bokeh Dust (hairline concentric rings & drifting glints).",
+            "Reduced frosted glass matte film opacity (~0.44-0.58 Dark, ~0.58-0.70 Light with blur(16px) saturate(195%)) and removed opaque canvas overlays in Live Monitor so dynamic wallpapers remain vivid behind cards and panels without sacrificing typography legibility."
+          ]
+        },
+        {
+          "category": "Noticeable 720ms Circular Radial Theme Reveal",
+          "items": [
+            "Added a 720ms View Transition radial clip-path ripple (runThemeCircularReveal) expanding outward from the exact theme toggle or palette card clicked across TopNav and Settings -> General, automatically falling back cleanly under prefers-reduced-motion or GPU-degraded mode."
+          ]
+        },
+        {
+          "category": "Pre-Public Stability & Crash-Resilience Hardening",
+          "items": [
+            "Hardened parseChapterDatafileJson against malformed/corrupt chapter files with safe try/catch fallback, added per-view AppErrorBoundary isolation with structured crash telemetry in App.tsx, and introduced a rolling-window CrashLoopTracker circuit breaker in electron/main.ts to prevent infinite renderer/PiP crash reloads.",
+            "Upgraded the automated Stability & Optimization benchmark in tests/stabilityScore.ts to validate 1,000-model scale pipelines, concurrent storage & RMW sidecar writes, corrupt JSON recovery, and crash-loop protection."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.8",
+      "semver": "5.0.8",
+      "date": "2026-12-25",
+      "releaseType": "5-Palette Theme Architecture, Gray Mode Retirement & Palette-Driven Dynamic Backgrounds",
+      "summary": "Replaces the legacy 3-way theme system with 5 curated 6-stop color palettes (Smoky Lavender, Warm Mocha, Forest & Olive, Midnight Slate, and Burgundy Rose) unified across Dark and Light modes, retires Gray Mode, harmonizes the entire UI chrome from active palette tokens, and launches 5 distinct palette-derived dynamic background motion designs per palette.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.7 — preserves all models, playlists, strikes, Vault media, and chapters; automatically migrates legacy Gray Mode to Dark Mode and maps previous background presets to the new palette-driven motion engine.",
+      "changes": [
+        {
+          "category": "5 Signature Color Palettes & Full-App Unification",
+          "items": [
+            "Added 5 curated 6-stop theme palettes selectable in Settings -> General (Smoky Lavender #292531 / #AAA2B3, Warm Mocha #382A28 / #C1A094, Forest & Olive #344B3A / #D6C99A, Midnight Slate #1E263B / #98A9C4, and Burgundy Rose #421B29 / #D28B96) governing both Dark Mode and Light Mode.",
+            "Retired Gray Mode cleanly across TopNav and Settings while automatically migrating existing Gray preferences to Dark Mode.",
+            "Unified app surfaces, frosted liquid-glass cards, active segmented pills, primary buttons, borders, inputs, focus rings, scrollbars, and ink tones dynamically around the active palette."
+          ]
+        },
+        {
+          "category": "Palette-Driven Dynamic Background Engine (5 Designs Per Palette)",
+          "items": [
+            "Built 5 distinct animated background choreographies (Velvet Aura Drift, Silk Aurora Waves, Orbital Halos, Prism Caustics, and Horizon Tideflow) whose colors derive dynamically from the active palette across both Dark and Light modes.",
+            "Added live palette-synchronized mini motion previews in Settings -> General with pure GPU-composited animations, closest-side feathering, tray pause, and reduced-motion fallbacks."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.7",
+      "semver": "5.0.7",
+      "date": "2026-12-25",
+      "releaseType": "Color-Coded Chapter Ranges, Grey/Light & Wallpaper Overhaul, Case File Glide & UI Streamlining",
+      "summary": "Upgrades Vault/VOD/Fullscreen/PiP timelines with color-coded Start->End chapter range bands and user-selectable chapter colors (Pink default for user chapters vs Yellow Viewer Spikes); overhauls Grey and Light themes with vibrant Frosted Titanium Slate / Silk Watercolor palettes and seamless feathered dynamic backgrounds across all 6 presets; adds Tab Pill Glide and bidirectional content transitions in Case File; streamlines Stage Mode, Watch Wall, and Schedule Matrix controls; and adds an automated Stability & Optimization benchmark score audit to the build test suite.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.6 — preserves all models, custom playlists, strike ledgers, Vault media, chapters, and settings.",
+      "changes": [
+        {
+          "category": "Color-Coded Timeline Ranges & User Chapter Colors",
+          "items": [
+            "Viewer Spikes remain clearly marked in Yellow while manual user-defined chapters now default to Pink (#EC4899) or any custom hex color picked from curated swatches or the color wheel inside Add/Edit Chapter forms.",
+            "Ranged Start -> End user chapters now render luminous translucent color span bands plus clickable Start and End boundary pins across Vault Player, External VOD Viewer, Unified Fullscreen Player, Clip Trimmer, and Video PiP, with matching color accents on Video Chapters cards."
+          ]
+        },
+        {
+          "category": "Grey & Light Theme Overhaul + Seamless Wallpapers + Case File Glide",
+          "items": [
+            "Redesigned Grey Mode as crisp Frosted Titanium Slate and boosted Light Mode's Silk Watercolor contrast so dynamic wallpapers remain vivid and balanced across all 3 theme modes.",
+            "Switched all 6 dynamic background presets (mesh, ember, aurora, orchid, ocean, sunset) across Dark, Grey, and Light to feathered closest-side radial gradients to eliminate hard circular disc borders while staying pure GPU-composited.",
+            "Added Tab Pill Glide and smooth directional content transitions to Case File's 4-tab bar without re-mounting or blinking the outer container frame."
+          ]
+        },
+        {
+          "category": "Live Monitor Stage, Watch Wall, Schedule Matrix & Build Health Gate",
+          "items": [
+            "Streamlined Stage Mode by removing the playlist dropdown and CBExplorer button and replacing the interactive + / - strike buttons with a read-only Standing & Strikes (+positive / -negative) counter.",
+            "Removed the unused global Muted toggle button from Watch Wall toolbar (keeping tiles cleanly muted by default and Stage audio controls / per-tile Audio PiP intact), and removed the Tier metric button from Watchlist Schedule Matrix.",
+            "Added an automated Stability & Optimization score benchmark audit (500-model scale latency, CSS compositor & reduced-motion invariants, sanitizer idempotence, security & chapter resilience) alongside the core regression test suite."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.6",
+      "semver": "5.0.6",
+      "date": "2026-12-24",
+      "releaseType": "Stream-Safe Unified Stage/Vault/VOD & Fullscreen Player, UI Animation Stabilization & Guided Tour Polish",
+      "summary": "Standardizes Live Stage Mode, Vault Recordings/Clips, and External VOD Viewer (including both inline and Fullscreen views) onto WatchPulse's unified frosted glass player HUD without ever interrupting active streams; fixes CSS/FLIP animation conflicts, SlidingPillTrack observer overhead, Snapshot Lightbox exit morphs, Triage rapid-click dismiss safety, pure-compositor Cogwheel morphs, and Guided Tour Step 4 sidebar expansion.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.5 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Unified Stream-Safe Player & Fullscreen Standardization",
+          "items": [
+            "Replaced Chromium's stock HTML5 video controls across Live Stage Mode, Vault Player, and External VOD Viewer with WatchPulse's unified Glass Player HUD (Play/Pause, volume slider + persistent volume, Fit Contain/Cover toggle, Snap shutter flash, PiP, and container-level Fullscreen so inline and fullscreen share the exact same UI).",
+            "Stream-safe isolation in Stage Mode decouples the memoized media surface from HUD re-renders, switches quality levels (hls.nextLevel) and audio/fit imperatively, guards active streams against background live-poll re-resolves, and adds Live-Edge jump & live resolution/bitrate stats.",
+            "Added custom interactive scrub timeline with clickable Chapter pins, playback speed (0.5x–2x), and ±10s controls inside Vault/VOD inline & fullscreen playback, plus matching Glass controls over WebView External VOD embeds."
+          ]
+        },
+        {
+          "category": "UI Stability, Animation Smoothing & Guided Tour Fixes",
+          "items": [
+            "Fixed Guided Tour Step 4 (Live Monitor Command Sidebar) so the left sidebar automatically expands before spotlighting instead of highlighting collapsed cards.",
+            "Fixed FLIP card reflows (removing animation fill-mode transform locks and conflicting transition-all utilities), scoped theme cross-wash transitions strictly to theme changes, eliminated SlidingPillTrack observer thrash while morphing pill radii/colors, added Vault Lightbox exit morphs, hardened Triage card dismiss timers against rapid clicks/Undo races, and removed offscreen brightness filters from Cogwheel origin-morphs."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.5",
+      "semver": "5.0.5",
+      "date": "2026-12-24",
+      "releaseType": "TopNav Ergonomics, Universal Tab Pill Glide & Full-App Motion Choreography",
+      "summary": "Refines the TopNav header by anchoring the fixed save-status slot beside the Vault button and locking the Theme Switcher cleanly beside Recycling Bin; introduces GPU-accelerated Tab Pill Glide indicators across all segmented controls; and delivers fluid FLIP grid reflow, Triage directional dismiss & radar heatmaps, Vault lightbox origin-zoom & shutter flash cues, upgraded Settings cogwheel spin + morph, theme cross-wash, toast timers, and continuous Guided Tour spotlight gliding.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.4 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "TopNav Layout & Tab Pill Glide",
+          "items": [
+            "Relocated the reserved TopNav Saving.../Saved status slot right beside the Vault button and locked the 3-way Theme Switcher cleanly next to Recycling Bin with zero blank gap.",
+            "Added smooth spring Tab Pill Glide animations across all segmented pill switchers (TopNav Live/Triage/Vault and Theme Switcher, Home status & sort presets, Live Monitor Grid/Wall/Stage and toolbar/sidebar pills, Vault Models/Purge/Sort/Internal tabs, Settings tabs, Schedule Matrix filters, and Import tabs)."
+          ]
+        },
+        {
+          "category": "Grid, Triage, Case File, Vault & Micro-Animations",
+          "items": [
+            "Added FLIP card reflow, cascading entrance waves, and Offline → Live halo pulses across Home, Live Monitor Grid, Vault directory, and Settings playlist reordering.",
+            "Upgraded Triage with directional card dismiss choreography, left-to-right 7×24 Heatmap radar sweeps, elastic Strike meter segment pops, and smooth Case File / Triage KPI numeric tweens.",
+            "Enhanced Vault with Snapshot Lightbox origin-zoom, slide-up floating Batch Action bar, storyboard hairline playhead glide, Chapter jump highlights, new Clip shimmer, camera shutter flashes on Snap, squish-spring toggle switches, atmosphere theme cross-washes, toast countdown hairlines, Recycling Bin card tuck collapses, cogwheel spin morphs, and continuous Guided Tour spotlight gliding."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.4",
+      "semver": "5.0.4",
+      "date": "2026-12-23",
+      "releaseType": "Interactive Video PiP Timeline Scrubbing, 1-Row Vault Controls, Read-Only Strike Reasons, Portable Auto-Updater & Polished Motion",
+      "summary": "Upgrades Vault & External VOD Picture-in-Picture with a full interactive scrub timeline, chapter markers, and playback controls; removes Regular/Compact card density toggles and streamlines Vault's directory toolbar to 1 row; adds External VOD source-type filter checkboxes (Mega Embed / Local File / Web); surfaces existing strike reasons inside Triage Inspector & Heatmap; fixes TopNav save-status layout shifts; amplifies view/drawer/modal transition animations; and adds native Portable build detection & download targeting in Updates (GitHub Releases).",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.3 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Vault, External VOD Filters & Interactive Video PiP",
+          "items": [
+            "Upgraded Vault & External VOD Picture-in-Picture to open WatchPulse's interactive floating PiP player with a draggable/clickable timeline scrubber, live timestamp readout, chapter marker dots, ±10s skip, volume slider, playback speed toggle (1x–2x), keyboard shortcuts, and seamless position sync back to the Vault player on close.",
+            "Removed the Regular / Compact density toggle from Home and Vault, standardizing on the clean 4-column card layout, and tightened Vault's directory toolbar so all controls fit cleanly on 1 single row.",
+            "Added 3 mutually exclusive External VOD filter checkboxes ('Show Mega Embed Only', 'Show Local File Only', 'Show Web Only') in Vault alongside recycled model link lookup."
+          ]
+        },
+        {
+          "category": "Triage, Motion Polish, TopNav Stability & Portable Updates",
+          "items": [
+            "Displayed existing Strike Reasons & Ledger (read-only) inside Triage's Inspector & Heatmap under Performance Strikes & Verdict.",
+            "Reserved fixed width for the TopNav Saving... / Saved indicator so Theme Switcher, DVR pill, Recycling Bin, and Settings buttons never shift sideways during autosaves.",
+            "Boosted all view cross-transitions, card deal animations, Live Monitor / Triage sidebar drawers, and Settings cogwheel origin-morph animations to feel smoother and noticeably more expressive.",
+            "Added full Portable build support in Settings → General → Updates (GitHub Releases) and Release Notes, detecting Portable vs Installed runtime and pointing updates directly to the matching -Portable.exe or -Setup.exe release asset."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.3",
+      "semver": "5.0.3",
+      "date": "2026-12-23",
+      "releaseType": "Silky Cross-Transitions, Analytical Triage Inspector, Vault Recycling Filter, Dynamic Backgrounds & Verified Bulk Import",
+      "summary": "Upgrades navigation with continuous bidirectional view transitions, animated side/inspector panels, and Settings cogwheel origin-morph; introduces 5 new theme-adaptive dynamic motion backgrounds; revamps the Triage Inspector with KPIs, Alerts & Performance Strikes while fixing Keep/Skip button contrast; fixes Vault's post-fetch sort reshuffle and adds an In-Recycling-Bin filter; and streamlines Quick Multi-Add with account verification before importing.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.2 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Fluid Motion & Dynamic Backgrounds",
+          "items": [
+            "Replaced jump-cut view changes with continuous bidirectional cross-transitions across Home, Live, Triage, Board, Grid, and Vault plus sub-tabs (Grid/Wall/Stage and Vault folder drill-in).",
+            "Added smooth slide & expansion animations for the Live Monitor left side panel and Triage Inspector drawer, plus a cogwheel origin-morph animation when opening and closing Settings.",
+            "Added 6 theme-adaptive Dynamic Motion Background options in Settings → General (Liquid Mesh, Solar Ember, Boreal Aurora, Twilight Orchid, Abyssal Tide, and Golden Horizon), each tuned individually for Dark, Grey, and Light modes."
+          ]
+        },
+        {
+          "category": "Triage Inspector Revamp, Vault Fixes & Verified Bulk Import",
+          "items": [
+            "Revamped the Triage Inspector & Heatmap sidebar by removing redundant Username/Display Name/Original Link/Thumbnail inputs and surfacing Stream Pattern, 7d vs 30d Trend, Consistency, Playlist Rank KPIs, Alerts & Status Checks, and inline Performance Strikes.",
+            "Fixed Triage Keep and Skip dock buttons across Dark, Grey, and Light modes with opaque high-contrast pill surfaces matching sibling playlist controls.",
+            "Fixed Vault's post-load card reshuffle glitch when using Latest Capture, DVR, Storage Size, or Most Videos sorts, and added an 'Only models in recycling bin' checkbox so deleted models' Vault media remains accessible until permanently purged.",
+            "Upgraded Quick Multi-Add / CSV import to accept simple comma-separated username lists (username1, username2, username3…) alongside URLs, and added pre-import Chaturbate verification that flags and unchecks Not Found usernames for review before adding."
+          ]
+        }
+      ]
+    },
+    {
+      "displayVersion": "v5.0.2",
+      "semver": "5.0.2",
+      "date": "2026-12-23",
+      "releaseType": "Home Playlist Rank Sort, Triage Date Added & Smooth UI Transitions",
+      "summary": "Adds Playlist Rank ordering under Home following playlist hierarchy and Case File rank scores, replaces the duplicate @username in Triage with Added on DD/MM/YYYY (<elapsed> ago), and introduces fluid animations when switching views, tabs, and modals.",
+      "dataMigrationNote": "Seamless in-place upgrade over v5.0.1 — preserves all models, custom playlists, strike ledgers, Vault media, and settings.",
+      "changes": [
+        {
+          "category": "Home, Triage & Motion Polish",
+          "items": [
+            "Added a Playlist Rank sort preset under Home that orders models by playlist hierarchy first (with Unsorted last) and Case File rank score (#1, #2, #3…) within each playlist — or directly #1..N when a single playlist is filtered.",
+            "Replaced the redundant @username subtitle in Triage's Decision Card with Added on DD/MM/YYYY (<elapsed> ago) (e.g. Added on 14/12/2026 (6d ago) or Added on 28/11/2026 (3w 1d ago)).",
+            "Added smooth, GPU-friendly animations when switching across main views (Home, Live, Triage, Vault), inner sub-tabs (Grid/Wall/Stage, Case File, Settings, Vault), and modal dialogs open/close while respecting reduced-motion and degraded-GPU mode."
+          ]
+        }
+      ]
+    },
     {
       "displayVersion": "v5.0.1",
       "semver": "5.0.1",

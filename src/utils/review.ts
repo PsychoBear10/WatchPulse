@@ -45,6 +45,39 @@ export function formatRelativeAge(isoTimestamp: string | undefined, nowMs = Date
 }
 
 /**
+ * Formats an ISO timestamp as `Added on DD/MM/YYYY (<elapsed> ago)` using local
+ * calendar days so the date and relative age (`today`, `Xd ago`, `Xw Yd ago`) match.
+ */
+export function formatAddedOnLabel(isoTimestamp: string | undefined, nowMs = Date.now()): string {
+  if (!isoTimestamp) return 'Added date unknown';
+  const parsed = Date.parse(isoTimestamp);
+  if (!Number.isFinite(parsed)) return 'Added date unknown';
+
+  const added = new Date(parsed);
+  const now = new Date(nowMs);
+  const dd = String(added.getDate()).padStart(2, '0');
+  const mm = String(added.getMonth() + 1).padStart(2, '0');
+  const yyyy = added.getFullYear();
+
+  const addedDayUtc = Date.UTC(added.getFullYear(), added.getMonth(), added.getDate());
+  const nowDayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const diffDays = Math.max(0, Math.round((nowDayUtc - addedDayUtc) / MS_PER_DAY));
+
+  let elapsed: string;
+  if (diffDays === 0) {
+    elapsed = 'today';
+  } else if (diffDays < 7) {
+    elapsed = `${diffDays}d ago`;
+  } else {
+    const weeks = Math.floor(diffDays / 7);
+    const remDays = diffDays % 7;
+    elapsed = remDays === 0 ? `${weeks}w ago` : `${weeks}w ${remDays}d ago`;
+  }
+
+  return `Added on ${dd}/${mm}/${yyyy} (${elapsed})`;
+}
+
+/**
  * Computes a deterministic pseudo-random day offset (0 to spreadDays - 1)
  * for an isolated model based on its ID and review anchor timestamp.
  * Guarantees zero flickering between renders and reboots.

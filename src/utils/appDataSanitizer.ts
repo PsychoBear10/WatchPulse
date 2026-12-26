@@ -26,6 +26,14 @@ import {
   sanitizeStrikeThresholdValue,
 } from './strikes';
 import { sanitizeVodChaptersList } from './vodChapters';
+import { pruneAndSanitizeHourlyViewers } from './viewerTelemetry';
+import {
+  DEFAULT_BACKGROUND_PRESET,
+  DEFAULT_THEME_PALETTE,
+  sanitizeBackgroundPreset,
+  sanitizeThemeMode,
+  sanitizeThemePalette,
+} from './themePalettes';
 
 function sanitizeHttpTemplate(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
@@ -198,12 +206,18 @@ export function sanitizeClientSettings(
           ? liveFeedRaw.autoRefreshSnapshots
           : DEFAULT_LIVE_FEED.autoRefreshSnapshots,
     },
-    themeMode:
-      settingsRaw.themeMode === 'light' ||
-      settingsRaw.themeMode === 'grey' ||
-      settingsRaw.themeMode === 'dark'
-        ? settingsRaw.themeMode
-        : fallbackSettings.themeMode ?? 'dark',
+    themeMode: sanitizeThemeMode(
+      settingsRaw.themeMode,
+      fallbackSettings.themeMode ?? 'dark'
+    ),
+    themePalette: sanitizeThemePalette(
+      settingsRaw.themePalette,
+      fallbackSettings.themePalette ?? DEFAULT_THEME_PALETTE
+    ),
+    backgroundPreset: sanitizeBackgroundPreset(
+      settingsRaw.backgroundPreset,
+      fallbackSettings.backgroundPreset ?? DEFAULT_BACKGROUND_PRESET
+    ),
     tray: (() => {
       const trayRaw = isRecord(settingsRaw.tray) ? settingsRaw.tray : {};
       const fb = fallbackSettings.tray ?? DEFAULT_TRAY_SETTINGS;
@@ -483,6 +497,24 @@ function sanitizeClientModel(
     if (Object.keys(cleaned).length > 0) presenceHours = cleaned;
   }
 
+  const hourlyViewers = pruneAndSanitizeHourlyViewers(m.hourlyViewers);
+  const peakViewersAllTime =
+    typeof m.peakViewersAllTime === 'number' &&
+    Number.isFinite(m.peakViewersAllTime) &&
+    m.peakViewersAllTime > 0
+      ? Math.round(m.peakViewersAllTime)
+      : undefined;
+  const peakViewersAt =
+    peakViewersAllTime !== undefined && isValidIsoTimestamp(m.peakViewersAt)
+      ? m.peakViewersAt
+      : undefined;
+  const recentSpikeCount30d =
+    typeof m.recentSpikeCount30d === 'number' &&
+    Number.isFinite(m.recentSpikeCount30d) &&
+    m.recentSpikeCount30d > 0
+      ? Math.min(50_000, Math.round(m.recentSpikeCount30d))
+      : undefined;
+
   let manualActivityStats: ManualActivityStats | undefined;
   if (isRecord(m.manualActivityStats)) {
     const ms = m.manualActivityStats;
@@ -621,6 +653,10 @@ function sanitizeClientModel(
       ? m.lastSeenLiveAt
       : undefined,
     presenceHours,
+    ...(hourlyViewers ? { hourlyViewers } : {}),
+    ...(peakViewersAllTime !== undefined ? { peakViewersAllTime } : {}),
+    ...(peakViewersAt ? { peakViewersAt } : {}),
+    ...(recentSpikeCount30d !== undefined ? { recentSpikeCount30d } : {}),
     activitySyncedAt: isValidIsoTimestamp(m.activitySyncedAt)
       ? m.activitySyncedAt
       : undefined,

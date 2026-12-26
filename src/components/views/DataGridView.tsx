@@ -9,11 +9,11 @@ import {
   Pencil,
   Plus,
   Search,
-  Trash2,
   X,
   Zap,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { HoldToDeleteButton } from '../common/HoldToDeleteButton';
 import { ModelRecord } from '../../types/models';
 import {
   DEFAULT_REVIEW_SPREAD_DAYS,
@@ -32,7 +32,7 @@ interface DataGridViewProps {
   onOpenImport: () => void;
   onOpenRapidSorter?: () => void;
   onOpenVisualBoard?: () => void;
-  onRequestDelete: (models: ModelRecord[]) => void;
+  onRequestDelete: (models: ModelRecord[], options?: { skipConfirm?: boolean }) => void;
 }
 
 type SortKey = 'username' | 'tier' | 'cbexplorer' | 'updatedAt';
@@ -282,7 +282,7 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
     if (selectedArray.length === 0) return;
     const idSet = new Set(selectedArray);
     const targets = data.models.filter((m) => idSet.has(m.id));
-    onRequestDelete(targets);
+    onRequestDelete(targets, { skipConfirm: true });
   };
 
   return (
@@ -494,14 +494,11 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={handleBulkDelete}
+            <HoldToDeleteButton
+              onConfirmDelete={handleBulkDelete}
+              label="Delete"
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/15 text-rose-300 border border-rose-500/35 hover:bg-rose-500/25"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Delete
-            </button>
+            />
           </div>
         </div>
       )}
@@ -762,14 +759,12 @@ export const DataGridView: React.FC<DataGridViewProps> = ({
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => onRequestDelete([model])}
-                          title="Move to Recycling Bin"
+                        <HoldToDeleteButton
+                          compact
+                          onConfirmDelete={() => onRequestDelete([model], { skipConfirm: true })}
+                          title="Left-click & hold 5s to move to Recycling Bin"
                           className="p-1.5 rounded-lg text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        />
                       </div>
                     </td>
                   </tr>

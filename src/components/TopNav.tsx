@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
-  CircleDot,
   Download,
   Film,
   FolderOpen,
@@ -21,12 +20,14 @@ import {
 import { desktopBridge } from '../services/bridge';
 import { useAppStore } from '../store/useAppStore';
 import { ActiveView, ThemeMode } from '../types/models';
+import { OriginRect, getElementCenterOrigin } from '../utils/viewTransition';
 import {
   FALLBACK_APP_VERSION,
   formatWatchPulseVersionBadge,
 } from '../utils/appVersion';
 import { computeTopNavModelMetrics } from '../utils/activityStats';
 import { WatchPulseLogo } from './common/WatchPulseLogo';
+import { SlidingPillTrack } from './common/SlidingPillTrack';
 
 interface TopNavProps {
   activeView: ActiveView;
@@ -38,7 +39,8 @@ interface TopNavProps {
   onOpenImport?: () => void;
   onOpenExport?: () => void;
   onOpenTrash: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (originRect?: OriginRect | null) => void;
+  settingsOpen?: boolean;
 }
 
 export const TopNav: React.FC<TopNavProps> = ({
@@ -50,6 +52,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   onOpenReleaseNotes,
   onOpenTrash,
   onOpenSettings,
+  settingsOpen = false,
 }) => {
   const {
     data,
@@ -128,7 +131,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   const totalBurnRate = dvrStatus?.totalBurnRateMbPerMin ?? 0;
   const trashedCount = data.trashedModels?.length ?? 0;
   const liveCount = Object.keys(liveRoomsByUsername).length;
-  const activeTheme = data.settings.themeMode || 'dark';
+  const activeTheme: ThemeMode = data.settings.themeMode === 'light' ? 'light' : 'dark';
 
   const [isFullScreen, setIsFullScreen] = useState(true);
   const isElectron = desktopBridge.isElectron();
@@ -144,17 +147,12 @@ export const TopNav: React.FC<TopNavProps> = ({
   const themeOptions: Array<{ id: ThemeMode; label: string; icon: React.ReactNode }> = [
     {
       id: 'dark',
-      label: 'Dark Mode (Midnight)',
+      label: 'Dark Mode',
       icon: <Moon className="w-3 h-3" />,
     },
     {
-      id: 'grey',
-      label: 'Grey Mode (Space Gray)',
-      icon: <CircleDot className="w-3 h-3" />,
-    },
-    {
       id: 'light',
-      label: 'Light Mode (Ice Glass)',
+      label: 'Light Mode',
       icon: <Sun className="w-3 h-3" />,
     },
   ];
@@ -251,9 +249,12 @@ export const TopNav: React.FC<TopNavProps> = ({
           </button>
         )}
 
-        <nav
-          data-tour="topnav-nav-bar"
+        <SlidingPillTrack
+          as="nav"
+          activeKey={activeView === 'grid' || activeView === 'kanban' ? 'sorter' : activeView}
+          dataTour="topnav-nav-bar"
           className="flex items-center p-1 rounded-2xl liquid-segmented"
+          pillClassName="rounded-xl bg-indigo-500/20 border border-indigo-500/40 shadow-[0_2px_12px_rgba(99,102,241,0.25)]"
         >
           {navItems.map((item) => {
             const active =
@@ -263,25 +264,47 @@ export const TopNav: React.FC<TopNavProps> = ({
               <button
                 key={item.id}
                 type="button"
+                data-pill-active={active ? 'true' : undefined}
                 onClick={() => onChangeView(item.id)}
                 title={item.label}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium transition-all active:scale-[0.98] ${
+                className={`relative z-10 flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border border-transparent transition-colors active:scale-[0.98] ${
                   active
-                    ? 'bg-indigo-500/20 text-indigo-200 border border-indigo-500/40 shadow-[0_2px_12px_rgba(99,102,241,0.25)]'
-                    : 'text-slate-400 border border-transparent hover:text-slate-100 hover:bg-black/[0.05] dark:hover:bg-white/[0.04]'
+                    ? 'text-indigo-200'
+                    : 'text-slate-400 hover:text-slate-100 hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'
                 }`}
               >
                 {item.icon}
                 <span>{item.label}</span>
                 {item.badge !== undefined && (
-                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                  <span
+                    key={`badge-${item.id}-${item.badge}`}
+                    className="animate-badge-bump px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35"
+                  >
                     {item.badge}
                   </span>
                 )}
               </button>
             );
           })}
-        </nav>
+        </SlidingPillTrack>
+
+        {/* Reserved Save-Status Slot anchored beside Vault so right controls never shift */}
+        <div
+          aria-live="polite"
+          className={`hidden md:flex items-center justify-start w-[72px] shrink-0 whitespace-nowrap pl-1.5 text-[11px] font-medium transition-opacity duration-200 ${
+            saveState === 'idle' ? 'opacity-0 pointer-events-none' : 'opacity-100'
+          }`}
+        >
+          {saveState === 'saving' && (
+            <span className="text-amber-300/80">Saving...</span>
+          )}
+          {saveState === 'saved' && (
+            <span className="text-emerald-400/90">Saved</span>
+          )}
+          {saveState === 'error' && (
+            <span className="text-rose-400">Save failed</span>
+          )}
+        </div>
       </div>
 
       {/* Right: Background Stage + DVR Indicator + Theme Switcher + Save Status + Actions + iMac Window Controls */}
@@ -380,7 +403,7 @@ export const TopNav: React.FC<TopNavProps> = ({
             </button>
 
             {dvrPopoverOpen && (
-              <div className="absolute right-0 mt-2 w-80 liquid-panel rounded-2xl border border-white/15 p-3 shadow-2xl z-50 space-y-2.5">
+              <div className="animate-popover-unfurl absolute right-0 mt-2 w-80 liquid-panel rounded-2xl border border-white/15 p-3 shadow-2xl z-50 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <div className="min-w-0">
                     <span className="text-xs font-semibold text-white">
@@ -569,42 +592,40 @@ export const TopNav: React.FC<TopNavProps> = ({
           </div>
         )}
 
-        {/* Apple 3-Way Theme Switcher */}
-        <div
-          className="liquid-segmented p-0.5 rounded-full"
-          title="Switch Appearance: Dark Mode / Grey Mode / Light Mode"
+        {/* 2-Way Dark / Light Theme Switcher locked beside Recycling Bin */}
+        <SlidingPillTrack
+          activeKey={activeTheme}
+          className="liquid-segmented p-0.5 rounded-full flex items-center"
+          pillClassName="rounded-full bg-white/20 border border-white/25 shadow-[0_2px_8px_rgba(0,0,0,0.3)]"
+          title="Switch Appearance: Dark Mode / Light Mode"
         >
-          {themeOptions.map((opt) => {
-            const isSelected = activeTheme === opt.id;
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setThemeMode(opt.id)}
-                title={opt.label}
-                className={`p-1.5 rounded-full text-xs font-medium transition-all active:scale-95 ${
-                  isSelected
-                    ? 'bg-white/20 text-white shadow-[0_2px_8px_rgba(0,0,0,0.3)] border border-white/25 scale-105'
-                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                }`}
-              >
-                {opt.icon}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="hidden md:flex items-center mr-1 text-[11px] font-medium">
-          {saveState === 'saving' && (
-            <span className="text-amber-300/80">Saving...</span>
-          )}
-          {saveState === 'saved' && (
-            <span className="text-emerald-400/90">Saved</span>
-          )}
-          {saveState === 'error' && (
-            <span className="text-rose-400">Save failed</span>
-          )}
-        </div>
+          <span
+            data-theme-toggle-anchor="true"
+            className="contents"
+          >
+            {themeOptions.map((opt) => {
+              const isSelected = activeTheme === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-pill-active={isSelected ? 'true' : undefined}
+                  onClick={(e) =>
+                    setThemeMode(opt.id, getElementCenterOrigin(e.currentTarget))
+                  }
+                  title={opt.label}
+                  className={`relative z-10 p-1.5 rounded-full text-xs font-medium border border-transparent transition-colors active:scale-95 ${
+                    isSelected
+                      ? 'text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {opt.icon}
+                </button>
+              );
+            })}
+          </span>
+        </SlidingPillTrack>
 
         <button
           type="button"
@@ -614,7 +635,10 @@ export const TopNav: React.FC<TopNavProps> = ({
         >
           <Trash2 className="w-4 h-4" />
           {trashedCount > 0 && (
-            <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/35">
+            <span
+              key={`trash-${trashedCount}`}
+              className="animate-badge-bump px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/20 text-rose-200 border border-rose-500/35"
+            >
               {trashedCount}
             </span>
           )}
@@ -622,12 +646,27 @@ export const TopNav: React.FC<TopNavProps> = ({
 
         <button
           type="button"
-          onClick={onOpenSettings}
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            onOpenSettings({
+              left: rect.left,
+              top: rect.top,
+              width: rect.width,
+              height: rect.height,
+            });
+          }}
           title="Workspace Settings"
           data-tour="topnav-settings"
-          className="p-2 rounded-xl text-slate-400 hover:text-white liquid-pill transition-all active:scale-[0.98]"
+          className={`group/cog p-2 rounded-xl liquid-pill transition-all active:scale-[0.98] ${
+            settingsOpen
+              ? 'text-indigo-300 border-indigo-400/50 bg-indigo-500/15'
+              : 'text-slate-400 hover:text-white'
+          }`}
         >
-          <Settings className="w-4 h-4" />
+          <Settings
+            data-open={settingsOpen ? 'true' : undefined}
+            className="w-4 h-4 wp-cog-spin"
+          />
         </button>
 
         {/* iMac Style Traffic Light Window Controls */}

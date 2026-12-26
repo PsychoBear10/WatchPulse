@@ -22,6 +22,14 @@ import {
   getUsuallyLiveNowMeta,
 } from '../../utils/activityStats';
 import {
+  buildGlobalModelRankMap,
+  buildModelPlaylistRankMap,
+} from '../../utils/caseFileAnalytics';
+import {
+  computeGlobalRankDeltasSnapshot,
+  persistGlobalRankBaselineState,
+} from '../../utils/globalRankTracker';
+import {
   getAvatarGradient,
   getInitials,
   resolveMediaSrc,
@@ -37,6 +45,9 @@ import {
   buildVaultScrubByUserMap,
 } from '../common/StoryboardHoverPreview';
 import { TagFilterDropdown } from '../common/TagFilterDropdown';
+import { SlidingPillTrack } from '../common/SlidingPillTrack';
+import { useFlipGrid } from '../../hooks/useFlipGrid';
+import { useNewlyLiveIds } from '../../hooks/useNewlyLiveIds';
 
 interface HomeViewProps {
   onOpenCaseFile: (modelId: string) => void;
@@ -46,7 +57,15 @@ interface HomeViewProps {
 }
 
 type HomeFilterMode = 'all' | 'live' | 'usual' | 'due' | 'review' | 'dvr';
-type HomeSortMode = 'live' | 'hours' | 'recent' | 'offline' | 'added' | 'name';
+type HomeSortMode =
+  | 'live'
+  | 'global_rank'
+  | 'rank'
+  | 'hours'
+  | 'recent'
+  | 'offline'
+  | 'added'
+  | 'name';
 
 export const HomeView: React.FC<HomeViewProps> = ({
   onOpenCaseFile,
@@ -70,12 +89,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [tagFilter, setTagFilter] = usePersistedState<string>('home.tagFilter', 'all');
   const [filterMode, setFilterMode] = usePersistedState<HomeFilterMode>('home.filterMode', 'all');
   const [sortMode, setSortMode] = usePersistedState<HomeSortMode>('home.sortMode', 'live');
-  const [density, setDensity] = usePersistedState<'regular' | 'compact'>('home.density', 'regular');
   const [vaultSnapshots, setVaultSnapshots] = useState<VaultSnapshotItem[]>([]);
   const [vaultRecordings, setVaultRecordings] = useState<VaultRecordingItem[]>([]);
   const [scrubHover, setScrubHover] = useState<{ id: string; ratio: number } | null>(null);
   const [failedThumbUrls, setFailedThumbUrls] = useState<Set<string>>(new Set());
   const [clockTick, setClockTick] = useState(0);
+  const newlyLiveIds = useNewlyLiveIds(data.models, liveRoomsByUsername);
+  const homeFlipSig = useMemo(
+    () => `${filterMode}:${sortMode}:${tierFilter}:${tagFilter}:${search}:${data.models.map((m) => m.id).join(',')}`,
+    [filterMode, sortMode, tierFilter, tagFilter, search, data.models]
+  );
+  const homeGridRef = useFlipGrid<HTMLDivElement>(homeFlipSig);
 
   useEffect(() => {
     const timer = window.setInterval(() => setClockTick((t) => t + 1), 60_000);
@@ -183,6 +207,27 @@ export const HomeView: React.FC<HomeViewProps> = ({
     () => [...data.tiers].sort((a, b) => a.order - b.order),
     [data.tiers]
   );
+
+  const playlistRankById = useMemo(
+    () => buildModelPlaylistRankMap(data.models, data.tiers),
+    [data.models, data.tiers]
+  );
+
+  const globalRankById = useMemo(
+    () => buildGlobalModelRankMap(data.models),
+    [data.models]
+  );
+
+  const globalRankSnapshot = useMemo(
+    () => computeGlobalRankDeltasSnapshot(globalRankById),
+    [globalRankById]
+  );
+
+  useEffect(() => {
+    persistGlobalRankBaselineState(globalRankSnapshot.nextState);
+  }, [globalRankSnapshot.nextState]);
+
+  const globalRankDeltas = globalRankSnapshot.deltasById;
 
   const reviewHelper = useMemo(
     () =>
@@ -296,6 +341,21 @@ export const HomeView: React.FC<HomeViewProps> = ({
           a.model.username.localeCompare(b.model.username)
         );
       }
+      if (sortMode === 'global_rank') {
+        const gA = globalRankById.get(a.model.id)?.globalRank ?? Number.MAX_SAFE_INTEGER;
+        const gB = globalRankById.get(b.model.id)?.globalRank ?? Number.MAX_SAFE_INTEGER;
+        return gA - gB || a.model.username.localeCompare(b.model.username);
+      }
+      if (sortMode === 'rank') {
+        const rankA = playlistRankById.get(a.model.id);
+        const rankB = playlistRankById.get(b.model.id);
+        const orderA = rankA?.tierOrder ?? Number.MAX_SAFE_INTEGER;
+        const orderB = rankB?.tierOrder ?? Number.MAX_SAFE_INTEGER;
+        if (orderA !== orderB) return orderA - orderB;
+        const trA = rankA?.tierRank ?? Number.MAX_SAFE_INTEGER;
+        const trB = rankB?.tierRank ?? Number.MAX_SAFE_INTEGER;
+        return trA - trB || a.model.username.localeCompare(b.model.username);
+      }
       if (sortMode === 'hours') {
         return (
           b.summary.tracked30DayHours - a.summary.tracked30DayHours ||
@@ -327,7 +387,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     });
 
     return list;
-  }, [enrichedModels, search, tagFilter, tierFilter, filterMode, sortMode]);
+  }, [enrichedModels, playlistRankById, search, tagFilter, tierFilter, filterMode, sortMode]);
 
   const homeChunked = useChunkedRenderLimit(
     filteredModels.length,
@@ -408,7 +468,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
           />
 
           {/* Status Filter Pills */}
-          <div className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5">
+          <SlidingPillTrack
+            activeKey={`${filterMode}:${counts.live}:${counts.usual}:${counts.due}:${counts.review}:${counts.dvr}`}
+            className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5"
+            pillClassName="rounded-lg bg-indigo-600 shadow-sm"
+          >
             {(
               [
                 { id: 'all', label: 'All' },
@@ -422,23 +486,30 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <button
                 key={opt.id}
                 type="button"
+                data-pill-active={filterMode === opt.id ? 'true' : undefined}
                 onClick={() => setFilterMode(opt.id)}
-                className={`px-2.5 py-1 rounded-lg font-medium transition-all ${
+                className={`relative z-10 px-2.5 py-1 rounded-lg font-medium transition-colors ${
                   filterMode === opt.id
-                    ? 'bg-indigo-600 text-white shadow-sm'
+                    ? 'text-white'
                     : 'text-slate-300 hover:text-white hover:bg-white/[0.06]'
                 }`}
               >
                 {opt.label}
               </button>
             ))}
-          </div>
+          </SlidingPillTrack>
 
           {/* Sort Pill */}
-          <div className="hidden md:flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5">
+          <SlidingPillTrack
+            activeKey={sortMode}
+            className="hidden md:flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5"
+            pillClassName="rounded-lg bg-white/15 border border-white/15 shadow-sm"
+          >
             {(
               [
                 { id: 'live', label: 'Live' },
+                { id: 'global_rank', label: 'Rank' },
+                { id: 'rank', label: 'Playlist Rank' },
                 { id: 'hours', label: 'Hours' },
                 { id: 'recent', label: 'Recent' },
                 { id: 'offline', label: 'Offline Longest' },
@@ -449,38 +520,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <button
                 key={opt.id}
                 type="button"
+                data-pill-active={sortMode === opt.id ? 'true' : undefined}
                 onClick={() => setSortMode(opt.id)}
-                className={`px-2 py-1 rounded-lg font-medium transition-all ${
+                className={`relative z-10 px-2 py-1 rounded-lg font-medium transition-colors ${
                   sortMode === opt.id
-                    ? 'bg-white/15 text-white'
+                    ? 'text-white'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
                 {opt.label}
               </button>
             ))}
-          </div>
-
-          {/* Density Toggle */}
-          <div
-            className="hidden sm:flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5"
-            title="Card grid density"
-          >
-            {(['regular', 'compact'] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setDensity(mode)}
-                className={`px-2 py-1 rounded-lg font-medium capitalize transition-all ${
-                  density === mode
-                    ? 'bg-white/15 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                {mode}
-              </button>
-            ))}
-          </div>
+          </SlidingPillTrack>
 
           {/* Compact Add Model Button */}
           <button
@@ -540,43 +591,46 @@ export const HomeView: React.FC<HomeViewProps> = ({
           const homeChunk = homeChunked;
           const visibleModels = filteredModels.slice(0, homeChunk.limit);
           const gridClass =
-            density === 'compact'
-              ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-2.5'
-              : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4';
+            'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4';
           return (
           <>
-          <div className={gridClass}>
+          <div ref={homeGridRef} className={gridClass}>
             {visibleModels.map(
-              ({
-                model,
-                isLive,
-                isRec,
-                isAutoDvr,
-                summary,
-                usual,
-                review,
-                tier,
-                thumbSrc,
-              }: {
-                model: ModelRecord;
-                isLive: boolean;
-                isRec: boolean;
-                isAutoDvr: boolean;
-                summary: ReturnType<typeof computeActivitySummary>;
-                usual: ReturnType<typeof getUsuallyLiveNowMeta>;
-                review: ReturnType<typeof reviewHelper.getStatus>;
-                tier: { name: string; color: string; order: number; autoDvr: boolean };
-                thumbSrc: string;
-              }) => {
+              (
+                {
+                  model,
+                  isLive,
+                  isRec,
+                  isAutoDvr,
+                  summary,
+                  usual,
+                  review,
+                  tier,
+                  thumbSrc,
+                }: {
+                  model: ModelRecord;
+                  isLive: boolean;
+                  isRec: boolean;
+                  isAutoDvr: boolean;
+                  summary: ReturnType<typeof computeActivitySummary>;
+                  usual: ReturnType<typeof getUsuallyLiveNowMeta>;
+                  review: ReturnType<typeof reviewHelper.getStatus>;
+                  tier: { name: string; color: string; order: number; autoDvr: boolean };
+                  thumbSrc: string;
+                },
+                idx: number
+              ) => {
                 const lastLiveLabel = isLive
                   ? 'Live now'
                   : model.lastSeenLiveAt
                     ? formatRelativeAge(model.lastSeenLiveAt)
                     : 'Not seen yet';
+                const staggerDelay = idx < 15 ? `${idx * 18}ms` : undefined;
 
                 return (
                   <div
                     key={model.id}
+                    data-flip-id={model.id}
                     onClick={() => onOpenCaseFile(model.id)}
                     role="button"
                     tabIndex={0}
@@ -586,8 +640,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                         onOpenCaseFile(model.id);
                       }
                     }}
+                    style={staggerDelay ? { animationDelay: staggerDelay } : undefined}
                     title={`Open ${model.displayName || model.username}'s Case File`}
-                    className="group liquid-card rounded-2xl overflow-hidden text-left cursor-pointer hover:border-indigo-400/50 hover:shadow-xl hover:shadow-indigo-500/10 transition-all flex flex-col focus:outline-none focus:ring-2 focus:ring-indigo-400/60"
+                    className={`animate-card-enter group liquid-card rounded-2xl overflow-hidden text-left cursor-pointer hover:border-indigo-400/50 hover:shadow-xl hover:shadow-indigo-500/10 transition-[border-color,opacity,box-shadow] flex flex-col focus:outline-none focus:ring-2 focus:ring-indigo-400/60 ${
+                      newlyLiveIds.has(model.id) ? 'animate-live-halo border-emerald-400/60' : ''
+                    }`}
                   >
                     {/* 16:9 Media Header */}
                     <div
@@ -755,16 +812,58 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     </div>
 
                     {/* Frosted Card Body */}
-                    <div
-                      className={`${
-                        density === 'compact' ? 'p-2.5 space-y-2' : 'p-3.5 space-y-2.5'
-                      } flex-1 flex flex-col justify-between`}
-                    >
+                    <div className="p-3.5 space-y-2.5 flex-1 flex flex-col justify-between">
                       <div>
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="text-sm font-semibold text-white truncate">
-                              {model.displayName || model.username}
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <div className="text-sm font-semibold text-white truncate">
+                                {model.displayName || model.username}
+                              </div>
+                              {sortMode === 'global_rank' && (() => {
+                                const gMeta = globalRankById.get(model.id);
+                                if (!gMeta) return null;
+                                const delta = globalRankDeltas.get(model.id) ?? 0;
+                                const prevRank = gMeta.globalRank + delta;
+                                return (
+                                  <span className="inline-flex items-center gap-1 shrink-0">
+                                    <span
+                                      title={`Global Model Rank #${gMeta.globalRank} of ${gMeta.globalCount}`}
+                                      className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/35"
+                                    >
+                                      #{gMeta.globalRank}
+                                    </span>
+                                    {delta > 0 && (
+                                      <span
+                                        title={`Climbed ${delta} rank${delta === 1 ? '' : 's'} (#${prevRank} → #${gMeta.globalRank})`}
+                                        className="px-1 py-0.5 rounded text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/40"
+                                      >
+                                        ▲ +{delta}
+                                      </span>
+                                    )}
+                                    {delta < 0 && (
+                                      <span
+                                        title={`Dropped ${Math.abs(delta)} rank${Math.abs(delta) === 1 ? '' : 's'} (#${prevRank} → #${gMeta.globalRank})`}
+                                        className="px-1 py-0.5 rounded text-[10px] font-mono font-bold bg-rose-500/20 text-rose-300 border border-rose-400/40"
+                                      >
+                                        ▼ {delta}
+                                      </span>
+                                    )}
+                                  </span>
+                                );
+                              })()}
+                              {sortMode === 'rank' && (() => {
+                                const rankMeta = playlistRankById.get(model.id);
+                                if (!rankMeta) return null;
+                                return (
+                                  <span
+                                    title={`Playlist Rank #${rankMeta.tierRank} of ${rankMeta.tierCount} in ${tier.name}`}
+                                    className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-indigo-500/20 text-indigo-200 border border-indigo-400/35 shrink-0"
+                                  >
+                                    #{rankMeta.tierRank}
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <div className="text-[11px] font-mono text-indigo-300/90 truncate">
                               @{model.username}
@@ -897,7 +996,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           ...liveOnly.map((t) => ({ tag: t, live: true })),
                         ];
                         if (combined.length === 0) return null;
-                        const visibleTags = combined.slice(0, density === 'compact' ? 2 : 3);
+                        const visibleTags = combined.slice(0, 3);
                         const extraCount = combined.length - visibleTags.length;
                         return (
                           <div

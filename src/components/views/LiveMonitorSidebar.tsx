@@ -31,6 +31,7 @@ import { ReviewStatus } from '../../utils/review';
 import { TagCountItem } from '../../utils/tagSearch';
 import { ModelAvatar } from '../common/ModelAvatar';
 import { TagFilterDropdown } from '../common/TagFilterDropdown';
+import { SlidingPillTrack } from '../common/SlidingPillTrack';
 
 export type SidebarSortMode = 'viewers' | 'hours' | 'name';
 
@@ -195,13 +196,18 @@ export const LiveMonitorSidebar: React.FC<LiveMonitorSidebarProps> = ({
       {/* ZONE 1 · Sticky Top Mode & Utilities Bar */}
       <div className="p-2.5 border-b border-[var(--glass-border)] space-y-2 shrink-0 min-w-0">
         <div className="flex items-center justify-between gap-1.5 min-w-0">
-          <div className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] min-w-0 flex-1">
+          <SlidingPillTrack
+            activeKey={onlyLive ? `live:${totalLiveCount}` : `all:${totalModelsCount}`}
+            className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] min-w-0 flex-1"
+            pillClassName={`rounded-lg shadow-sm ${onlyLive ? 'bg-emerald-600' : 'bg-indigo-600'}`}
+          >
             <button
               type="button"
+              data-pill-active={onlyLive ? 'true' : undefined}
               onClick={() => onSetOnlyLive(true)}
-              className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg font-semibold truncate transition-all ${
+              className={`relative z-10 flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg font-semibold truncate transition-colors ${
                 onlyLive
-                  ? 'bg-emerald-600 text-white shadow-sm'
+                  ? 'text-white'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
@@ -214,16 +220,17 @@ export const LiveMonitorSidebar: React.FC<LiveMonitorSidebarProps> = ({
             </button>
             <button
               type="button"
+              data-pill-active={!onlyLive ? 'true' : undefined}
               onClick={() => onSetOnlyLive(false)}
-              className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg font-semibold truncate transition-all ${
+              className={`relative z-10 flex-1 inline-flex items-center justify-center gap-1 px-2 py-1 rounded-lg font-semibold truncate transition-colors ${
                 !onlyLive
-                  ? 'bg-indigo-600 text-white shadow-sm'
+                  ? 'text-white'
                   : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               <span className="truncate">All ({totalModelsCount})</span>
             </button>
-          </div>
+          </SlidingPillTrack>
 
           <div className="flex items-center gap-1 shrink-0">
             <button

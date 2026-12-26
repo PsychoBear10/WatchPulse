@@ -227,6 +227,20 @@ export function parseImportInput(
 
     if (row.length === 1) {
       const cell = row[0] ?? '';
+      const tokens = cell.split(/\s+/).filter(Boolean);
+      if (
+        tokens.length >= 2 &&
+        tokens.every((t) => t.startsWith('@') || isLikelyUrl(t))
+      ) {
+        for (const tok of tokens) {
+          if (isLikelyUrl(tok)) {
+            pushCandidate('', tok, index, [tok]);
+          } else {
+            pushCandidate(tok, '', index, [tok]);
+          }
+        }
+        return;
+      }
       if (isLikelyUrl(cell)) {
         pushCandidate('', cell, index, row);
       } else {
@@ -236,21 +250,39 @@ export function parseImportInput(
     }
 
     const nonEmptyCells = row.filter((c) => c.length > 0);
-    const hasAnyUrl = nonEmptyCells.some((c) => isLikelyUrl(c));
-    const allCompactHandles =
-      nonEmptyCells.length >= 2 &&
-      !hasAnyUrl &&
-      nonEmptyCells.every((c) => !/\s/.test(c));
+    const urlCells = nonEmptyCells.filter((c) => isLikelyUrl(c));
+    const nonUrlCells = nonEmptyCells.filter((c) => !isLikelyUrl(c));
 
-    if (allCompactHandles) {
+    // Standard 2-column headerless CSV row: [displayNameOrHandle, url] for ONE model
+    if (nonEmptyCells.length === 2 && urlCells.length === 1 && nonUrlCells.length === 1) {
+      const candidateName = nonUrlCells[0];
+      const candidateUrl = urlCells[0];
+      const nameClean = sanitizeUsername(candidateName);
+      const urlClean = sanitizeUsername(candidateUrl);
+      if (/\s/.test(candidateName) || !nameClean || nameClean === urlClean) {
+        pushCandidate(candidateName, candidateUrl, index, row);
+        return;
+      }
+    }
+
+    // Multiple handles and/or multiple URLs on the same row (e.g. username1, username2, url3)
+    const allCellsCompactOrUrl =
+      nonEmptyCells.length >= 2 &&
+      nonEmptyCells.every((c) => isLikelyUrl(c) || !/\s/.test(c));
+
+    if (allCellsCompactOrUrl) {
       for (const cell of nonEmptyCells) {
-        pushCandidate(cell, '', index, [cell]);
+        if (isLikelyUrl(cell)) {
+          pushCandidate('', cell, index, [cell]);
+        } else {
+          pushCandidate(cell, '', index, [cell]);
+        }
       }
       return;
     }
 
-    const urlCell = nonEmptyCells.find((c) => isLikelyUrl(c)) ?? '';
-    const nameCell = nonEmptyCells.find((c) => !isLikelyUrl(c)) ?? '';
+    const urlCell = urlCells[0] ?? '';
+    const nameCell = nonUrlCells[0] ?? '';
     if (urlCell) {
       pushCandidate(nameCell, urlCell, index, row);
     } else {

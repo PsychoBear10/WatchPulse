@@ -133,7 +133,7 @@ export const TagFilterDropdown: React.FC<TagFilterDropdownProps> = ({
               width: `${menuCoords.width}px`,
               zIndex: 9999,
             }}
-            className="rounded-xl border border-[var(--glass-border)] bg-[var(--bg-surface)] shadow-[0_18px_48px_rgba(0,0,0,0.55)] overflow-hidden animate-fade-in"
+            className="rounded-xl border border-[var(--glass-border)] bg-[var(--bg-surface)] shadow-[0_18px_48px_rgba(0,0,0,0.55)] overflow-hidden animate-popover-unfurl-left"
           >
             {/* Inside Popover Search */}
             <div className="p-2 border-b border-[var(--glass-border)]">

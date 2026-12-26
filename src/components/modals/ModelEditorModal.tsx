@@ -27,6 +27,7 @@ import {
   TrendingDown,
   TrendingUp,
   Unlock,
+  Users,
 } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
@@ -39,6 +40,7 @@ import {
   buildTierPeerHoursIndex,
   computeCaseFileAnalytics,
 } from '../../utils/caseFileAnalytics';
+import { AnimatedNumber } from '../common/AnimatedNumber';
 import { getAvatarGradient, getInitials, resolveMediaSrc } from '../../utils/media';
 import { formatRelativeAge, getModelReviewStatus } from '../../utils/review';
 import {
@@ -51,8 +53,10 @@ import {
 } from '../../utils/sanitizer';
 import { ActivityHeatmap } from '../common/ActivityHeatmap';
 import { CbexplorerToggle } from '../common/CbexplorerToggle';
+import { HoldToDeleteButton } from '../common/HoldToDeleteButton';
 import { LinkPillGroup } from '../common/LinkPillGroup';
 import { ModalShell } from '../common/ModalShell';
+import { SlidingPillTrack } from '../common/SlidingPillTrack';
 import { TagInput } from '../common/TagInput';
 import { TierReviewVerdictPanel } from '../common/TierReviewVerdictPanel';
 
@@ -68,7 +72,7 @@ function formatCaseBytes(bytes: number): string {
 interface ModelEditorModalProps {
   model: ModelRecord | null;
   onClose: () => void;
-  onRequestDelete: (models: ModelRecord[]) => void;
+  onRequestDelete: (models: ModelRecord[], options?: { skipConfirm?: boolean }) => void;
   onOpenVaultForModel?: (username: string) => void;
   onOpenStageForModel?: (model: ModelRecord) => void;
   onStepModel?: (direction: -1 | 1) => void;
@@ -97,6 +101,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   } = useAppStore();
 
   const [activeTab, setActiveTab] = useState<CaseDossierTab>('overview');
+  const [tabDir, setTabDir] = useState<'right' | 'left'>('right');
   const [vaultStats, setVaultStats] = useState<VaultOverviewData | null>(null);
   const [syncingTelemetry, setSyncingTelemetry] = useState(false);
 
@@ -403,7 +408,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
   const handleDelete = () => {
     const target = model;
     handleCancel();
-    onRequestDelete([target]);
+    onRequestDelete([target], { skipConfirm: true });
   };
 
   const prevDemotedTier =
@@ -428,6 +433,15 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
     { id: 'evidence', label: 'Media Analytics & Links' },
   ];
 
+  const selectTab = (nextTab: CaseDossierTab) => {
+    const curIdx = tabs.findIndex((t) => t.id === activeTab);
+    const nextIdx = tabs.findIndex((t) => t.id === nextTab);
+    if (nextIdx >= 0 && curIdx >= 0 && nextIdx !== curIdx) {
+      setTabDir(nextIdx > curIdx ? 'right' : 'left');
+    }
+    setActiveTab(nextTab);
+  };
+
   const addedDateObj = new Date(model.createdAt);
   const addedDateLabel = Number.isNaN(addedDateObj.getTime())
     ? 'Unknown date'
@@ -443,14 +457,11 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
       footer={
         <div className="w-full flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={handleDelete}
+            <HoldToDeleteButton
+              onConfirmDelete={handleDelete}
+              label="Delete Model"
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Delete Model
-            </button>
+            />
             {onStepModel && stepperPosition && stepperPosition.total > 1 && (
               <div className="inline-flex items-center gap-1 pl-2 border-l border-white/10">
                 <button
@@ -540,7 +551,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
               {model.pendingTierReview && (
                 <button
                   type="button"
-                  onClick={() => setActiveTab('conduct')}
+                  onClick={() => selectTab('conduct')}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-semibold border cursor-pointer ${
                     model.pendingTierReview.kind === 'promotion'
                       ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/45'
@@ -872,7 +883,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                   Consistency
                 </div>
                 <div className="text-xs font-bold text-white mt-1 leading-snug">
-                  {analytics.consistencyPct}% Regularity
+                  <AnimatedNumber value={analytics.consistencyPct} suffix="% Regularity" />
                 </div>
                 <div className="text-[10px] font-mono text-emerald-300/90 mt-0.5 leading-snug">
                   Peak: {caseTelemetry.activitySummary.peakWindowLabel || 'N/A'}
@@ -881,16 +892,24 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
 
               <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 min-w-0">
                 <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
-                  Playlist Rank
+                  Playlist &amp; Global Rank
                 </div>
                 <div
                   className="text-xs font-bold text-white mt-1 leading-snug break-words"
-                  title={`${analytics.tierBenchmarkLabel} (Ranked by Standing & Strikes + 30d Activity)`}
+                  title={`${analytics.tierBenchmarkLabel} · Library Rank #${analytics.globalRank} of ${analytics.globalCount}`}
                 >
-                  #{analytics.tierRank} of {analytics.tierPeerCount} (Top {analytics.tierTopPct}%)
+                  #<AnimatedNumber value={analytics.tierRank} /> of{' '}
+                  {analytics.tierPeerCount} (Top{' '}
+                  <AnimatedNumber value={analytics.tierTopPct} suffix="%" />)
                 </div>
                 <div className="text-[10px] font-mono text-slate-400 mt-0.5 leading-snug break-words">
-                  {caseTelemetry.activitySummary.tracked30DayHours.toFixed(1)}h ·{' '}
+                  Global #{analytics.globalRank}/{analytics.globalCount} ·{' '}
+                  <AnimatedNumber
+                    value={caseTelemetry.activitySummary.tracked30DayHours}
+                    decimals={1}
+                    suffix="h"
+                  />{' '}
+                  ·{' '}
                   <span
                     className={
                       analytics.strikeScore > 0
@@ -901,10 +920,83 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                     }
                   >
                     {analytics.strikeScore > 0 ? `+${analytics.strikeScore}` : analytics.strikeScore}
-                  </span>{' '}
-                  <span className="text-slate-500">
-                    (+{analytics.positiveStrikes}/−{analytics.negativeStrikes})
                   </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Audience Viewership & Peak KPI Sub-Strip */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="p-2.5 rounded-xl bg-black/35 border border-cyan-400/20 min-w-0">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-cyan-300 flex items-center gap-1">
+                  <Users className="w-3 h-3 shrink-0" />
+                  Audience &amp; Momentum
+                </div>
+                <div className="text-xs font-bold text-white mt-1 flex items-center gap-1.5 flex-wrap">
+                  <span>
+                    {analytics.viewerAnalytics.hasViewerData ? (
+                      <>
+                        <AnimatedNumber value={analytics.viewerAnalytics.avgViewers7d || analytics.viewerAnalytics.avgViewers30d} />{' '}
+                        avg
+                      </>
+                    ) : (
+                      'No signal yet'
+                    )}
+                  </span>
+                  {analytics.viewerAnalytics.viewerMomentumTone !== 'dormant' &&
+                    analytics.viewerAnalytics.dailyBaselineAvgViewers > 0 && (
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                          analytics.viewerAnalytics.viewerMomentumTone === 'surge'
+                            ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-300'
+                            : analytics.viewerAnalytics.viewerMomentumTone === 'cooling'
+                              ? 'bg-rose-500/15 border-rose-400/35 text-rose-300'
+                              : 'bg-white/5 border-white/10 text-slate-300'
+                        }`}
+                      >
+                        {analytics.viewerAnalytics.viewerMomentumPct >= 0
+                          ? `+${analytics.viewerAnalytics.viewerMomentumPct}%`
+                          : `${analytics.viewerAnalytics.viewerMomentumPct}%`}
+                      </span>
+                    )}
+                </div>
+                <div className="text-[10px] font-mono text-slate-400 mt-0.5 leading-snug">
+                  Peak: {analytics.viewerAnalytics.peakViewersAllTime.toLocaleString()} all-time ·{' '}
+                  {analytics.viewerAnalytics.peakViewers30d.toLocaleString()} (30d)
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 min-w-0">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                  Playlist Audience Draw
+                </div>
+                <div className="text-xs font-bold text-white mt-1 leading-snug">
+                  {analytics.tierViewerRatio > 0
+                    ? `${analytics.tierViewerRatio}x Playlist Median`
+                    : analytics.viewerAnalytics.avgViewers30d > 0
+                      ? `${analytics.viewerAnalytics.avgViewers30d.toLocaleString()} avg (30d)`
+                      : 'Awaiting samples'}
+                </div>
+                <div className="text-[10px] font-mono text-slate-400 mt-0.5 leading-snug">
+                  {caseTelemetry.liveRoom
+                    ? `Live now: ${(caseTelemetry.liveRoom.numUsers || 0).toLocaleString()} viewers`
+                    : analytics.tierViewerMedian > 0
+                      ? `Tier median: ${analytics.tierViewerMedian.toLocaleString()} viewers`
+                      : 'Rated into Playlist Rank'}
+                </div>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-black/35 border border-white/10 min-w-0">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                  Best Crowd Window &amp; Spikes
+                </div>
+                <div className="text-xs font-bold text-white mt-1 leading-snug">
+                  {analytics.viewerAnalytics.bestCrowdWindowLabel !== 'N/A'
+                    ? `${analytics.viewerAnalytics.bestCrowdWindowLabel} · ${analytics.viewerAnalytics.bestCrowdAvgViewers.toLocaleString()} avg`
+                    : 'Awaiting peak window'}
+                </div>
+                <div className="text-[10px] font-mono text-amber-300/90 mt-0.5 leading-snug">
+                  {analytics.viewerAnalytics.recentSpikeCount30d} spikes ({analytics.viewerAnalytics.spikesPerHour.toFixed(2)}/hr)
                 </div>
               </div>
             </div>
@@ -913,10 +1005,10 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
             <div className="p-3 rounded-xl bg-[#0D111C] border border-white/10 space-y-1.5">
               <div className="text-[10px] font-semibold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
                 <Sparkles className="w-3 h-3" />
-                Alerts &amp; Status Checks
+                Alerts &amp; Insights
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                {analytics.intelFlags.slice(0, 4).map((flag, i) => {
+                {analytics.intelFlags.slice(0, 6).map((flag, i) => {
                   const tone =
                     flag.severity === 'critical'
                       ? 'bg-rose-500/10 border-rose-500/35 text-rose-200'
@@ -945,26 +1037,40 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
               </div>
             </div>
 
-            {/* 4-Tab Navigation */}
-            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-black/45 border border-white/10">
-              {tabs.map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`flex-1 min-w-[110px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center justify-center ${
-                    activeTab === tab.id
-                      ? 'bg-indigo-600 text-white shadow-sm border border-indigo-400/50'
-                      : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
-                  }`}
-                >
-                  <span className="truncate">{tab.label}</span>
-                </button>
-              ))}
-            </div>
+            {/* 4-Tab Navigation with Smooth Tab Pill Glide */}
+            <SlidingPillTrack
+              activeKey={activeTab}
+              className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-black/45 border border-white/10"
+              pillClassName="bg-indigo-600 border border-indigo-400/50 shadow-[0_2px_12px_rgba(99,102,241,0.32)]"
+            >
+              {tabs.map((tab) => {
+                const isActive = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-pill-active={isActive ? 'true' : undefined}
+                    onClick={() => selectTab(tab.id)}
+                    className={`relative z-10 flex-1 min-w-[110px] px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors flex items-center justify-center ${
+                      isActive
+                        ? 'text-white'
+                        : 'text-slate-400 hover:text-white hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <span className="truncate">{tab.label}</span>
+                  </button>
+                );
+              })}
+            </SlidingPillTrack>
 
-            {/* Tab Body */}
-            <div className="p-4 rounded-2xl bg-black/30 border border-white/[0.08] space-y-4">
+            {/* Tab Body (Steady Outer Frame + Bidirectional Content Glide) */}
+            <div className="p-4 rounded-2xl bg-black/30 border border-white/[0.08] overflow-hidden">
+              <div
+                key={`${model.id}-${activeTab}`}
+                className={`space-y-4 ${
+                  tabDir === 'left' ? 'animate-panel-enter-left' : 'animate-panel-enter'
+                }`}
+              >
               {activeTab === 'overview' && (
                 <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1153,6 +1259,20 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                           <div className="text-[10px] text-slate-400">Live Now Odds</div>
                           <div className="text-emerald-300 font-semibold">
                             {caseTelemetry.usuallyMeta.confidencePct}%
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white/[0.03] border border-white/[0.05]">
+                          <div className="text-[10px] text-slate-400">7d / 30d Viewers</div>
+                          <div className="text-cyan-200 font-semibold">
+                            {analytics.viewerAnalytics.avgViewers7d.toLocaleString()} /{' '}
+                            {analytics.viewerAnalytics.avgViewers30d.toLocaleString()}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-lg bg-white/[0.03] border border-white/[0.05]">
+                          <div className="text-[10px] text-slate-400">All-Time Peak / Spikes</div>
+                          <div className="text-amber-300 font-semibold">
+                            {analytics.viewerAnalytics.peakViewersAllTime.toLocaleString()} ·{' '}
+                            {analytics.viewerAnalytics.recentSpikeCount30d} spk
                           </div>
                         </div>
                       </div>
@@ -1403,6 +1523,7 @@ export const ModelEditorModal: React.FC<ModelEditorModalProps> = ({
                   </div>
                 </>
               )}
+              </div>
             </div>
           </div>
         </div>

@@ -24,8 +24,10 @@ import {
   exportModelsToJson,
 } from '../src/utils/exporter';
 import {
+  areTagListsEqual,
   buildFeedPageUrl,
   extractCbexplorerListId,
+  extractLiveRoomTags,
   extractRoomsFromPayload,
   matchDetectedCandidatesToWatchlist,
 } from '../src/utils/liveFeed';
@@ -34,6 +36,7 @@ import {
   autoDemoteStaleOfflineModels,
   computeStratifiedReviewOffsets,
   createModelReviewStatusHelper,
+  formatAddedOnLabel,
   getModelReviewOffsetDays,
   getModelReviewStatus,
 } from '../src/utils/review';
@@ -52,22 +55,36 @@ import {
   recordPresenceTick,
 } from '../src/utils/activityStats';
 import {
+  buildGlobalModelRankMap,
+  buildModelPlaylistRankMap,
   buildTierPeerHoursIndex,
   computeCaseFileAnalytics,
 } from '../src/utils/caseFileAnalytics';
+import { reconcileGlobalRankBaseline } from '../src/utils/globalRankTracker';
 import {
   buildTierOrderMap,
   compareMonitorTierPriority,
   isPublicShowStatus,
 } from '../src/utils/liveMonitorSort';
 import {
+  collectTagCounts,
+  matchesModelQuery,
+  modelHasTag,
+  normalizeTagSearchTokens,
+} from '../src/utils/tagSearch';
+import {
   JsonStorageService,
   createDefaultAppData,
   sanitizeAppData,
 } from '../electron/storage';
 import {
+  classifyChaturbateVerifyResponse,
+  normalizeVerifyUsername,
+} from '../electron/importVerifyHelpers';
+import {
   isPathInsideRoot,
 } from '../electron/pathSafety';
+import { CrashLoopTracker } from '../electron/crashRecoveryHelpers';
 import {
   enforceSnapshotPerModelCap,
   isSystemOrHiddenVaultDir,
@@ -91,27 +108,72 @@ import {
   DEFAULT_STRIKE_PRESETS,
   STRIKE_THRESHOLD,
   applyModelStrike,
+  clampStrikeScore,
+  isTopPlaylistTier,
   rebalanceModelsForStrikeThresholds,
   removeModelStrikeEntry,
   resolveModelTierReview,
   resolveTierStrikeThresholds,
 } from '../src/utils/strikes';
+import { formatWatchPulseVersionBadge } from '../src/utils/appVersion';
 import {
+  formatPlayerTime,
+  setPersistentPlayerVolume,
+} from '../src/components/common/WatchPulsePlayerHud';
+import {
+  CHAPTER_COLOR_PRESETS,
+  DEFAULT_USER_CHAPTER_COLOR,
+  DEFAULT_VIEWER_SPIKE_COLOR,
+  SPIKE_COLOR_MAP,
   buildChapterDatafilePayload,
+  getChapterDisplayColor,
+  hexToRgba,
+  isSpikeMarkerKind,
   parseChapterDatafileJson,
+  sanitizeChapterColor,
   sanitizeVodChaptersList,
 } from '../src/utils/vodChapters';
 import {
+  createInitialSpikeTracker,
+  evaluateViewerSpikeSample,
+} from '../electron/viewerSpikeHelpers';
+import {
+  applyDvrSessionTelemetryToModel,
+  applyLiveViewerSampleToModel,
+  buildTimelineFromHourlyViewers,
+  computeModelViewerAnalytics,
+} from '../src/utils/viewerTelemetry';
+import {
+  addManualMarkerToRecording,
+  readSidecarMeta,
+  updateMarkerInRecording,
+} from '../electron/vaultMarkerHelpers';
+import {
+  BACKGROUND_DESIGNS,
+  THEME_PALETTE_DEFINITIONS,
+  buildBackgroundDesignPreview,
+  sanitizeBackgroundPreset,
+  sanitizeThemePalette,
+} from '../src/utils/themePalettes';
+import { runStabilityAndOptimizationAudit } from './stabilityScore';
+import {
   DIAGNOSTIC_WINDOW_MS,
+  countDiagnosticLevels,
   filterDiagnosticEntriesWithinWindow,
   formatDiagnosticExportDocument,
   redactSensitiveText,
   sanitizeDiagnosticDetails,
 } from '../electron/diagnosticHelpers';
 import {
+  hasSilentBootFlag,
+  sanitizeBootFlags,
+  shouldShowWindowOnSecondInstance,
+} from '../electron/trayBootHelpers';
+import {
   compareVersions,
   isAllowedGitHubWatchPulseUrl,
   parseVersionTuple,
+  selectReleaseDownloadAssets,
 } from '../electron/updateHelpers';
 import {
   computeRollingBurnRateMbPerMin,
@@ -151,6 +213,7 @@ import {
   sanitizeFeatureCounts,
   sanitizeTelemetryFeatures,
   sanitizeTrackedModels,
+  shouldCountSnapshotTelemetry,
   shouldSendTelemetryPing,
 } from '../electron/telemetryHelpers';
 
@@ -1213,8 +1276,9 @@ test('v3.0.0 ThemeMode sanitization and settings persistence', () => {
   const darkSanitized = sanitizeClientSettings({ themeMode: 'dark' });
   assert.equal(darkSanitized.themeMode, 'dark');
 
-  const greySanitized = sanitizeClientSettings({ themeMode: 'grey' });
-  assert.equal(greySanitized.themeMode, 'grey');
+  // Legacy Grey Mode cleanly migrates to Dark Mode (retired in v5.0.8)
+  const greySanitized = sanitizeClientSettings({ themeMode: 'grey' as any });
+  assert.equal(greySanitized.themeMode, 'dark');
 
   const lightSanitized = sanitizeClientSettings({ themeMode: 'light' });
   assert.equal(lightSanitized.themeMode, 'light');
@@ -1230,7 +1294,7 @@ test('v3.0.0 ThemeMode sanitization and settings persistence', () => {
       themeMode: 'grey',
     },
   });
-  assert.equal(storageSanitized.settings.themeMode, 'grey');
+  assert.equal(storageSanitized.settings.themeMode, 'dark');
 });
 
 test('v3.0.0 Expected (< 1 hr) smart badge detection and confidence formatting', () => {
@@ -2152,6 +2216,7 @@ test('v4.0 Auto-DVR guardrails, Smart Auto-Thumbnailer timings, and Tray setting
       },
     ],
     settings: {
+      trayDaemonDefaultsMigrated: true,
       tray: {
         minimizeToTray: false,
         closeToTray: true,
@@ -3030,16 +3095,29 @@ test('v4.0.8 dynamic per-playlist asymmetric strike thresholds, probation scalin
   );
   assert.equal(prob.strikeScore, 1);
 
-  // Rebalance clamps VIP model from +6 to +4 and flags or preserves safely
+  // Rebalance preserves uncapped positive strikes on top playlist (VIP), while clamping non-top playlists
   const vipModel: ModelRecord = {
     ...trialModel,
-    id: 'm_vip_clamp',
+    id: 'm_vip_uncapped',
     tierId: 't_vip',
     strikeScore: 6,
     pendingTierReview: undefined,
   };
-  const rebalanced = rebalanceModelsForStrikeThresholds([vipModel], tiers, inbox, globalSettings);
-  assert.equal(rebalanced[0].strikeScore, 4);
+  const trialOverModel: ModelRecord = {
+    ...trialModel,
+    id: 'm_trial_clamp',
+    tierId: 't_trial',
+    strikeScore: 6,
+    pendingTierReview: undefined,
+  };
+  const rebalanced = rebalanceModelsForStrikeThresholds(
+    [vipModel, trialOverModel],
+    tiers,
+    inbox,
+    globalSettings
+  );
+  assert.equal(rebalanced[0].strikeScore, 6);
+  assert.equal(rebalanced[1].strikeScore, 2);
 
   // Sanitizers preserve per-playlist and global strike thresholds cleanly
   const defaults = createDefaultAppData();
@@ -3961,6 +4039,7 @@ test('telemetry module country inference, bucketing, payload sanitization, and o
   assert.equal(startupPayload.sessionMinutes, 0);
   assert.deepEqual(startupPayload.featureCounts, { liveMonitor: 5, dvr: 2 });
   assert.deepEqual(startupPayload.features, ['dvr', 'liveMonitor']);
+  assert.equal(startupPayload.snapshotMode, 'throttled');
   assert.deepEqual(startupPayload.trackedModels, ['model_a', 'model_b']);
 
   const endPayload = buildTelemetryPayload({
@@ -3982,26 +4061,62 @@ test('telemetry module country inference, bucketing, payload sanitization, and o
   assert.equal(endPayload.modelCountBucket, '200+');
   assert.equal(endPayload.sessionMinutes, 18);
   assert.deepEqual(endPayload.features, ['rapidSorter', 'snapshots', 'vault']);
+  assert.equal(endPayload.snapshotMode, 'throttled');
   assert.equal(endPayload.trackedModels, undefined);
 
-  // 5. Opt-out & dev gating + settings sanitization
-  assert.equal(shouldSendTelemetryPing({ telemetryEnabled: false, isPackaged: true }), false);
-  assert.equal(shouldSendTelemetryPing({ telemetryEnabled: true, isPackaged: false }), false);
+  // Snapshot telemetry throttling: manual always counts, auto throttled to once per 60m
+  const t0 = 1_700_000_000_000;
+  const firstAuto = shouldCountSnapshotTelemetry({
+    source: 'auto',
+    nowMs: t0,
+    lastAutoTickMs: 0,
+  });
+  assert.equal(firstAuto.count, true);
+  assert.equal(firstAuto.nextLastAutoTickMs, t0);
+
+  const secondAutoSoon = shouldCountSnapshotTelemetry({
+    source: 'auto',
+    nowMs: t0 + 5 * 60 * 1000,
+    lastAutoTickMs: firstAuto.nextLastAutoTickMs,
+  });
+  assert.equal(secondAutoSoon.count, false);
+  assert.equal(secondAutoSoon.nextLastAutoTickMs, t0);
+
+  const dvrWithinCooldown = shouldCountSnapshotTelemetry({
+    source: 'dvr',
+    nowMs: t0 + 30 * 60 * 1000,
+    lastAutoTickMs: secondAutoSoon.nextLastAutoTickMs,
+  });
+  assert.equal(dvrWithinCooldown.count, false);
+
+  const manualAlwaysCounts = shouldCountSnapshotTelemetry({
+    source: 'manual',
+    nowMs: t0 + 10_000,
+    lastAutoTickMs: dvrWithinCooldown.nextLastAutoTickMs,
+  });
+  assert.equal(manualAlwaysCounts.count, true);
+  assert.equal(manualAlwaysCounts.nextLastAutoTickMs, t0);
+
+  const autoAfterHour = shouldCountSnapshotTelemetry({
+    source: 'auto',
+    nowMs: t0 + 60 * 60 * 1000,
+    lastAutoTickMs: manualAlwaysCounts.nextLastAutoTickMs,
+  });
+  assert.equal(autoAfterHour.count, true);
+  assert.equal(autoAfterHour.nextLastAutoTickMs, t0 + 60 * 60 * 1000);
+
+  // 5. Dev gating + mandatory packaged telemetry
+  assert.equal(shouldSendTelemetryPing({ isPackaged: true }), true);
+  assert.equal(shouldSendTelemetryPing({ isPackaged: false }), false);
   assert.equal(
-    shouldSendTelemetryPing({ telemetryEnabled: true, isPackaged: false, forceInDev: true }),
+    shouldSendTelemetryPing({ isPackaged: false, forceInDev: true }),
     true
   );
-  assert.equal(shouldSendTelemetryPing({ telemetryEnabled: undefined, isPackaged: true }), true);
 
   const serverDefault = sanitizeAppData({});
-  assert.equal(serverDefault.settings.telemetryEnabled, true);
-  const serverOptOut = sanitizeAppData({ settings: { telemetryEnabled: false } });
-  assert.equal(serverOptOut.settings.telemetryEnabled, false);
-
-  const clientOptOut = sanitizeClientSettings({ telemetryEnabled: false });
-  assert.equal(clientOptOut.telemetryEnabled, false);
+  assert.equal('telemetryEnabled' in serverDefault.settings, false);
   const clientDefault = sanitizeClientSettings({});
-  assert.equal(clientDefault.telemetryEnabled, true);
+  assert.equal('telemetryEnabled' in clientDefault, false);
 });
 
 test('v4.1.5: deleted target playlist guard, HLS SSRF blocking, and Case File peer index', () => {
@@ -4100,4 +4215,922 @@ test('v4.1.5: deleted target playlist guard, HLS SSRF blocking, and Case File pe
   assert.equal(isGpuChildProcessCrash({ type: 'GPU', reason: 'clean-exit' }), false);
   assert.equal(isGpuChildProcessCrash({ type: 'Utility', reason: 'crashed' }), false);
   assert.equal(isGpuChildProcessCrash(undefined), false);
+});
+
+test('v4.1.6: liveTags sync, uncapped top-playlist strikes, standing-linked Playlist Rank, tray migration & onboarding', () => {
+  // 1. Room tag extraction + case-insensitive normalization without clobbering manual tags
+  const extracted = extractLiveRoomTags({
+    username: 'cam_star',
+    tags: ['#Lovense', ' Squirt ', 'lovense', '#New', 'Asian!@#', '  '],
+  });
+  assert.deepEqual(extracted, ['lovense', 'squirt', 'new', 'asian']);
+  assert.equal(areTagListsEqual(['lovense', 'squirt'], ['lovense', 'squirt']), true);
+  assert.equal(areTagListsEqual(['lovense'], ['squirt']), false);
+
+  const sanitizedTags = sanitizeClientAppData({
+    models: [
+      {
+        id: 'm_tag',
+        username: 'tag_queen',
+        tierId: 'inbox',
+        tags: ['custom_fav'],
+        liveTags: ['#Lovense', '  LATINA ', 'lovense'],
+      },
+    ],
+  });
+  assert.deepEqual(sanitizedTags.models[0].tags, ['custom_fav']);
+  assert.deepEqual(sanitizedTags.models[0].liveTags, ['lovense', 'latina']);
+
+  // 2. Uncapped positive strikes on top playlist & standing-linked Playlist Rank
+  const tiers: TierDefinition[] = [
+    { id: 't1', name: 'Priority 1', color: '#10b981', hotkey: '1', order: 0 },
+    { id: 't2', name: 'Priority 2', color: '#0ea5e9', hotkey: '2', order: 1 },
+  ];
+  assert.equal(isTopPlaylistTier('t1', tiers), true);
+  assert.equal(isTopPlaylistTier('t2', tiers), false);
+  assert.equal(clampStrikeScore(7, STRIKE_THRESHOLD, true), 7);
+  assert.equal(clampStrikeScore(7, STRIKE_THRESHOLD, false), STRIKE_THRESHOLD);
+
+  let topModel: ModelRecord = {
+    id: 'm_top_1',
+    username: 'top_alpha',
+    displayName: 'top_alpha',
+    originalLink: 'https://chaturbate.com/top_alpha',
+    tierId: 't1',
+    order: 0,
+    tags: [],
+    notes: '',
+    thumbnail: '',
+    customLinks: [],
+    cbexplorerAdded: true,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-10T00:00:00.000Z',
+    presenceHours: { '2026-12-12T22': 60, '2026-12-13T22': 60 },
+    strikeScore: 0,
+    strikeHistory: [],
+  };
+  for (let i = 0; i < 5; i += 1) {
+    topModel = applyModelStrike(topModel, { delta: 1, reason: 'Strong show' }, tiers);
+  }
+  assert.equal(topModel.strikeScore, 5);
+  assert.equal(topModel.pendingTierReview, undefined);
+
+  const topPeerMoreHoursNoStrikes: ModelRecord = {
+    ...topModel,
+    id: 'm_top_2',
+    username: 'top_beta',
+    presenceHours: {
+      '2026-12-12T22': 60,
+      '2026-12-13T22': 60,
+      '2026-12-14T22': 60,
+    },
+    strikeScore: 0,
+    strikeHistory: [],
+  };
+  const idx = buildTierPeerHoursIndex([topModel, topPeerMoreHoursNoStrikes]);
+  const rankedWithStrikes = computeCaseFileAnalytics({
+    model: topModel,
+    allModels: [topModel, topPeerMoreHoursNoStrikes],
+    tier: tiers[0],
+    inboxName: 'Unsorted',
+    staleOfflineDays: 30,
+    defaultReviewCadenceDays: 14,
+    reviewSpreadDays: 7,
+    isLiveNow: false,
+    tierPeerHoursIndex: idx,
+    nowMs: Date.parse('2026-12-16T12:00:00Z'),
+  });
+  assert.equal(rankedWithStrikes.tierRank, 1);
+  assert.equal(rankedWithStrikes.strikeScore, 5);
+  assert.equal(rankedWithStrikes.positiveStrikes, 5);
+  assert.equal(rankedWithStrikes.negativeStrikes, 0);
+
+  // 3. Default all 4 tray options + one-time upgrade migration + onboarding flag
+  const fresh = createDefaultAppData();
+  assert.equal(fresh.settings.tray?.minimizeToTray, true);
+  assert.equal(fresh.settings.tray?.closeToTray, true);
+  assert.equal(fresh.settings.tray?.launchOnStartup, true);
+  assert.equal(fresh.settings.tray?.startMinimizedInTray, true);
+  assert.equal(fresh.settings.hasCompletedOnboarding, false);
+  assert.equal(fresh.settings.trayDaemonDefaultsMigrated, true);
+
+  const migratedServer = sanitizeAppData({
+    settings: {
+      tray: {
+        minimizeToTray: false,
+        closeToTray: false,
+        launchOnStartup: false,
+        startMinimizedInTray: false,
+      },
+    },
+  });
+  assert.equal(migratedServer.settings.trayDaemonDefaultsMigrated, true);
+  assert.equal(migratedServer.settings.tray?.minimizeToTray, true);
+  assert.equal(migratedServer.settings.tray?.closeToTray, true);
+  assert.equal(migratedServer.settings.tray?.launchOnStartup, true);
+  assert.equal(migratedServer.settings.tray?.startMinimizedInTray, true);
+  assert.equal(migratedServer.settings.hasCompletedOnboarding, false);
+
+  const postMigrationUserPref = sanitizeClientAppData({
+    settings: {
+      trayDaemonDefaultsMigrated: true,
+      hasCompletedOnboarding: true,
+      tray: {
+        minimizeToTray: true,
+        closeToTray: true,
+        launchOnStartup: false,
+        startMinimizedInTray: false,
+      },
+    },
+  });
+  assert.equal(postMigrationUserPref.settings.tray?.launchOnStartup, false);
+  assert.equal(postMigrationUserPref.settings.tray?.startMinimizedInTray, false);
+  assert.equal(postMigrationUserPref.settings.hasCompletedOnboarding, true);
+});
+
+test('v4.1.7: hashtag search normalization, multi-term matching, and tag aggregation', () => {
+  assert.deepEqual(normalizeTagSearchTokens('  #lovense, #asian  new '), [
+    'lovense',
+    'asian',
+    'new',
+  ]);
+  assert.deepEqual(normalizeTagSearchTokens('   ###   '), []);
+
+  const m1: ModelRecord = {
+    id: 'm_tag_1',
+    username: 'seduza_hyun',
+    displayName: 'Seduza',
+    originalLink: 'https://chaturbate.com/seduza_hyun/',
+    tierId: 't1',
+    order: 0,
+    tags: ['favorite', 'korean'],
+    liveTags: ['lovense', 'asian', 'Korean'],
+    notes: 'Night stream',
+    thumbnail: '',
+    customLinks: [],
+    cbexplorerAdded: true,
+    createdAt: '2026-12-01T00:00:00.000Z',
+    updatedAt: '2026-12-10T00:00:00.000Z',
+  };
+  const m2: ModelRecord = {
+    ...m1,
+    id: 'm_tag_2',
+    username: 'other_star',
+    displayName: 'Other Star',
+    tags: ['blonde'],
+    liveTags: ['lovense'],
+    notes: '',
+  };
+
+  assert.equal(matchesModelQuery(m1, '#lovense'), true);
+  assert.equal(matchesModelQuery(m1, '#lovense #favorite'), true);
+  assert.equal(matchesModelQuery(m1, 'seduza night'), true);
+  assert.equal(matchesModelQuery(m1, '#blonde'), false);
+  assert.equal(matchesModelQuery(m2, '#lovense', ['Public Room']), true);
+  assert.equal(modelHasTag(m1, '#LOVENSE'), true);
+  assert.equal(modelHasTag(m1, 'favorite'), true);
+  assert.equal(modelHasTag(m1, 'blonde'), false);
+  assert.equal(modelHasTag(m1, 'all'), true);
+
+  const stats = collectTagCounts([m1, m2]);
+  const lovense = stats.find((s) => s.tag.toLowerCase() === 'lovense');
+  const korean = stats.find((s) => s.tag.toLowerCase() === 'korean');
+  assert.ok(lovense);
+  assert.equal(lovense.totalCount, 2);
+  assert.equal(lovense.liveCount, 2);
+  assert.equal(lovense.manualCount, 0);
+  assert.ok(korean);
+  // Deduped within same model across manual + liveTags
+  assert.equal(korean.totalCount, 1);
+  assert.equal(korean.manualCount, 1);
+  assert.equal(korean.liveCount, 1);
+});
+
+test('v4.1.9: second-instance silent boot guard, safe boot flags, and diagnostic level summary', () => {
+  assert.equal(hasSilentBootFlag(['WatchPulse.exe', '--tray-boot']), true);
+  assert.equal(hasSilentBootFlag(['WatchPulse.exe', '--HIDDEN']), true);
+  assert.equal(hasSilentBootFlag(['WatchPulse.exe']), false);
+
+  // Duplicate startup Run launch carrying --tray-boot must NOT pop open the hidden window
+  assert.equal(shouldShowWindowOnSecondInstance(['WatchPulse.exe', '--tray-boot']), false);
+  assert.equal(shouldShowWindowOnSecondInstance(['WatchPulse.exe', '--minimized']), false);
+  // Explicit manual launch or --show-window restores cleanly
+  assert.equal(shouldShowWindowOnSecondInstance(['WatchPulse.exe']), true);
+  assert.equal(
+    shouldShowWindowOnSecondInstance(['WatchPulse.exe', '--tray-boot', '--show-window']),
+    true
+  );
+
+  // Boot flag sanitizer drops paths and parameter values
+  assert.deepEqual(
+    sanitizeBootFlags([
+      'D:\\Program Files\\WatchPulse\\WatchPulse.exe',
+      '--tray-boot',
+      '--user-data-dir=C:\\secret',
+      'https://chaturbate.com/secret',
+    ]),
+    ['--tray-boot', '--user-data-dir=...']
+  );
+
+  const sampleEntries = [
+    { ts: '2026-12-20T03:00:00.000Z', ms: 1, level: 'ERROR' as const, source: 'dvr', event: 'err' },
+    { ts: '2026-12-20T03:01:00.000Z', ms: 2, level: 'WARN' as const, source: 'feed', event: 'warn' },
+    { ts: '2026-12-20T03:02:00.000Z', ms: 3, level: 'INFO' as const, source: 'app', event: 'ok' },
+  ];
+  assert.deepEqual(countDiagnosticLevels(sampleEntries), {
+    ERROR: 1,
+    WARN: 1,
+    INFO: 1,
+    DEBUG: 0,
+  });
+  const doc = formatDiagnosticExportDocument({ appVersion: '4.1.9' }, sampleEntries);
+  assert.ok(doc.includes('Included Entries (last 2h): 3 (ERROR=1, WARN=1, INFO=1, DEBUG=0)'));
+});
+
+test('v5.0.2: formatAddedOnLabel and buildModelPlaylistRankMap hierarchy + rank ordering', () => {
+  const nowMs = new Date(2026, 11, 20, 18, 0, 0).getTime(); // Dec 20, 2026 local
+  const dec20 = new Date(2026, 11, 20, 9, 15, 0).toISOString();
+  const dec14 = new Date(2026, 11, 14, 14, 30, 0).toISOString();
+  const nov28 = new Date(2026, 10, 28, 22, 10, 0).toISOString();
+  const dec06 = new Date(2026, 11, 6, 12, 0, 0).toISOString();
+
+  assert.equal(formatAddedOnLabel(dec20, nowMs), 'Added on 20/12/2026 (today)');
+  assert.equal(formatAddedOnLabel(dec14, nowMs), 'Added on 14/12/2026 (6d ago)');
+  assert.equal(formatAddedOnLabel(nov28, nowMs), 'Added on 28/11/2026 (3w 1d ago)');
+  assert.equal(formatAddedOnLabel(dec06, nowMs), 'Added on 06/12/2026 (2w ago)');
+  assert.equal(formatAddedOnLabel(undefined, nowMs), 'Added date unknown');
+
+  const tiers = [
+    { id: 't1', name: 'Priority 1', color: '#10b981', order: 0, reviewCadenceDays: 14 },
+    { id: 't2', name: 'Priority 2', color: '#0ea5e9', order: 1, reviewCadenceDays: 21 },
+  ];
+  const makeModel = (id: string, username: string, tierId: string, strikeScore: number) => ({
+    id,
+    username,
+    displayName: username,
+    profileUrl: `https://chaturbate.com/${username}/`,
+    tierId,
+    tags: [],
+    cbexplorerAdded: true,
+    notes: '',
+    customLinks: [],
+    strikeScore,
+    strikeLogs: [],
+    presenceHours: {},
+    createdAt: dec14,
+    updatedAt: dec20,
+    lastReviewedAt: dec20,
+  });
+
+  const models = [
+    makeModel('inbox_hi', 'zoe_inbox', 'inbox', 4),
+    makeModel('p2_low', 'beta_p2', 't2', 0),
+    makeModel('p1_low', 'alpha_p1', 't1', 0),
+    makeModel('p1_top', 'zeta_p1', 't1', 3),
+    makeModel('p2_top', 'amy_p2', 't2', 2),
+  ];
+
+  const rankMap = buildModelPlaylistRankMap(models, tiers);
+  const sortedIds = [...models]
+    .sort((a, b) => {
+      const ra = rankMap.get(a.id)!;
+      const rb = rankMap.get(b.id)!;
+      return ra.tierOrder - rb.tierOrder || ra.tierRank - rb.tierRank;
+    })
+    .map((m) => m.id);
+
+  assert.deepEqual(sortedIds, ['p1_top', 'p1_low', 'p2_top', 'p2_low', 'inbox_hi']);
+  assert.equal(rankMap.get('p1_top')?.tierRank, 1);
+  assert.equal(rankMap.get('p1_low')?.tierRank, 2);
+  assert.equal(rankMap.get('inbox_hi')?.tierOrder, Number.MAX_SAFE_INTEGER);
+});
+
+test('v5.0.3: backgroundPreset sanitization, mixed multi-model CSV parsing, and bulk verification classifier', () => {
+  const defaults = createDefaultAppData();
+  // Legacy preset names map seamlessly to v5.0.9 distinct palette-driven background designs
+  const sanitizedAurora = sanitizeClientSettings(
+    { backgroundPreset: 'aurora' as any },
+    defaults.settings
+  );
+  assert.equal(sanitizedAurora.backgroundPreset, 'silk_dunes');
+
+  const sanitizedInvalidBg = sanitizeClientSettings(
+    { backgroundPreset: 'invalid_bg' as any },
+    defaults.settings
+  );
+  assert.equal(sanitizedInvalidBg.backgroundPreset, 'nebula_blooms');
+
+  const serverData = sanitizeAppData({
+    settings: { backgroundPreset: 'ember' },
+  });
+  assert.equal(serverData.settings.backgroundPreset, 'prism_curtains');
+
+  // Comma-separated mix of plain handles, trailing comma, @handle, and multiple URLs
+  const mixed = parseImportInput(
+    'username1, @username2, https://chaturbate.com/username3/, https://cbhours.com/user/username4.html,',
+    []
+  );
+  assert.deepEqual(
+    mixed.candidates.map((c) => c.username),
+    ['username1', 'username2', 'username3', 'username4']
+  );
+
+  // Two-column Display Name + URL stays a single entry
+  const paired = parseImportInput(
+    'Seduza Hyun, https://chaturbate.com/seduza_hyun/',
+    []
+  );
+  assert.equal(paired.candidates.length, 1);
+  assert.equal(paired.candidates[0].username, 'seduza_hyun');
+  assert.equal(paired.candidates[0].displayName, 'Seduza Hyun');
+
+  // Whitespace-separated URLs/@handles on one line split cleanly
+  const spaceUrls = parseImportInput('@alice_cam @bob_cam https://chaturbate.com/claire_cam/', []);
+  assert.deepEqual(
+    spaceUrls.candidates.map((c) => c.username),
+    ['alice_cam', 'bob_cam', 'claire_cam']
+  );
+
+  // Chaturbate verification classifier
+  assert.equal(normalizeVerifyUsername(' @Seduza_Hyun '), 'seduza_hyun');
+  assert.equal(
+    classifyChaturbateVerifyResponse('seduza_hyun', 200, {
+      room_status: 'public',
+      hls_source: 'https://edge.live/playlist.m3u8',
+      num_viewers: 450,
+    }).status,
+    'verified_live'
+  );
+  assert.equal(
+    classifyChaturbateVerifyResponse('seduza_hyun', 200, {
+      room_status: 'offline',
+    }).status,
+    'verified_offline'
+  );
+  assert.equal(
+    classifyChaturbateVerifyResponse('missing_model_404', 404).status,
+    'not_found'
+  );
+  assert.equal(
+    classifyChaturbateVerifyResponse('rate_limited', 429).status,
+    'unverified'
+  );
+});
+
+test('v5.0.4: portable GitHub release asset selection and strike reason history retention', () => {
+  const releaseAssets = [
+    {
+      name: 'WatchPulse-5.0.4-Setup.exe',
+      browser_download_url:
+        'https://github.com/PsychoBear10/WatchPulse/releases/download/v5.0.4/WatchPulse-5.0.4-Setup.exe',
+    },
+    {
+      name: 'WatchPulse-5.0.4-Portable.exe',
+      browser_download_url:
+        'https://github.com/PsychoBear10/WatchPulse/releases/download/v5.0.4/WatchPulse-5.0.4-Portable.exe',
+    },
+    {
+      name: 'Untrusted-Mirror-Portable.exe',
+      browser_download_url: 'https://evil.example.com/WatchPulse-5.0.4-Portable.exe',
+    },
+  ];
+  const portableChoice = selectReleaseDownloadAssets(releaseAssets, 'portable');
+  assert.equal(
+    portableChoice.downloadUrl,
+    'https://github.com/PsychoBear10/WatchPulse/releases/download/v5.0.4/WatchPulse-5.0.4-Portable.exe'
+  );
+  assert.equal(
+    portableChoice.setupDownloadUrl,
+    'https://github.com/PsychoBear10/WatchPulse/releases/download/v5.0.4/WatchPulse-5.0.4-Setup.exe'
+  );
+
+  const installedChoice = selectReleaseDownloadAssets(releaseAssets, 'installed');
+  assert.equal(
+    installedChoice.downloadUrl,
+    'https://github.com/PsychoBear10/WatchPulse/releases/download/v5.0.4/WatchPulse-5.0.4-Setup.exe'
+  );
+  assert.equal(
+    installedChoice.portableDownloadUrl,
+    'https://github.com/PsychoBear10/WatchPulse/releases/download/v5.0.4/WatchPulse-5.0.4-Portable.exe'
+  );
+
+  // Untrusted host portable asset is rejected safely
+  const filteredChoice = selectReleaseDownloadAssets(
+    [releaseAssets[2]],
+    'portable'
+  );
+  assert.equal(filteredChoice.portableDownloadUrl, undefined);
+  assert.equal(filteredChoice.downloadUrl, undefined);
+});
+
+test('v5.0.5: version badge formatting and playlist hierarchy swap resequencing', () => {
+  assert.equal(formatWatchPulseVersionBadge('5.0.5'), 'v5.05');
+  assert.equal(formatWatchPulseVersionBadge('v5.0.5'), 'v5.05');
+
+  const tiers: TierDefinition[] = [
+    { id: 't1', name: 'Priority 1', color: '#10B981', hotkey: '', description: '', order: 0 },
+    { id: 't2', name: 'Priority 2', color: '#06B6D4', hotkey: '', description: '', order: 1 },
+    { id: 't3', name: 'Priority 3', color: '#F59E0B', hotkey: '', description: '', order: 2 },
+  ];
+  const swapped = resequenceTierOrders([tiers[2], tiers[0], tiers[1]]);
+  assert.deepEqual(
+    swapped.map((t) => ({ id: t.id, order: t.order })),
+    [
+      { id: 't3', order: 0 },
+      { id: 't1', order: 1 },
+      { id: 't2', order: 2 },
+    ]
+  );
+});
+
+test('v5.0.6: unified player time formatting and volume clamping', () => {
+  assert.equal(formatPlayerTime(-4), '0:00');
+  assert.equal(formatPlayerTime(65), '1:05');
+  assert.equal(formatPlayerTime(3661), '1:01:01');
+
+  assert.equal(setPersistentPlayerVolume(1.4), 1);
+  assert.equal(setPersistentPlayerVolume(-0.2), 0);
+  assert.equal(setPersistentPlayerVolume(0.65), 0.65);
+});
+
+test('v5.0.7: color-coded timeline chapters preserve user colors, defaults & start/end ranges', async () => {
+  assert.equal(sanitizeChapterColor('#ec4899'), '#EC4899');
+  assert.equal(sanitizeChapterColor('#0af'), '#00AAFF');
+  assert.equal(sanitizeChapterColor('rgb(255,0,0)'), undefined);
+
+  assert.equal(
+    getChapterDisplayColor({ kind: 'viewer_spike' }),
+    DEFAULT_VIEWER_SPIKE_COLOR
+  );
+  assert.equal(
+    getChapterDisplayColor({ kind: 'manual' }),
+    DEFAULT_USER_CHAPTER_COLOR
+  );
+  assert.equal(
+    getChapterDisplayColor({ kind: 'manual', color: '#06b6d4' }),
+    '#06B6D4'
+  );
+  assert.equal(hexToRgba('#EC4899', 0.36), 'rgba(236, 72, 153, 0.36)');
+
+  const cleaned = sanitizeVodChaptersList([
+    { id: 'c1', offsetSec: 12, endSec: 54, label: 'Dance', color: '#06b6d4', kind: 'manual' },
+    { id: 'c2', offsetSec: 8, label: 'Viewer spike', kind: 'viewer_spike' },
+  ]);
+  assert.equal(cleaned.length, 2);
+  assert.equal(cleaned[0].kind, 'viewer_spike');
+  assert.equal(getChapterDisplayColor(cleaned[0]), '#FBBF24');
+  assert.equal(cleaned[1].color, '#06B6D4');
+  assert.equal(cleaned[1].endSec, 54);
+
+  // Sidecar recording persistence round-trip with custom hex color and Start->End range
+  const tmpVault = await fs.mkdtemp(path.join(os.tmpdir(), 'wp-chap-color-'));
+  try {
+    const recDir = path.join(tmpVault, 'alice', 'recordings');
+    await fs.mkdir(recDir, { recursive: true });
+    const recPath = path.join(recDir, 'rec.mp4');
+    await fs.writeFile(recPath, Buffer.from('mock-mp4'));
+
+    const added = await addManualMarkerToRecording(
+      recPath,
+      tmpVault,
+      15.5,
+      'Custom Range',
+      'Testing color badge',
+      78.2,
+      '#10B981'
+    );
+    assert.ok(added);
+    assert.equal(added.color, '#10B981');
+    assert.equal(added.endSec, 78.2);
+
+    const updated = await updateMarkerInRecording(
+      recPath,
+      tmpVault,
+      added.id,
+      'Updated Range',
+      'Pink custom',
+      20,
+      90,
+      '#EC4899'
+    );
+    assert.ok(updated);
+    assert.equal(updated.color, '#EC4899');
+    assert.equal(updated.endSec, 90);
+
+    const diskMeta = await readSidecarMeta<{ markers?: Array<{ color?: string; endSec?: number }> }>(
+      recPath
+    );
+    const diskMarkers = diskMeta?.markers ?? [];
+    assert.equal(diskMarkers.length, 1);
+    assert.equal(diskMarkers[0].color, '#EC4899');
+    assert.equal(diskMarkers[0].endSec, 90);
+  } finally {
+    await fs.rm(tmpVault, { recursive: true, force: true });
+  }
+});
+
+test('v5.0.7: automated Stability & Optimization health score audit (>= 90/100)', () => {
+  const report = runStabilityAndOptimizationAudit(process.cwd());
+  console.log(
+    `[WatchPulse Health] Stability: ${report.stabilityScore}/100 · Optimization: ${report.optimizationScore}/100 · Overall: ${report.overallScore}/100 (${report.pipelineDurationMs}ms for 1000 models)`
+  );
+  assert.ok(
+    report.stabilityScore >= 90,
+    `Expected Stability Score >= 90, got ${report.stabilityScore}: ${JSON.stringify(report.breakdown)}`
+  );
+  assert.ok(
+    report.optimizationScore >= 90,
+    `Expected Optimization Score >= 90, got ${report.optimizationScore}: ${JSON.stringify(report.breakdown)}`
+  );
+});
+
+test('v5.0.9: 4 distinct palette-driven backgrounds with neighbor tokens, corrupt chapter recovery, crash-loop breaker & write concurrency', async () => {
+  assert.equal(THEME_PALETTE_DEFINITIONS.length, 5);
+  assert.equal(BACKGROUND_DESIGNS.length, 4);
+  assert.deepEqual(
+    BACKGROUND_DESIGNS.map((bg) => bg.id),
+    ['nebula_blooms', 'silk_dunes', 'prism_curtains', 'celestial_orbit']
+  );
+
+  const expectedAnchors: Record<string, { dark: string; light: string }> = {
+    smoky_lavender: { dark: '#292531', light: '#AAA2B3' },
+    warm_mocha: { dark: '#382A28', light: '#C1A094' },
+    forest_olive: { dark: '#344B3A', light: '#D6C99A' },
+    midnight_slate: { dark: '#1E263B', light: '#98A9C4' },
+    burgundy_rose: { dark: '#421B29', light: '#D28B96' },
+  };
+
+  for (const pal of THEME_PALETTE_DEFINITIONS) {
+    assert.equal(pal.stops.length, 6);
+    assert.equal(pal.darkMain, expectedAnchors[pal.id].dark);
+    assert.equal(pal.lightMain, expectedAnchors[pal.id].light);
+    assert.ok(pal.neighbors.jewel.startsWith('#'));
+    assert.ok(pal.neighbors.warm.startsWith('#'));
+    assert.ok(pal.neighbors.cool.startsWith('#'));
+    assert.ok(pal.neighbors.spark.startsWith('#'));
+    assert.equal(sanitizeThemePalette(pal.id), pal.id);
+    const seenPreviews = new Set<string>();
+    for (const bg of BACKGROUND_DESIGNS) {
+      const darkPreview = buildBackgroundDesignPreview(bg.id, pal, 'dark');
+      const lightPreview = buildBackgroundDesignPreview(bg.id, pal, 'light');
+      assert.ok(darkPreview.length > 20);
+      assert.ok(lightPreview.length > 20);
+      seenPreviews.add(darkPreview);
+    }
+    assert.equal(seenPreviews.size, 4, `Expected 4 distinct previews for ${pal.id}`);
+  }
+
+  assert.equal(sanitizeThemePalette('unknown_palette'), 'smoky_lavender');
+  assert.equal(sanitizeBackgroundPreset('orbital_halos'), 'celestial_orbit');
+  assert.equal(sanitizeBackgroundPreset('celestial_orbit'), 'celestial_orbit');
+
+  const clientSettings = sanitizeClientSettings({
+    themeMode: 'grey' as any,
+    themePalette: 'burgundy_rose',
+    backgroundPreset: 'silk_dunes',
+  });
+  assert.equal(clientSettings.themeMode, 'dark');
+  assert.equal(clientSettings.themePalette, 'burgundy_rose');
+  assert.equal(clientSettings.backgroundPreset, 'silk_dunes');
+
+  const serverData = sanitizeAppData({
+    settings: {
+      themeMode: 'light',
+      themePalette: 'forest_olive',
+      backgroundPreset: 'prism_curtains',
+    },
+  });
+  assert.equal(serverData.settings.themeMode, 'light');
+  assert.equal(serverData.settings.themePalette, 'forest_olive');
+  assert.equal(serverData.settings.backgroundPreset, 'prism_curtains');
+
+  // Corrupt JSON string does not throw
+  assert.deepEqual(parseChapterDatafileJson('{malformed'), { markers: [] });
+
+  // CrashLoopTracker window & reset
+  const tracker = new CrashLoopTracker(3, 30_000);
+  assert.equal(tracker.recordCrash('main', 1_000).circuitTripped, false);
+  assert.equal(tracker.recordCrash('main', 10_000).circuitTripped, false);
+  assert.equal(tracker.recordCrash('main', 20_000).circuitTripped, true);
+  tracker.reset('main');
+  assert.equal(tracker.recordCrash('main', 21_000).circuitTripped, false);
+
+  // Concurrent JsonStorageService.save() & vaultMarkerHelpers RMW safety
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wp-v509-stress-'));
+  try {
+    const storagePath = path.join(tmpDir, 'store.json');
+    const storage = new JsonStorageService(storagePath);
+    const seed = createDefaultAppData();
+    await storage.save(seed);
+    await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        storage.save({
+          ...seed,
+          settings: { ...seed.settings, staleOfflineDays: 14 + idx },
+        })
+      )
+    );
+    const reloaded = await storage.load();
+    assert.ok(reloaded.settings.staleOfflineDays >= 14);
+
+    const vaultRoot = path.join(tmpDir, 'vault');
+    const recPath = path.join(vaultRoot, 'stress_model', 'clip.mp4');
+    await fs.mkdir(path.dirname(recPath), { recursive: true });
+    await fs.writeFile(recPath, Buffer.from('mp4'));
+    await Promise.all(
+      Array.from({ length: 10 }, (_, idx) =>
+        addManualMarkerToRecording(recPath, vaultRoot, idx * 5, `M${idx}`)
+      )
+    );
+    const meta = await readSidecarMeta<{ markers?: unknown[] }>(recPath);
+    assert.equal(meta?.markers?.length, 10);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v5.0.9b: pre-release semver (a/b/c), multi-tier spike bookmarks, chapter color separation, telemetry wave & playlist rating KPIs', () => {
+  // 1. Pre-release nomenclature ordering: c (3rd last) < b (2nd last) < a (last before public) < final
+  assert.equal(formatWatchPulseVersionBadge('5.0.9-b'), 'v5.09b');
+  assert.equal(formatWatchPulseVersionBadge('v5.0.9b'), 'v5.09b');
+  assert.equal(compareVersions('5.0.9-b', '5.0.9-c'), 1);
+  assert.equal(compareVersions('5.0.9-a', '5.0.9-b'), 1);
+  assert.equal(compareVersions('5.0.9', '5.0.9-a'), 1);
+  assert.equal(compareVersions('5.1.0', '5.0.9-b'), 1);
+
+  // 2. Chapter color separation: user preset strip must exclude all 5 spike bookmark colors
+  const spikeHexes = new Set(Object.values(SPIKE_COLOR_MAP));
+  for (const preset of CHAPTER_COLOR_PRESETS) {
+    assert.equal(
+      spikeHexes.has(preset.hex),
+      false,
+      `User preset ${preset.label} (${preset.hex}) collided with spike color`
+    );
+  }
+  assert.equal(getChapterDisplayColor({ kind: 'manual' }), DEFAULT_USER_CHAPTER_COLOR);
+  assert.equal(getChapterDisplayColor({ kind: 'spike_surge' }), SPIKE_COLOR_MAP.spike_surge);
+  assert.equal(getChapterDisplayColor({ kind: 'spike_breakout' }), SPIKE_COLOR_MAP.spike_breakout);
+  assert.equal(getChapterDisplayColor({ kind: 'spike_viral' }), SPIKE_COLOR_MAP.spike_viral);
+  assert.equal(getChapterDisplayColor({ kind: 'spike_peak' }), SPIKE_COLOR_MAP.spike_peak);
+  assert.equal(getChapterDisplayColor({ kind: 'spike_drop' }), SPIKE_COLOR_MAP.spike_drop);
+
+  // Sanitization preserves all 5 spike kinds
+  const roundTripped = sanitizeVodChaptersList([
+    { id: '1', offsetSec: 20, label: 'Surge', kind: 'spike_surge' },
+    { id: '2', offsetSec: 40, label: 'Dropoff', kind: 'spike_drop', spikeDelta: -90, spikePct: -42 },
+  ]);
+  assert.equal(roundTripped[0].kind, 'spike_surge');
+  assert.equal(roundTripped[1].kind, 'spike_drop');
+  assert.equal(roundTripped[1].spikeDelta, -90);
+  assert.equal(isSpikeMarkerKind('spike_drop'), true);
+
+  // 3. Multi-tier spike detector captures eased small-room surge, breakout, viral, peak & fast dropoff
+  const markers: any[] = [];
+  const timeline: Array<{ offsetSec: number; viewers: number }> = [{ offsetSec: 0, viewers: 50 }];
+  const tracker = createInitialSpikeTracker(50);
+  let peak = 50;
+
+  // Small-room surge (+18 viewers, +36%) at 65s
+  peak = evaluateViewerSpikeSample({
+    state: tracker,
+    markers,
+    timeline,
+    offsetSec: 65,
+    viewers: 68,
+    previousPeak: peak,
+  }).nextPeak;
+  assert.ok(markers.some((m) => m.kind === 'spike_surge'));
+
+  // Breakout (+55 viewers) at 140s
+  peak = evaluateViewerSpikeSample({
+    state: tracker,
+    markers,
+    timeline,
+    offsetSec: 140,
+    viewers: 120,
+    previousPeak: peak,
+  }).nextPeak;
+  assert.ok(markers.some((m) => m.kind === 'spike_breakout'));
+
+  // Mega viral (+160 viewers, >2x) + Session Peak at 270s
+  peak = evaluateViewerSpikeSample({
+    state: tracker,
+    markers,
+    timeline,
+    offsetSec: 270,
+    viewers: 280,
+    previousPeak: peak,
+  }).nextPeak;
+  assert.ok(markers.some((m) => m.kind === 'spike_viral'));
+  assert.ok(markers.some((m) => m.kind === 'spike_peak' && m.viewers === 280));
+
+  // Fast Dropoff (280 -> 140 = -50%, -140 viewers) at 310s
+  evaluateViewerSpikeSample({
+    state: tracker,
+    markers,
+    timeline,
+    offsetSec: 310,
+    viewers: 140,
+    previousPeak: peak,
+  });
+  assert.ok(markers.some((m) => m.kind === 'spike_drop'));
+
+  // 4. Live + DVR model viewer telemetry persistence, timeline fallback & Playlist Rank integration
+  const nowMs = Date.now();
+  const baseDefaults = createDefaultAppData();
+  const tier = baseDefaults.tiers[0];
+  let modelA: ModelRecord = {
+    ...baseDefaults.models[0],
+    id: 'm_viewer_hi',
+    username: 'high_audience',
+    tierId: tier.id,
+    presenceHours: {},
+  };
+  let modelB: ModelRecord = {
+    ...baseDefaults.models[0],
+    id: 'm_viewer_lo',
+    username: 'low_audience',
+    tierId: tier.id,
+    presenceHours: {},
+  };
+
+  // Same hours (30d), different viewer trajectory
+  const d1 = new Date(nowMs - 14 * 86_400_000);
+  const d2 = new Date(nowMs - 2 * 86_400_000);
+  const k1 = `${d1.getFullYear()}-${String(d1.getMonth() + 1).padStart(2, '0')}-${String(d1.getDate()).padStart(2, '0')}T21`;
+  const k2 = `${d2.getFullYear()}-${String(d2.getMonth() + 1).padStart(2, '0')}-${String(d2.getDate()).padStart(2, '0')}T21`;
+  modelA.presenceHours = { [k1]: 60, [k2]: 60 };
+  modelB.presenceHours = { [k1]: 60, [k2]: 60 };
+
+  modelA = applyLiveViewerSampleToModel(modelA, 220, d1);
+  modelA = applyLiveViewerSampleToModel(modelA, 640, d2, 4);
+  modelA = applyDvrSessionTelemetryToModel(modelA, { viewerPeak: 920, markers });
+  modelB = applyLiveViewerSampleToModel(modelB, 35, d1);
+  modelB = applyLiveViewerSampleToModel(modelB, 30, d2);
+
+  const sanitizedServer = sanitizeAppData({ tiers: baseDefaults.tiers, models: [modelA, modelB] });
+  const persistedA = sanitizedServer.models.find((m) => m.id === 'm_viewer_hi')!;
+  assert.equal(persistedA.peakViewersAllTime, 920);
+  assert.ok((persistedA.recentSpikeCount30d ?? 0) >= 4);
+
+  const sanitizedClient = sanitizeClientAppData({ tiers: baseDefaults.tiers, models: [modelA, modelB] });
+  assert.equal(sanitizedClient.models[0].peakViewersAllTime, 920);
+
+  const viewerAnalytics = computeModelViewerAnalytics(persistedA, 2, nowMs);
+  assert.equal(viewerAnalytics.viewerMomentumTone, 'surge');
+  assert.equal(viewerAnalytics.peakViewersAllTime, 920);
+
+  const fallbackCurve = buildTimelineFromHourlyViewers(
+    persistedA.hourlyViewers,
+    d1.toISOString(),
+    13 * 86_400,
+    920
+  );
+  assert.ok(fallbackCurve.length >= 2);
+
+  const rankMap = buildModelPlaylistRankMap([modelB, persistedA], baseDefaults.tiers);
+  assert.equal(rankMap.get('m_viewer_hi')?.tierRank, 1);
+  assert.equal(rankMap.get('m_viewer_lo')?.tierRank, 2);
+});
+
+test('v5.0.9a: plateau-safe 3h/day ranking fairness, newcomer early velocity, global ranking & exact climb/drop deltas', () => {
+  assert.equal(formatWatchPulseVersionBadge('5.0.9-a'), 'v5.09a');
+  assert.equal(formatWatchPulseVersionBadge('5.1.1'), 'v5.1.1');
+  assert.equal(compareVersions('5.0.9-a', '5.0.9-b'), 1);
+  assert.equal(compareVersions('5.1.0', '5.0.9-a'), 1);
+  assert.equal(compareVersions('5.1.1', '5.0.9-a'), 1);
+
+  const nowMs = new Date(2026, 11, 25, 20, 0, 0).getTime();
+  const makeBucketKey = (daysAgo: number, hour: number) => {
+    const dt = new Date(nowMs - daysAgo * 86_400_000);
+    dt.setHours(hour, 0, 0, 0);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(
+      dt.getDate()
+    ).padStart(2, '0')}T${String(hour).padStart(2, '0')}`;
+  };
+
+  const defaults = createDefaultAppData();
+  const tier1 = defaults.tiers[0];
+  const tier2 = defaults.tiers[1] || defaults.tiers[0];
+
+  // Helper to populate consistent 2h/night schedule across 25 days (50h)
+  const buildConsistentPresence = (days: number, hoursPerDay: number, startHour: number) => {
+    const ph: Record<string, number> = {};
+    for (let d = 1; d <= days; d += 1) {
+      for (let h = 0; h < hoursPerDay; h += 1) {
+        ph[makeBucketKey(d, (startHour + h) % 24)] = 60;
+      }
+    }
+    return ph;
+  };
+
+  // 1. Established 3,000-viewer star holding plateau steady (+2 strikes, 75h, 25d)
+  const titan: ModelRecord = {
+    ...defaults.models[0],
+    id: 'm_titan',
+    username: 'mega_titan',
+    tierId: tier1.id,
+    strikeScore: 2,
+    createdAt: new Date(nowMs - 45 * 86_400_000).toISOString(),
+    presenceHours: buildConsistentPresence(25, 3, 21),
+    hourlyViewers: {
+      [makeBucketKey(20, 21)]: { avg: 2950, peak: 3400, samples: 10 },
+      [makeBucketKey(3, 21)]: { avg: 3020, peak: 3550, samples: 10 },
+    },
+    recentSpikeCount30d: 12,
+  };
+
+  // 2. Fixed-window 2h/night star (50h total, consistent slot 22:00, +2 strikes, 420 viewers)
+  const sniper: ModelRecord = {
+    ...defaults.models[0],
+    id: 'm_sniper',
+    username: 'sniper_star',
+    tierId: tier1.id,
+    strikeScore: 2,
+    createdAt: new Date(nowMs - 45 * 86_400_000).toISOString(),
+    presenceHours: buildConsistentPresence(25, 2, 22),
+    hourlyViewers: {
+      [makeBucketKey(18, 22)]: { avg: 410, peak: 500, samples: 8 },
+      [makeBucketKey(2, 22)]: { avg: 430, peak: 540, samples: 8 },
+    },
+    recentSpikeCount30d: 18,
+  };
+
+  // 3. Rising Newcomer (added 6d ago, 2.5h/day, week-1 growth 45 -> 95 viewers, +1 strike)
+  const rookiePh: Record<string, number> = {};
+  for (let d = 0; d < 6; d += 1) {
+    rookiePh[makeBucketKey(d, 20)] = 60;
+    rookiePh[makeBucketKey(d, 21)] = 60;
+    rookiePh[makeBucketKey(d, 22)] = 30;
+  }
+  const newcomer: ModelRecord = {
+    ...defaults.models[0],
+    id: 'm_rookie',
+    username: 'rising_rookie',
+    tierId: tier2.id,
+    strikeScore: 1,
+    createdAt: new Date(nowMs - 5 * 86_400_000).toISOString(),
+    presenceHours: rookiePh,
+    hourlyViewers: {
+      [makeBucketKey(5, 20)]: { avg: 45, peak: 52, samples: 4 },
+      [makeBucketKey(4, 20)]: { avg: 50, peak: 58, samples: 4 },
+      [makeBucketKey(1, 20)]: { avg: 88, peak: 105, samples: 4 },
+      [makeBucketKey(0, 20)]: { avg: 96, peak: 118, samples: 4 },
+    },
+    recentSpikeCount30d: 6,
+  };
+
+  // 4. Stagnant 200h erratic marathoner (0 strikes, scattered hours, flat 180 viewers, 1 spike)
+  const marathonPh: Record<string, number> = {};
+  for (let d = 1; d <= 25; d += 1) {
+    const startH = (d * 5) % 24;
+    for (let h = 0; h < 8; h += 1) {
+      marathonPh[makeBucketKey(d, (startH + h) % 24)] = 60;
+    }
+  }
+  const marathoner: ModelRecord = {
+    ...defaults.models[0],
+    id: 'm_marathon',
+    username: 'afk_marathon',
+    tierId: tier1.id,
+    strikeScore: 0,
+    createdAt: new Date(nowMs - 45 * 86_400_000).toISOString(),
+    presenceHours: marathonPh,
+    hourlyViewers: {
+      [makeBucketKey(20, 12)]: { avg: 185, peak: 210, samples: 8 },
+      [makeBucketKey(2, 12)]: { avg: 180, peak: 205, samples: 8 },
+    },
+    recentSpikeCount30d: 1,
+  };
+
+  const all = [marathoner, newcomer, sniper, titan];
+  const globalMap = buildGlobalModelRankMap(all, nowMs);
+
+  // Verify Ceiling/Plateau Trap avoided: 3,000-viewer steady Titan outranks tiny rising newcomer
+  assert.ok(globalMap.get('m_titan')!.globalRank < globalMap.get('m_rookie')!.globalRank);
+  // Verify 3h/day cap + consistency + spikes/hr beats stagnant 200h marathoner
+  assert.ok(globalMap.get('m_sniper')!.globalRank < globalMap.get('m_marathon')!.globalRank);
+  // Verify Newcomer gets real early week-1 velocity & pace credit
+  assert.ok(globalMap.get('m_rookie')!.viewerMomentumPct > 40);
+  assert.equal(globalMap.get('m_titan')!.globalRank, 1);
+
+  // Verify rolling Global Rank delta computation (▲ climb & ▼ drop)
+  const firstStep = reconcileGlobalRankBaseline(
+    null,
+    { m_titan: 1, m_sniper: 2, m_rookie: 4, m_marathon: 3 },
+    1_000
+  );
+  assert.equal(firstStep.deltasById.size, 0);
+
+  // After rank change within same baseline window: rookie climbs #4 -> #2 (+2), sniper drops #2 -> #3 (-1)
+  const movedStep = reconcileGlobalRankBaseline(
+    firstStep.nextState,
+    { m_titan: 1, m_rookie: 2, m_sniper: 3, m_marathon: 4 },
+    2_000,
+    6 * 3_600_000
+  );
+  assert.equal(movedStep.deltasById.get('m_rookie'), 2);
+  assert.equal(movedStep.deltasById.get('m_sniper'), -1);
+  assert.equal(movedStep.deltasById.get('m_marathon'), -1);
+  assert.equal(movedStep.deltasById.has('m_titan'), false);
 });

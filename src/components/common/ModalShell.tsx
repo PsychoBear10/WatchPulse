@@ -1,5 +1,6 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
+import { OriginRect, computeModalOriginDelta } from '../../utils/viewTransition';
 
 const openModalStack: string[] = [];
 
@@ -11,6 +12,7 @@ interface ModalShellProps {
   maxWidthClass?: string;
   heightClass?: string;
   disableEscapeClose?: boolean;
+  originRect?: OriginRect | null;
   children: React.ReactNode;
   footer?: React.ReactNode;
 }
@@ -23,6 +25,7 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   maxWidthClass = 'max-w-3xl',
   heightClass = 'max-h-[88vh]',
   disableEscapeClose = false,
+  originRect,
   children,
   footer,
 }) => {
@@ -32,9 +35,32 @@ export const ModalShell: React.FC<ModalShellProps> = ({
   const backdropMouseDownRef = useRef(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const [shouldRender, setShouldRender] = useState(open);
+  const [isClosing, setIsClosing] = useState(false);
+
+  const originDelta = useMemo(
+    () => (shouldRender ? computeModalOriginDelta(originRect) : null),
+    [originRect, shouldRender]
+  );
+  const hasOriginMorph = Boolean(originDelta);
 
   useEffect(() => {
-    if (!open) return;
+    if (open) {
+      setShouldRender(true);
+      setIsClosing(false);
+      return;
+    }
+    if (!shouldRender) return;
+    setIsClosing(true);
+    const timer = window.setTimeout(() => {
+      setIsClosing(false);
+      setShouldRender(false);
+    }, hasOriginMorph ? 320 : 280);
+    return () => window.clearTimeout(timer);
+  }, [hasOriginMorph, open, shouldRender]);
+
+  useEffect(() => {
+    if (!open || isClosing) return;
     openModalStack.push(modalId);
     const prevActive =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -48,10 +74,10 @@ export const ModalShell: React.FC<ModalShellProps> = ({
         prevActive.focus({ preventScroll: true });
       }
     };
-  }, [modalId, open]);
+  }, [isClosing, modalId, open]);
 
   useEffect(() => {
-    if (!open || disableEscapeClose) return;
+    if (!open || isClosing || disableEscapeClose) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (openModalStack[openModalStack.length - 1] !== modalId) return;
@@ -62,18 +88,22 @@ export const ModalShell: React.FC<ModalShellProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [disableEscapeClose, modalId, open]);
+  }, [disableEscapeClose, isClosing, modalId, open]);
 
-  if (!open) return null;
+  if (!shouldRender) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto py-4 sm:py-6 bg-black/65 backdrop-blur-md transition-all"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto py-4 sm:py-6 bg-black/65 backdrop-blur-md ${
+        isClosing
+          ? 'animate-modal-backdrop-out pointer-events-none'
+          : 'animate-modal-backdrop-in'
+      }`}
       onMouseDown={(e) => {
         backdropMouseDownRef.current = e.target === e.currentTarget;
       }}
       onClick={(e) => {
-        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
+        if (!isClosing && backdropMouseDownRef.current && e.target === e.currentTarget) {
           onClose();
         }
         backdropMouseDownRef.current = false;
@@ -85,7 +115,24 @@ export const ModalShell: React.FC<ModalShellProps> = ({
         aria-modal="true"
         aria-labelledby={titleId}
         tabIndex={-1}
-        className={`w-full ${maxWidthClass} ${heightClass} flex flex-col liquid-glass-card rounded-2xl shadow-elevation overflow-hidden animate-card-enter relative my-auto focus:outline-none`}
+        style={
+          originDelta
+            ? ({
+                '--modal-origin-dx': `${originDelta.dx}px`,
+                '--modal-origin-dy': `${originDelta.dy}px`,
+                contain: 'layout style',
+              } as React.CSSProperties)
+            : ({ contain: 'layout style' } as React.CSSProperties)
+        }
+        className={`w-full ${maxWidthClass} ${heightClass} flex flex-col liquid-glass-card rounded-2xl shadow-elevation overflow-hidden relative my-auto focus:outline-none ${
+          hasOriginMorph
+            ? isClosing
+              ? 'animate-modal-morph-out'
+              : 'animate-modal-morph-in'
+            : isClosing
+              ? 'animate-modal-panel-out'
+              : 'animate-modal-panel-in'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Specular Ambient Header Glow (Luminous Cyan & Royal Azure Glow) */}

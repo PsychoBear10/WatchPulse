@@ -56,6 +56,7 @@ import {
   VaultOverviewData,
   VaultRecordingItem,
   VaultSnapshotItem,
+  ViewerTimelinePoint,
 } from '../../types/models';
 import { getAvatarGradient, getInitials, resolveMediaSrc } from '../../utils/media';
 import { formatRelativeAge } from '../../utils/review';
@@ -66,11 +67,19 @@ import {
   normalizeExternalUrl,
 } from '../../utils/sanitizer';
 import {
+  CHAPTER_COLOR_PRESETS,
+  DEFAULT_USER_CHAPTER_COLOR,
+  SPIKE_CATEGORY_META,
   buildChapterDatafilePayload,
+  getChapterDisplayColor,
+  hexToRgba,
+  isSpikeMarkerKind,
   parseChapterDatafileJson,
   sanitizeVodChaptersList,
 } from '../../utils/vodChapters';
+import { buildTimelineFromHourlyViewers } from '../../utils/viewerTelemetry';
 import { evaluateVaultStorageHealth } from '../../utils/vaultStorageHealth';
+import { runViewTransition } from '../../utils/viewTransition';
 import { useChunkedRenderLimit, usePersistedState } from '../../utils/viewState';
 import {
   StoryboardHoverOverlay,
@@ -78,6 +87,16 @@ import {
   useStoryboardStripProbe,
 } from '../common/StoryboardHoverPreview';
 import { ModelAvatar } from '../common/ModelAvatar';
+import { SlidingPillTrack } from '../common/SlidingPillTrack';
+import {
+  ViewerTrendWaveOverlay,
+  WatchPulsePlayerHud,
+  getPersistentPlayerVolume,
+  setPersistentPlayerVolume,
+  useContainerFullscreen,
+} from '../common/WatchPulsePlayerHud';
+import { useFlipGrid } from '../../hooks/useFlipGrid';
+import { computeModalOriginDelta, OriginRect } from '../../utils/viewTransition';
 
 interface LocalVaultViewProps {
   initialModelUsername?: string | null;
@@ -100,6 +119,7 @@ type RecListSortBy =
   | 'unbacked';
 type SnapListSortBy = 'pinned_first' | 'newest' | 'oldest';
 type VodListSortBy = 'recent_added' | 'source_type' | 'chapters' | 'alpha';
+type VodSourceFilter = 'all' | 'mega' | 'local' | 'web';
 
 function toEpochMs(iso?: string): number {
   if (!iso) return 0;
@@ -213,6 +233,7 @@ interface ModelVaultBucket {
   tierColor: string;
   heroThumbnail: string;
   thumbnailPinned: boolean;
+  isRecycled: boolean;
   recordingsCount: number;
   clipsCount: number;
   snapshotsCount: number;
@@ -223,6 +244,52 @@ interface ModelVaultBucket {
   recordings: VaultRecordingItem[];
   snapshots: VaultSnapshotItem[];
 }
+
+/** Compact swatch + custom color input for timeline chapters */
+const ChapterColorPicker: React.FC<{
+  value: string;
+  onChange: (hex: string) => void;
+}> = ({ value, onChange }) => {
+  const activeHex = value.toUpperCase();
+  return (
+    <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-black/30 border border-white/10">
+      {CHAPTER_COLOR_PRESETS.map((preset) => {
+        const selected = activeHex === preset.hex;
+        return (
+          <button
+            key={preset.hex}
+            type="button"
+            onClick={() => onChange(preset.hex)}
+            title={`Chapter color: ${preset.label}`}
+            style={{ backgroundColor: preset.hex }}
+            className={`w-3.5 h-3.5 rounded-full transition-transform ${
+              selected
+                ? 'scale-110 ring-2 ring-white ring-offset-1 ring-offset-slate-950'
+                : 'opacity-75 hover:opacity-100 hover:scale-110'
+            }`}
+          />
+        );
+      })}
+      <label
+        title="Custom chapter color"
+        className="relative w-4 h-4 rounded-full overflow-hidden border border-white/25 cursor-pointer flex items-center justify-center shrink-0"
+        style={{ backgroundColor: activeHex }}
+      >
+        <input
+          type="color"
+          value={activeHex}
+          onChange={(e) => onChange(e.target.value.toUpperCase())}
+          aria-label="Custom chapter color"
+          className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+        />
+      </label>
+    </div>
+  );
+};
+
+// Preserves the last fetched Vault index across view switches so returning to Vault
+// renders immediately in true sorted order without a post-fetch reshuffle glitch.
+let cachedVaultOverview: VaultOverviewData | null = null;
 
 /**
  * Smooth dual-handle trim bar with 60fps pointer capture, draggable middle window,
@@ -239,16 +306,20 @@ const UnifiedTrimTimeline: React.FC<{
     endSec?: number;
     label: string;
     description?: string;
+    kind: VaultMarker['kind'];
+    color?: string;
   }>;
   onChangeRange: (nextStart: number, nextEnd: number, scrubToSec?: number) => void;
   onSeekPlayhead: (sec: number) => void;
   onScrubbingChange?: (scrubbing: boolean) => void;
+  viewerTimeline?: ViewerTimelinePoint[];
 }> = ({
   duration,
   startSec,
   endSec,
   currentSec,
   markers,
+  viewerTimeline = [],
   onChangeRange,
   onSeekPlayhead,
   onScrubbingChange,
@@ -363,6 +434,13 @@ const UnifiedTrimTimeline: React.FC<{
       onPointerDown={(e) => handlePointerDown(e, 'track')}
       className="relative h-9 rounded-xl bg-black/55 border border-white/15 select-none cursor-pointer touch-none overflow-visible"
     >
+      {viewerTimeline.length >= 2 && (
+        <ViewerTrendWaveOverlay
+          duration={safeDur}
+          viewerTimeline={viewerTimeline}
+          heightClassName="h-6"
+        />
+      )}
       {/* Subtle 25/50/75 tick guides */}
       {[25, 50, 75].map((pct) => (
         <div
@@ -372,8 +450,9 @@ const UnifiedTrimTimeline: React.FC<{
         />
       ))}
 
-      {/* Chapter Segments / Ticks */}
+      {/* Chapter Segments / Ticks (Viewer spikes Yellow; User chapters Pink/custom hex) */}
       {markers.map((mk) => {
+        const color = getChapterDisplayColor(mk);
         const startRatio = Math.min(99.5, Math.max(0.5, (mk.offsetSec / safeDur) * 100));
         const hasRange = typeof mk.endSec === 'number' && mk.endSec > mk.offsetSec;
         const endRatio = hasRange
@@ -389,18 +468,20 @@ const UnifiedTrimTimeline: React.FC<{
           <div
             key={mk.id}
             title={tip}
-            className="absolute top-0.5 h-2 rounded-sm bg-indigo-500/45 border-t-2 border-indigo-400 pointer-events-none"
+            className="absolute top-0.5 h-2 rounded-sm pointer-events-none"
             style={{
               left: `${startRatio}%`,
               width: `${Math.max(0.8, endRatio - startRatio)}%`,
+              backgroundColor: hexToRgba(color, 0.42),
+              borderTop: `2px solid ${color}`,
             }}
           />
         ) : (
           <div
             key={mk.id}
             title={tip}
-            className="absolute top-1 w-1 h-2 -ml-0.5 rounded-full bg-indigo-400/85 pointer-events-none"
-            style={{ left: `${startRatio}%` }}
+            className="absolute top-1 w-1 h-2 -ml-0.5 rounded-full pointer-events-none"
+            style={{ left: `${startRatio}%`, backgroundColor: color }}
           />
         );
       })}
@@ -461,7 +542,6 @@ const UnifiedTrimTimeline: React.FC<{
 const VideoRecordingCard: React.FC<{
   item: VaultRecordingItem;
   tierColor?: string;
-  compact?: boolean;
   batchMode?: boolean;
   selected?: boolean;
   onToggleSelect?: (item: VaultRecordingItem) => void;
@@ -472,7 +552,6 @@ const VideoRecordingCard: React.FC<{
 }> = ({
   item,
   tierColor,
-  compact = false,
   batchMode = false,
   selected = false,
   onToggleSelect,
@@ -604,7 +683,7 @@ const VideoRecordingCard: React.FC<{
       </div>
 
       {/* Footer Info */}
-      <div className={`${compact ? 'p-2 gap-1.5' : 'p-3 gap-2'} flex flex-col`}>
+      <div className="p-3 gap-2 flex flex-col">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <button
@@ -711,8 +790,8 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     notify,
   } = useAppStore();
 
-  const [vaultData, setVaultData] = useState<VaultOverviewData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [vaultData, setVaultData] = useState<VaultOverviewData | null>(() => cachedVaultOverview);
+  const [loading, setLoading] = useState(() => cachedVaultOverview === null);
   const [hygieneBusy, setHygieneBusy] = useState(false);
 
   // Top-level directory vs dedicated per-model menu
@@ -724,6 +803,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
   const [recSortBy, setRecSortBy] = usePersistedState<RecListSortBy>('vault.recSortBy', 'newest');
   const [snapSortBy, setSnapSortBy] = usePersistedState<SnapListSortBy>('vault.snapSortBy', 'pinned_first');
   const [vodSortBy, setVodSortBy] = usePersistedState<VodListSortBy>('vault.vodSortBy', 'recent_added');
+  const [vodSourceFilter, setVodSourceFilter] = usePersistedState<VodSourceFilter>('vault.vodSourceFilter', 'all');
 
   // Directory filters & Purge Queue view
   const [directoryTab, setDirectoryTab] = usePersistedState<'models' | 'purge_queue'>('vault.directoryTab', 'models');
@@ -737,7 +817,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
   const [searchQuery, setSearchQuery] = usePersistedState('vault.searchQuery', '');
   const [sortBy, setSortBy] = usePersistedState<DirectorySortBy>('vault.sortBy', 'latest');
   const [onlyWithMedia, setOnlyWithMedia] = usePersistedState('vault.onlyWithMedia', false);
-  const [density, setDensity] = usePersistedState<'regular' | 'compact'>('vault.density', 'regular');
+  const [onlyInRecyclingBin, setOnlyInRecyclingBin] = usePersistedState('vault.onlyInRecyclingBin', false);
   const [batchMode, setBatchMode] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [batchBusy, setBatchBusy] = useState(false);
@@ -751,43 +831,174 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
   const [activeExternalVod, setActiveExternalVod] =
     useState<ActiveExternalVodSession | null>(null);
   const [lightboxSnap, setLightboxSnap] = useState<VaultSnapshotItem | null>(null);
+  const [lightboxOrigin, setLightboxOrigin] = useState<OriginRect | null>(null);
+  const [lightboxClosing, setLightboxClosing] = useState(false);
+  const lightboxCloseTimerRef = useRef<number | null>(null);
+  const [vaultShutterNonce, setVaultShutterNonce] = useState(0);
+  const [flashedChapterId, setFlashedChapterId] = useState<string | null>(null);
+  const [recentClipPulse, setRecentClipPulse] = useState(false);
+  const vaultPlayerContainerRef = useRef<HTMLDivElement | null>(null);
+  const vodWebviewContainerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const vodWebviewRef = useRef<
     | (HTMLElement & {
         setAudioMuted?: (muted: boolean) => void;
         capturePage?: () => Promise<{ toDataURL: () => string }>;
+        reload?: () => void;
       })
     | null
   >(null);
   const hlsRef = useRef<Hls | null>(null);
   const [vodWebviewMuted, setVodWebviewMuted] = useState(false);
+  const [vaultVolume, setVaultVolume] = useState<number>(() => getPersistentPlayerVolume());
+  const [vaultMuted, setVaultMuted] = useState(false);
+  const [vaultFitMode, setVaultFitMode] = useState<'contain' | 'cover'>('contain');
+  const [vaultHudVisible, setVaultHudVisible] = useState(false);
+  const vaultHudTimerRef = useRef<number | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [videoDuration, setVideoDuration] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [isVideoPipActive, setIsVideoPipActive] = useState(false);
 
+  const { isFullscreen: isVaultPlayerFs, toggleFullscreen: toggleVaultPlayerFs } =
+    useContainerFullscreen(vaultPlayerContainerRef);
+  const { isFullscreen: isVodWebviewFs, toggleFullscreen: toggleVodWebviewFs } =
+    useContainerFullscreen(vodWebviewContainerRef);
+
+  const bumpVaultHud = useCallback(() => {
+    setVaultHudVisible(true);
+    if (vaultHudTimerRef.current !== null) {
+      window.clearTimeout(vaultHudTimerRef.current);
+    }
+    vaultHudTimerRef.current = window.setTimeout(() => {
+      vaultHudTimerRef.current = null;
+      setVaultHudVisible(false);
+    }, 2400);
+  }, []);
+
+  const hideVaultHud = useCallback(() => {
+    if (vaultHudTimerRef.current !== null) {
+      window.clearTimeout(vaultHudTimerRef.current);
+      vaultHudTimerRef.current = null;
+    }
+    setVaultHudVisible(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (vaultHudTimerRef.current !== null) {
+        window.clearTimeout(vaultHudTimerRef.current);
+      }
+      if (lightboxCloseTimerRef.current !== null) {
+        window.clearTimeout(lightboxCloseTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.volume = vaultVolume;
+    vid.muted = vaultMuted;
+    vid.playbackRate = playbackRate;
+  }, [vaultVolume, vaultMuted, playbackRate, activeVideo?.filePath, activeExternalVod?.streamUrl]);
+
   const hasNativeVideoPlayer =
     Boolean(activeVideo) ||
     (activeExternalVod !== null && activeExternalVod.streamType !== 'webview');
 
-  // Track native Picture-in-Picture state & YouTube-style silent keyboard controls ONLY on embedded video player
+  // Track native/Electron Picture-in-Picture state + register MediaSession scrub handlers
   useEffect(() => {
     const vid = videoRef.current;
     if (!vid || !hasNativeVideoPlayer) {
       setIsVideoPipActive(false);
       return;
     }
+    const activeSrc = activeVideo?.mediaUrl || activeExternalVod?.streamUrl || '';
     const onEnterPip = () => setIsVideoPipActive(true);
     const onLeavePip = () => setIsVideoPipActive(false);
     vid.addEventListener('enterpictureinpicture', onEnterPip);
     vid.addEventListener('leavepictureinpicture', onLeavePip);
-    setIsVideoPipActive(document.pictureInPictureElement === vid);
+
+    let unsubElectronPip: (() => void) | undefined;
+    let wasElectronVideoPipOpen = false;
+    if (desktopBridge.isElectron()) {
+      void desktopBridge.getPipState().then((st) => {
+        const openForThis = Boolean(st.isOpen && st.mode === 'video' && st.videoSrc === activeSrc);
+        wasElectronVideoPipOpen = openForThis;
+        setIsVideoPipActive(openForThis);
+      });
+      unsubElectronPip = desktopBridge.onPipStateChanged((st) => {
+        const openForThis = Boolean(st.isOpen && st.mode === 'video' && st.videoSrc === activeSrc);
+        setIsVideoPipActive(openForThis);
+        if (
+          wasElectronVideoPipOpen &&
+          !st.isOpen &&
+          st.mode === 'video' &&
+          st.videoSrc === activeSrc &&
+          typeof st.lastVideoTimeSec === 'number' &&
+          Number.isFinite(st.lastVideoTimeSec) &&
+          st.lastVideoTimeSec >= 0 &&
+          videoRef.current
+        ) {
+          const maxDur = Number.isFinite(videoRef.current.duration)
+            ? videoRef.current.duration
+            : st.lastVideoTimeSec;
+          videoRef.current.currentTime = Math.min(maxDur, st.lastVideoTimeSec);
+        }
+        wasElectronVideoPipOpen = openForThis;
+      });
+    } else {
+      setIsVideoPipActive(document.pictureInPictureElement === vid);
+    }
+
+    // Register MediaSession seek/skip action handlers for native PiP scrub controls
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && navigator.mediaSession) {
+      try {
+        navigator.mediaSession.setActionHandler('play', () => {
+          void vid.play().catch(() => {});
+        });
+        navigator.mediaSession.setActionHandler('pause', () => {
+          vid.pause();
+        });
+        navigator.mediaSession.setActionHandler('seekto', (details) => {
+          if (typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+            const maxDur = Number.isFinite(vid.duration) ? vid.duration : details.seekTime;
+            vid.currentTime = Math.max(0, Math.min(maxDur, details.seekTime));
+          }
+        });
+        navigator.mediaSession.setActionHandler('seekbackward', (details) => {
+          const offset = typeof details.seekOffset === 'number' ? details.seekOffset : 10;
+          vid.currentTime = Math.max(0, vid.currentTime - offset);
+        });
+        navigator.mediaSession.setActionHandler('seekforward', (details) => {
+          const offset = typeof details.seekOffset === 'number' ? details.seekOffset : 10;
+          const maxDur = Number.isFinite(vid.duration) ? vid.duration : vid.currentTime + offset;
+          vid.currentTime = Math.min(maxDur, vid.currentTime + offset);
+        });
+      } catch {
+        // Ignore unsupported mediaSession actions
+      }
+    }
+
     return () => {
       vid.removeEventListener('enterpictureinpicture', onEnterPip);
       vid.removeEventListener('leavepictureinpicture', onLeavePip);
+      unsubElectronPip?.();
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator && navigator.mediaSession) {
+        try {
+          navigator.mediaSession.setActionHandler('play', null);
+          navigator.mediaSession.setActionHandler('pause', null);
+          navigator.mediaSession.setActionHandler('seekto', null);
+          navigator.mediaSession.setActionHandler('seekbackward', null);
+          navigator.mediaSession.setActionHandler('seekforward', null);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
     };
-  }, [hasNativeVideoPlayer, activeVideo?.filePath, activeExternalVod?.streamUrl]);
+  }, [hasNativeVideoPlayer, activeVideo?.filePath, activeVideo?.mediaUrl, activeExternalVod?.streamUrl]);
 
   useEffect(() => {
     if (!hasNativeVideoPlayer) return;
@@ -805,7 +1016,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       const vid = videoRef.current;
       if (!vid) return;
 
-      if (e.code === 'Space' || e.key === ' ') {
+      if (e.code === 'Space' || e.key === ' ' || e.key === 'k' || e.key === 'K') {
         e.preventDefault();
         e.stopPropagation();
         if (vid.paused) {
@@ -813,35 +1024,85 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         } else {
           vid.pause();
         }
+        bumpVaultHud();
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleVaultPlayerFs();
+        bumpVaultHud();
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault();
+        e.stopPropagation();
+        setVaultMuted((prev) => {
+          const next = !prev;
+          vid.muted = next;
+          return next;
+        });
+        bumpVaultHud();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
         e.stopPropagation();
         vid.currentTime = Math.max(0, vid.currentTime - 5);
+        bumpVaultHud();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
         e.stopPropagation();
         const maxDur = Number.isFinite(vid.duration) ? vid.duration : vid.currentTime + 5;
         vid.currentTime = Math.min(maxDur, vid.currentTime + 5);
+        bumpVaultHud();
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         e.stopPropagation();
+        const nextVol = setPersistentPlayerVolume(Number((vid.volume + 0.05).toFixed(2)));
         vid.muted = false;
-        vid.volume = Math.min(1, Number((vid.volume + 0.05).toFixed(2)));
+        vid.volume = nextVol;
+        setVaultMuted(false);
+        setVaultVolume(nextVol);
+        bumpVaultHud();
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
-        const nextVol = Math.max(0, Number((vid.volume - 0.05).toFixed(2)));
+        const nextVol = setPersistentPlayerVolume(Number((vid.volume - 0.05).toFixed(2)));
         vid.volume = nextVol;
-        if (nextVol <= 0) vid.muted = true;
+        setVaultVolume(nextVol);
+        if (nextVol <= 0) {
+          vid.muted = true;
+          setVaultMuted(true);
+        }
+        bumpVaultHud();
       }
     };
     window.addEventListener('keydown', onPlayerKeyDown, true);
     return () => window.removeEventListener('keydown', onPlayerKeyDown, true);
-  }, [hasNativeVideoPlayer]);
+  }, [bumpVaultHud, hasNativeVideoPlayer, toggleVaultPlayerFs]);
 
   const handleToggleVideoPip = async () => {
     const vid = videoRef.current;
     if (!vid) return;
+    if (desktopBridge.isElectron()) {
+      const videoSrc = activeVideo?.mediaUrl || activeExternalVod?.streamUrl || '';
+      if (!videoSrc) return;
+      try {
+        const res = await desktopBridge.togglePip({
+          username: openedBucket?.username || activeVideo?.username || 'vault',
+          mode: 'video',
+          videoSrc,
+          videoTitle:
+            activeVideo?.fileName || activeExternalVod?.entry.label || 'Vault Video',
+          initialTimeSec: Number.isFinite(vid.currentTime) ? vid.currentTime : 0,
+          volume: Number.isFinite(vid.volume) ? vid.volume : 1,
+          muted: Boolean(vid.muted),
+          markers: activeVideo?.markers || activeExternalVod?.entry.chapters,
+        });
+        setIsVideoPipActive(Boolean(res.isOpen && res.mode === 'video'));
+        if (res.isOpen) {
+          vid.pause();
+        }
+      } catch {
+        // Ignore PiP toggle errors
+      }
+      return;
+    }
     try {
       if (document.pictureInPictureElement === vid) {
         await document.exitPictureInPicture();
@@ -858,11 +1119,13 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
   const [newChapterDesc, setNewChapterDesc] = useState('');
   const [newChapterStartDraft, setNewChapterStartDraft] = useState('');
   const [newChapterEndDraft, setNewChapterEndDraft] = useState('');
+  const [chapterKindFilter, setChapterKindFilter] = useState<'all' | 'manual' | VaultMarker['kind']>('all');
   const [editingChapterId, setEditingChapterId] = useState<string | null>(null);
   const [editChapterTitle, setEditChapterTitle] = useState('');
   const [editChapterDesc, setEditChapterDesc] = useState('');
   const [editChapterTimeDraft, setEditChapterTimeDraft] = useState('');
   const [editChapterEndDraft, setEditChapterEndDraft] = useState('');
+  const [editChapterColor, setEditChapterColor] = useState(DEFAULT_USER_CHAPTER_COLOR);
   const [trimMode, setTrimMode] = useState(false);
   const [trimStart, setTrimStart] = useState(0);
   const [trimEnd, setTrimEnd] = useState(30);
@@ -913,10 +1176,13 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
 
   const loadVault = useCallback(async () => {
     const seq = ++vaultLoadSeqRef.current;
-    setLoading(true);
+    if (!cachedVaultOverview) {
+      setLoading(true);
+    }
     try {
       const overview = await desktopBridge.listVaultMedia();
       if (seq !== vaultLoadSeqRef.current) return;
+      cachedVaultOverview = overview;
       setVaultData(overview);
       setActiveVideo((prev) => {
         if (!prev) return null;
@@ -965,13 +1231,22 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     return map;
   }, [data.models]);
 
+  const trashedModelMap = useMemo(() => {
+    const map = new Map<string, (typeof data.models)[number]>();
+    for (const m of data.trashedModels ?? []) {
+      map.set(m.username.toLowerCase(), m);
+      map.set(toSafeVaultKey(m.username), m);
+    }
+    return map;
+  }, [data.trashedModels]);
+
   const tierMap = useMemo(() => {
     const map = new Map<string, (typeof data.tiers)[number]>();
     for (const t of data.tiers) map.set(t.id, t);
     return map;
   }, [data.tiers]);
 
-  // Group ALL Vault media cleanly per model!
+  // Group ALL Vault media cleanly per model (including models resting in Recycling Bin)!
   const modelBuckets = useMemo<ModelVaultBucket[]>(() => {
     const byUser = new Map<
       string,
@@ -979,6 +1254,11 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     >();
 
     const safeToCanonical = new Map<string, string>();
+    for (const m of data.trashedModels ?? []) {
+      const canonical = m.username.toLowerCase();
+      safeToCanonical.set(canonical, canonical);
+      safeToCanonical.set(toSafeVaultKey(m.username), canonical);
+    }
     for (const m of data.models) {
       const canonical = m.username.toLowerCase();
       safeToCanonical.set(canonical, canonical);
@@ -999,6 +1279,9 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     for (const m of data.models) {
       ensureEntry(m.username);
     }
+    for (const tm of data.trashedModels ?? []) {
+      ensureEntry(tm.username);
+    }
     for (const rec of vaultData?.recordings ?? []) {
       ensureEntry(rec.username).recordings.push(rec);
     }
@@ -1008,7 +1291,10 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
 
     const buckets: ModelVaultBucket[] = [];
     for (const [uname, media] of byUser.entries()) {
-      const model = modelMap.get(uname);
+      const activeModel = modelMap.get(uname);
+      const trashedModel = activeModel ? undefined : trashedModelMap.get(uname);
+      const model = activeModel || trashedModel;
+      const isRecycled = Boolean(!activeModel && trashedModel);
       const tier = model ? tierMap.get(model.tierId) : undefined;
       const recordingsCount = media.recordings.filter((r) => !r.isClip).length;
       const clipsCount = media.recordings.filter((r) => r.isClip).length;
@@ -1046,6 +1332,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             : tier?.color || '#94A3B8',
         heroThumbnail,
         thumbnailPinned: Boolean(model?.thumbnailPinned),
+        isRecycled,
         recordingsCount,
         clipsCount,
         snapshotsCount,
@@ -1061,7 +1348,16 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     }
 
     return buckets;
-  }, [data.inbox.color, data.inbox.name, data.models, modelMap, tierMap, vaultData]);
+  }, [
+    data.inbox.color,
+    data.inbox.name,
+    data.models,
+    data.trashedModels,
+    modelMap,
+    tierMap,
+    trashedModelMap,
+    vaultData,
+  ]);
 
   const vaultScrubByUser = useMemo(
     () =>
@@ -1079,6 +1375,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         b.recordingsCount + b.clipsCount + b.snapshotsCount > 0 ||
         Boolean(activeRecordingsByUsername[b.username]);
       if (onlyWithMedia && !hasMedia) return false;
+      if (onlyInRecyclingBin && !b.isRecycled) return false;
       if (selectedTierId !== 'all' && b.tierId !== selectedTierId) return false;
       if (q) {
         const hitUser = b.username.includes(q);
@@ -1135,6 +1432,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     activeRecordingsByUsername,
     modelBuckets,
     modelMap,
+    onlyInRecyclingBin,
     onlyWithMedia,
     searchQuery,
     selectedTierId,
@@ -1221,7 +1519,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     filteredDirectoryBuckets.length,
     32,
     24,
-    `${directoryTab}|${selectedTierId}|${onlyWithMedia}|${sortBy}|${searchQuery}`
+    `${directoryTab}|${selectedTierId}|${onlyWithMedia}|${onlyInRecyclingBin}|${sortBy}|${searchQuery}`
   );
   const recChunked = useChunkedRenderLimit(
     openedModelFullRecordings.length,
@@ -1273,12 +1571,27 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     });
   }, [openedModelSnapshots]);
 
+  const closeLightbox = useCallback(() => {
+    if (!lightboxSnap || lightboxClosing) return;
+    setLightboxClosing(true);
+    if (lightboxCloseTimerRef.current !== null) {
+      window.clearTimeout(lightboxCloseTimerRef.current);
+    }
+    lightboxCloseTimerRef.current = window.setTimeout(() => {
+      lightboxCloseTimerRef.current = null;
+      setLightboxClosing(false);
+      setLightboxSnap(null);
+      setLightboxOrigin(null);
+    }, lightboxOrigin ? 300 : 250);
+  }, [lightboxClosing, lightboxOrigin, lightboxSnap]);
+
   const stepLightboxSnap = useCallback(
     (delta: -1 | 1) => {
       if (openedModelSnapshots.length <= 1) return;
       const cur = Math.max(0, lightboxSnapIndex);
       const nextIdx =
         (cur + delta + openedModelSnapshots.length) % openedModelSnapshots.length;
+      setLightboxOrigin(null);
       setLightboxSnap(openedModelSnapshots[nextIdx]);
     },
     [lightboxSnapIndex, openedModelSnapshots]
@@ -1297,35 +1610,46 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         stepLightboxSnap(1);
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        setLightboxSnap(null);
+        closeLightbox();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [lightboxSnap, stepLightboxSnap]);
+  }, [closeLightbox, lightboxSnap, stepLightboxSnap]);
 
   const handleOpenModelVault = (username: string) => {
-    setOpenedUsername(username.toLowerCase());
-    setRecSubFilter('all');
-    setSearchQuery('');
-    const bucket = modelBuckets.find((b) => b.username === username.toLowerCase());
-    if (bucket && bucket.recordingsCount > 0) {
-      setInternalTab('recordings');
-    } else if (bucket && bucket.clipsCount > 0) {
-      setInternalTab('clips');
-    } else if (bucket && bucket.snapshotsCount > 0) {
-      setInternalTab('snapshots');
-    } else if (bucket && bucket.externalCount > 0) {
-      setInternalTab('external');
-    } else {
-      setInternalTab('recordings');
-    }
+    const cleanTarget = username.toLowerCase();
+    const bucket = modelBuckets.find((b) => b.username === cleanTarget);
+    runViewTransition(
+      () => {
+        setOpenedUsername(cleanTarget);
+        setRecSubFilter('all');
+        setSearchQuery('');
+        if (bucket && bucket.recordingsCount > 0) {
+          setInternalTab('recordings');
+        } else if (bucket && bucket.clipsCount > 0) {
+          setInternalTab('clips');
+        } else if (bucket && bucket.snapshotsCount > 0) {
+          setInternalTab('snapshots');
+        } else if (bucket && bucket.externalCount > 0) {
+          setInternalTab('external');
+        } else {
+          setInternalTab('recordings');
+        }
+      },
+      { scope: 'sub', direction: 'forward' }
+    );
   };
 
   const handleBackToDirectory = () => {
-    setOpenedUsername(null);
-    setSearchQuery('');
-    onClearInitialModel?.();
+    runViewTransition(
+      () => {
+        setOpenedUsername(null);
+        setSearchQuery('');
+        onClearInitialModel?.();
+      },
+      { scope: 'sub', direction: 'backward' }
+    );
   };
 
   const syncTrimRange = useCallback((nextStart: number, nextEnd: number) => {
@@ -1353,6 +1677,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     setNewChapterDesc('');
     setNewChapterStartDraft('');
     setNewChapterEndDraft('');
+    setChapterKindFilter('all');
     const dur = item.durationSec || 60;
     syncTrimRange(0, Math.min(30, dur));
     setClipLabel('');
@@ -1433,6 +1758,42 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         (a.createdAt || '').localeCompare(b.createdAt || '')
     );
   }, [activeVideo, activeExternalVod]);
+
+  const activeViewerTimeline = useMemo(() => {
+    if (activeVideo?.viewerTimeline && activeVideo.viewerTimeline.length >= 2) {
+      return activeVideo.viewerTimeline;
+    }
+    const targetUsername = activeVideo?.username || activeExternalVod?.username;
+    const owner = targetUsername ? modelMap.get(targetUsername.toLowerCase()) : undefined;
+    const totalDur = Math.max(videoDuration, activeVideo?.durationSec || 0);
+    return buildTimelineFromHourlyViewers(
+      owner?.hourlyViewers,
+      activeVideo?.createdAt ||
+        activeExternalVod?.entry.chaptersUpdatedAt ||
+        owner?.lastSeenLiveAt ||
+        owner?.updatedAt,
+      totalDur,
+      activeVideo?.viewerPeak || 0
+    );
+  }, [activeExternalVod, activeVideo, modelMap, videoDuration]);
+
+  const filteredActiveMarkers = useMemo(() => {
+    if (chapterKindFilter === 'all') return sortedActiveMarkers;
+    if (chapterKindFilter === 'manual') {
+      return sortedActiveMarkers.filter((m) => !isSpikeMarkerKind(m.kind));
+    }
+    return sortedActiveMarkers.filter((m) => m.kind === chapterKindFilter);
+  }, [chapterKindFilter, sortedActiveMarkers]);
+
+  const presentSpikeKinds = useMemo(() => {
+    const found = new Set<keyof typeof SPIKE_CATEGORY_META>();
+    for (const mk of sortedActiveMarkers) {
+      if (isSpikeMarkerKind(mk.kind)) {
+        found.add(mk.kind);
+      }
+    }
+    return Array.from(found);
+  }, [sortedActiveMarkers]);
 
   // Keep activeExternalVod in sync when chapters/customLinks are updated in store
   useEffect(() => {
@@ -1549,6 +1910,9 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
+      if (typeof document !== 'undefined' && document.fullscreenElement) {
+        return;
+      }
       e.preventDefault();
       if (linkingCloudItem) {
         setLinkingCloudItem(null);
@@ -2146,6 +2510,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         ...(parsedEnd !== null ? { endSec: parsedEnd } : {}),
         label: title,
         ...(desc ? { description: desc } : {}),
+        color: DEFAULT_USER_CHAPTER_COLOR,
         kind: 'manual',
         createdAt: new Date().toISOString(),
       };
@@ -2171,6 +2536,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         endSec: parsedEnd !== null ? parsedEnd : undefined,
         label: title,
         description: desc || undefined,
+        color: DEFAULT_USER_CHAPTER_COLOR,
       });
       if (added) {
         if (activeVideo.backedUpToCloud && activeVideo.backedUpUrl) {
@@ -2214,6 +2580,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         endSec: trimEnd,
         label: title,
         description: newChapterDesc.trim() || undefined,
+        color: DEFAULT_USER_CHAPTER_COLOR,
       });
       if (added) {
         if (activeVideo.backedUpToCloud && activeVideo.backedUpUrl) {
@@ -2239,6 +2606,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     setEditingChapterId(mk.id);
     setEditChapterTitle(mk.label);
     setEditChapterDesc(mk.description || '');
+    setEditChapterColor(getChapterDisplayColor(mk));
     setEditChapterTimeDraft(formatDuration(mk.offsetSec));
     setEditChapterEndDraft(
       typeof mk.endSec === 'number' && mk.endSec > mk.offsetSec
@@ -2277,6 +2645,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               offsetSec: nextStart,
               ...(trimmedEndText && parsedEnd !== null ? { endSec: parsedEnd } : { endSec: undefined }),
               label: nextLabel,
+              color: editChapterColor,
               ...(nextDesc ? { description: nextDesc } : { description: undefined }),
             }
           : item
@@ -2301,6 +2670,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
         description: nextDesc,
         offsetSec: nextStart,
         endSec: trimmedEndText ? parsedEnd : null,
+        color: editChapterColor,
       });
       if (updated) {
         if (activeVideo.backedUpToCloud && activeVideo.backedUpUrl) {
@@ -2393,6 +2763,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
           return;
         }
         await captureStreamSnapshot(snapTargetUser, dataUrl);
+        setVaultShutterNonce((n) => n + 1);
         await loadVault();
       } catch {
         notify('Could not capture frame from embedded player.', 'error');
@@ -2415,6 +2786,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
       const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
       await captureStreamSnapshot(snapTargetUser, dataUrl);
+      setVaultShutterNonce((n) => n + 1);
       await loadVault();
     } catch {
       notify('Could not capture frame from video.', 'error');
@@ -2445,6 +2817,8 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
           `Exported highlight clip (${formatDuration(trimEnd - trimStart)}) to Vault!`,
           'success'
         );
+        setRecentClipPulse(true);
+        window.setTimeout(() => setRecentClipPulse(false), 1800);
         if (deleteOriginalAfterTrim) {
           setActiveVideo((prev) => {
             if (prev?.filePath === sourceFilePath) {
@@ -2630,8 +3004,27 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     !bannerDismissed &&
     Date.now() >= backupSnoozedUntilMs;
 
+  const vaultDirFlipSig = useMemo(
+    () =>
+      `${directoryTab}:${selectedTierId}:${onlyWithMedia}:${onlyInRecyclingBin}:${sortBy}:${searchQuery}:${filteredDirectoryBuckets
+        .slice(0, dirChunked.limit)
+        .map((b) => b.username)
+        .join(',')}`,
+    [
+      directoryTab,
+      selectedTierId,
+      onlyWithMedia,
+      onlyInRecyclingBin,
+      sortBy,
+      searchQuery,
+      filteredDirectoryBuckets,
+      dirChunked.limit,
+    ]
+  );
+  const vaultDirRef = useFlipGrid<HTMLDivElement>(vaultDirFlipSig);
+
   return (
-    <div className="h-full flex flex-col overflow-hidden px-4 py-3 gap-3">
+    <div className="app-sub-stage h-full flex flex-col overflow-hidden px-4 py-3 gap-3">
       {/* Global Vault Header & Storage Bar */}
       <div className="liquid-card rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
@@ -2910,16 +3303,21 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       {/* VIEW A: Model-Directory Grid or Purge Queue Review Tab */}
       {!openedUsername && (
         <>
-          <div className="px-3.5 py-2.5 rounded-2xl border liquid-bar flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="px-3 py-2 rounded-2xl border liquid-bar flex flex-wrap xl:flex-nowrap items-center justify-between gap-2">
+            <div className="flex flex-wrap xl:flex-nowrap items-center gap-1.5 min-w-0">
               {/* Compact Directory Mode Switch: Models vs Purge Queue */}
-              <div className="flex items-center gap-1 p-0.5 rounded-xl bg-black/45 border border-white/10">
+              <SlidingPillTrack
+                activeKey={`${directoryTab}:${filteredDirectoryBuckets.length}:${purgeQueueAll.length}`}
+                className="flex items-center gap-1 p-0.5 rounded-xl bg-black/45 border border-white/10 shrink-0"
+                pillClassName={`rounded-lg ${directoryTab === 'purge_queue' ? 'bg-amber-500' : 'bg-indigo-600'}`}
+              >
                 <button
                   type="button"
+                  data-pill-active={directoryTab === 'models' ? 'true' : undefined}
                   onClick={() => setDirectoryTab('models')}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                  className={`relative z-10 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
                     directoryTab === 'models'
-                      ? 'bg-indigo-600 text-white'
+                      ? 'text-white'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -2927,11 +3325,12 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-pill-active={directoryTab === 'purge_queue' ? 'true' : undefined}
                   onClick={() => setDirectoryTab('purge_queue')}
                   title="Review unstarred videos in oldest-first auto-purge order (excludes starred videos & snapshots)"
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 ${
+                  className={`relative z-10 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 ${
                     directoryTab === 'purge_queue'
-                      ? 'bg-amber-500 text-black'
+                      ? 'text-black'
                       : storageHealth.isWarning
                         ? 'text-amber-300 hover:bg-amber-500/15'
                         : 'text-slate-300 hover:text-white'
@@ -2940,9 +3339,9 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   <CloudUpload className="w-3.5 h-3.5" />
                   <span>Purge Queue ({purgeQueueAll.length})</span>
                 </button>
-              </div>
+              </SlidingPillTrack>
 
-              <div className="relative">
+              <div className="relative shrink-0">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
@@ -2950,10 +3349,10 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder={
                     directoryTab === 'purge_queue'
-                      ? 'Filter @model or filename...'
-                      : 'Find model folder...'
+                      ? 'Filter @model or file...'
+                      : 'Find model...'
                   }
-                  className="studio-input text-xs pl-8 py-1.5 w-52"
+                  className="studio-input text-xs pl-8 py-1.5 w-36 xl:w-40"
                 />
               </div>
 
@@ -2962,7 +3361,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   <select
                     value={selectedTierId}
                     onChange={(e) => setSelectedTierId(e.target.value)}
-                    className="studio-input !w-auto text-xs !py-1.5 cursor-pointer"
+                    className="studio-input !w-auto text-xs !py-1.5 cursor-pointer shrink-0"
                   >
                     <option value="all">All Tiers</option>
                     <option value="inbox">{data.inbox.name}</option>
@@ -2973,7 +3372,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                     ))}
                   </select>
 
-                  <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-300 cursor-pointer">
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/5 border border-white/10 text-[11px] text-slate-300 cursor-pointer whitespace-nowrap shrink-0">
                     <input
                       type="checkbox"
                       checked={onlyWithMedia}
@@ -2982,9 +3381,23 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                     />
                     <span>Only models with saved media</span>
                   </label>
+
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/5 border border-white/10 text-[11px] text-slate-300 cursor-pointer whitespace-nowrap shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={onlyInRecyclingBin}
+                      onChange={(e) => setOnlyInRecyclingBin(e.target.checked)}
+                      className="rounded border-white/20 bg-black/40 accent-rose-500"
+                    />
+                    <span>Only models in recycling bin</span>
+                  </label>
                 </>
               ) : (
-                <div className="flex items-center gap-1">
+                <SlidingPillTrack
+                  activeKey={`${purgeFilter}:${purgeQueueAll.length}:${purgeUnbackedStats.count}`}
+                  className="flex items-center gap-1 p-0.5 rounded-xl bg-black/35 border border-white/10"
+                  pillClassName="rounded-lg bg-indigo-500/30 border border-indigo-400/50"
+                >
                   {(
                     [
                       { id: 'all', label: `All Unstarred (${purgeQueueAll.length})` },
@@ -2998,23 +3411,27 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                     <button
                       key={opt.id}
                       type="button"
+                      data-pill-active={purgeFilter === opt.id ? 'true' : undefined}
                       onClick={() => setPurgeFilter(opt.id)}
-                      className={`px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
+                      className={`relative z-10 px-2.5 py-1 rounded-lg text-xs font-medium border border-transparent transition-colors ${
                         purgeFilter === opt.id
-                          ? 'bg-indigo-500/25 border-indigo-400/45 text-indigo-200'
-                          : 'bg-white/5 border-white/10 text-slate-400 hover:text-slate-200'
+                          ? 'text-indigo-200'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       {opt.label}
                     </button>
                   ))}
-                </div>
+                </SlidingPillTrack>
               )}
             </div>
 
             {directoryTab === 'models' ? (
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="text-[11px] text-slate-400">Sort by:</span>
+              <SlidingPillTrack
+                activeKey={sortBy}
+                className="flex items-center gap-1 p-0.5 rounded-xl bg-black/35 border border-white/10 flex-wrap xl:flex-nowrap shrink-0"
+                pillClassName="rounded-lg bg-indigo-500/25 border border-indigo-400/45 shadow-sm"
+              >
                 {(
                   [
                     { id: 'latest', label: 'Latest Capture' },
@@ -3027,36 +3444,18 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   <button
                     key={s.id}
                     type="button"
+                    data-pill-active={sortBy === s.id ? 'true' : undefined}
                     onClick={() => setSortBy(s.id)}
-                    className={`px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
+                    className={`relative z-10 px-2 py-1 rounded-lg text-[11px] font-medium border border-transparent whitespace-nowrap transition-colors ${
                       sortBy === s.id
-                        ? 'bg-indigo-500/25 border-indigo-400/45 text-indigo-200'
-                        : 'bg-white/5 border-white/10 text-slate-400 hover:text-slate-200'
+                        ? 'text-indigo-200'
+                        : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
                     {s.label}
                   </button>
                 ))}
-                <div
-                  className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5 ml-1"
-                  title="Vault card density"
-                >
-                  {(['regular', 'compact'] as const).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => setDensity(mode)}
-                      className={`px-2 py-1 rounded-lg font-medium capitalize transition-all ${
-                        density === mode
-                          ? 'bg-white/15 text-white'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {mode}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              </SlidingPillTrack>
             ) : (
               <div className="text-[11px] text-slate-400">
                 Smart auto-purge: Cloud-Backed Full → Unbacked Full → Cloud-Backed Clips → Unbacked Clips (oldest first) · Starred &amp; snapshots excluded
@@ -3064,7 +3463,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto pr-1">
+          <div key={directoryTab} className="flex-1 overflow-y-auto pr-1 animate-panel-enter">
             {directoryTab === 'purge_queue' ? (
               purgeQueueFiltered.length === 0 ? (
                 <div className="h-72 flex flex-col items-center justify-center text-center px-6 liquid-card rounded-2xl border border-white/10">
@@ -3198,6 +3597,21 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   })}
                 </div>
               )
+            ) : vaultData === null && loading ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5 pb-4">
+                {Array.from({ length: 8 }).map((_, idx) => (
+                  <div
+                    key={idx}
+                    className="liquid-card rounded-2xl overflow-hidden border border-white/10 flex flex-col animate-pulse"
+                  >
+                    <div className="aspect-video bg-white/[0.04]" />
+                    <div className="p-3 space-y-2">
+                      <div className="h-3.5 w-2/3 rounded bg-white/[0.07]" />
+                      <div className="h-3 w-1/2 rounded bg-white/[0.05]" />
+                    </div>
+                  </div>
+                ))}
+              </div>
             ) : filteredDirectoryBuckets.length === 0 ? (
               <div className="h-72 flex flex-col items-center justify-center text-center px-6 liquid-card rounded-2xl border border-white/10">
                 <Film className="w-10 h-10 text-indigo-400/50 mb-3" />
@@ -3210,14 +3624,8 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               </div>
             ) : (
               <>
-              <div
-                className={
-                  density === 'compact'
-                    ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5 pb-4'
-                    : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5 pb-4'
-                }
-              >
-                {filteredDirectoryBuckets.slice(0, dirChunked.limit).map((bucket) => {
+              <div ref={vaultDirRef} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5 pb-4">
+                {filteredDirectoryBuckets.slice(0, dirChunked.limit).map((bucket, idx) => {
                   const activeRec = activeRecordingsByUsername[bucket.username];
                   const isLive = Boolean(liveRoomsByUsername[bucket.username]);
                   const totalItems =
@@ -3226,7 +3634,9 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   return (
                     <div
                       key={bucket.username}
-                      className={`liquid-card rounded-2xl overflow-hidden border transition-all group flex flex-col ${
+                      data-flip-id={bucket.username}
+                      style={idx < 12 ? { animationDelay: `${idx * 16}ms` } : undefined}
+                      className={`animate-card-enter liquid-card rounded-2xl overflow-hidden border transition-[border-color,opacity,box-shadow] group flex flex-col ${
                         activeRec
                           ? 'border-rose-400/60 ring-1 ring-rose-400/35 shadow-[0_0_18px_rgba(244,63,94,0.2)]'
                           : 'border-white/12 hover:border-indigo-400/50'
@@ -3311,6 +3721,15 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                             </span>
                           )}
 
+                          {bucket.isRecycled && (
+                            <span
+                              title="Currently in Recycling Bin — Vault media remains preserved until permanently purged"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-600/85 text-white border border-rose-300/45 shadow"
+                            >
+                              IN BIN
+                            </span>
+                          )}
+
                           {bucket.thumbnailPinned && (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-black/65 text-emerald-300 border border-emerald-400/35 backdrop-blur-md">
                               <Lock className="w-2.5 h-2.5" /> PINNED
@@ -3328,7 +3747,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                       </div>
 
                       {/* Footer: Name + Size + Media Counts + Latest Timestamp + Action */}
-                      <div className={`${density === 'compact' ? 'p-2.5 gap-2' : 'p-3 gap-2.5'} flex flex-col`}>
+                      <div className="p-3 gap-2.5 flex flex-col">
                         <div className="flex items-baseline justify-between gap-2">
                           <button
                             type="button"
@@ -3427,17 +3846,30 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
           {/* Compact Internal Tab Bar + Filters */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             {/* Internal Tab Switcher */}
-            <div className="flex items-center gap-1 p-1 rounded-2xl bg-black/40 border border-white/10">
+            <SlidingPillTrack
+              activeKey={`${internalTab}:${openedBucket.recordingsCount}:${openedBucket.clipsCount}:${openedBucket.snapshotsCount}:${openedBucket.externalCount}`}
+              className="flex items-center gap-1 p-1 rounded-2xl bg-black/40 border border-white/10"
+              pillClassName={`rounded-xl shadow border ${
+                internalTab === 'clips'
+                  ? 'bg-amber-500/20 border-amber-400/45'
+                  : internalTab === 'snapshots'
+                    ? 'bg-emerald-500/20 border-emerald-400/45'
+                    : internalTab === 'external'
+                      ? 'bg-cyan-500/20 border-cyan-400/45'
+                      : 'bg-indigo-500/25 border-indigo-400/45'
+              }`}
+            >
               <button
                 type="button"
+                data-pill-active={internalTab === 'recordings' ? 'true' : undefined}
                 onClick={() => {
                   setInternalTab('recordings');
                   setRecSubFilter('all');
                 }}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                className={`relative z-10 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border border-transparent transition-colors ${
                   internalTab === 'recordings'
-                    ? 'bg-indigo-500/25 text-indigo-100 border border-indigo-400/45 shadow'
-                    : 'text-slate-400 hover:text-white border border-transparent'
+                    ? 'text-indigo-100'
+                    : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <Film className="w-3.5 h-3.5" />
@@ -3445,14 +3877,15 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               </button>
               <button
                 type="button"
+                data-pill-active={internalTab === 'clips' ? 'true' : undefined}
                 onClick={() => {
                   setInternalTab('clips');
                   setRecSubFilter('all');
                 }}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                className={`relative z-10 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border border-transparent transition-colors ${
                   internalTab === 'clips'
-                    ? 'bg-amber-500/20 text-amber-100 border border-amber-400/45 shadow'
-                    : 'text-slate-400 hover:text-white border border-transparent'
+                    ? 'text-amber-100'
+                    : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <Scissors className="w-3.5 h-3.5" />
@@ -3460,11 +3893,12 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               </button>
               <button
                 type="button"
+                data-pill-active={internalTab === 'snapshots' ? 'true' : undefined}
                 onClick={() => setInternalTab('snapshots')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                className={`relative z-10 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border border-transparent transition-colors ${
                   internalTab === 'snapshots'
-                    ? 'bg-emerald-500/20 text-emerald-100 border border-emerald-400/45 shadow'
-                    : 'text-slate-400 hover:text-white border border-transparent'
+                    ? 'text-emerald-100'
+                    : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <ImageIcon className="w-3.5 h-3.5" />
@@ -3472,21 +3906,26 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               </button>
               <button
                 type="button"
+                data-pill-active={internalTab === 'external' ? 'true' : undefined}
                 onClick={() => setInternalTab('external')}
-                className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-all ${
+                className={`relative z-10 px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border border-transparent transition-colors ${
                   internalTab === 'external'
-                    ? 'bg-cyan-500/20 text-cyan-100 border border-cyan-400/45 shadow'
-                    : 'text-slate-400 hover:text-white border border-transparent'
+                    ? 'text-cyan-100'
+                    : 'text-slate-400 hover:text-white'
                 }`}
               >
                 <Link2 className="w-3.5 h-3.5" />
                 <span>External VOD ({openedBucket.externalCount})</span>
               </button>
-            </div>
+            </SlidingPillTrack>
 
             <div className="flex flex-wrap items-center gap-2">
               {(internalTab === 'recordings' || internalTab === 'clips') && (
-                <div className="flex items-center gap-1">
+                <SlidingPillTrack
+                  activeKey={`${recSubFilter}:${internalTab}`}
+                  className="flex items-center gap-1 p-0.5 rounded-xl bg-black/35 border border-white/10"
+                  pillClassName="rounded-lg bg-indigo-500/25 border border-indigo-400/45"
+                >
                   {(
                     [
                       { id: 'all', label: 'All' },
@@ -3499,17 +3938,18 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                     <button
                       key={f.id}
                       type="button"
+                      data-pill-active={recSubFilter === f.id ? 'true' : undefined}
                       onClick={() => setRecSubFilter(f.id)}
-                      className={`px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
+                      className={`relative z-10 px-2.5 py-1 rounded-lg text-xs font-medium border border-transparent transition-colors ${
                         recSubFilter === f.id
-                          ? 'bg-indigo-500/25 border-indigo-400/45 text-indigo-200'
-                          : 'bg-white/5 border-white/10 text-slate-400 hover:text-slate-200'
+                          ? 'text-indigo-200'
+                          : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
                       {f.label}
                     </button>
                   ))}
-                </div>
+                </SlidingPillTrack>
               )}
 
               {(internalTab === 'recordings' || internalTab === 'clips') && (
@@ -3544,17 +3984,46 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               )}
 
               {internalTab === 'external' && (
-                <select
-                  value={vodSortBy}
-                  onChange={(e) => setVodSortBy(e.target.value as VodListSortBy)}
-                  title="Sort External VODs"
-                  className="studio-input !w-auto text-xs !py-1 cursor-pointer"
-                >
-                  <option value="recent_added">Sort: Recently Added</option>
-                  <option value="source_type">Sort: Source Type</option>
-                  <option value="chapters">Sort: Most Chapters</option>
-                  <option value="alpha">Sort: A–Z</option>
-                </select>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'mega' as const, label: 'Show Mega Embed Only' },
+                      { id: 'local' as const, label: 'Show Local File Only' },
+                      { id: 'web' as const, label: 'Show Web Only' },
+                    ]
+                  ).map((opt) => (
+                    <label
+                      key={opt.id}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] cursor-pointer transition-colors ${
+                        vodSourceFilter === opt.id
+                          ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-100 font-medium'
+                          : 'bg-white/5 border-white/10 text-slate-300 hover:bg-white/[0.08]'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={vodSourceFilter === opt.id}
+                        onChange={(e) =>
+                          setVodSourceFilter(e.target.checked ? opt.id : 'all')
+                        }
+                        className="rounded border-white/20 bg-black/40 accent-cyan-500"
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+
+                  <select
+                    value={vodSortBy}
+                    onChange={(e) => setVodSortBy(e.target.value as VodListSortBy)}
+                    title="Sort External VODs"
+                    className="studio-input !w-auto text-xs !py-1 cursor-pointer"
+                  >
+                    <option value="recent_added">Sort: Recently Added</option>
+                    <option value="source_type">Sort: Source Type</option>
+                    <option value="chapters">Sort: Most Chapters</option>
+                    <option value="alpha">Sort: A–Z</option>
+                  </select>
+                </div>
               )}
 
               {internalTab === 'snapshots' &&
@@ -3583,25 +4052,6 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                 internalTab === 'clips' ||
                 internalTab === 'snapshots') && (
                 <>
-                  <div
-                    className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5"
-                    title="Media grid density"
-                  >
-                    {(['regular', 'compact'] as const).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setDensity(mode)}
-                        className={`px-2 py-1 rounded-lg font-medium capitalize transition-all ${
-                          density === mode
-                            ? 'bg-white/15 text-white'
-                            : 'text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        {mode}
-                      </button>
-                    ))}
-                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -3641,7 +4091,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                 .filter((it) => !it.isStarred && !(internalTab === 'snapshots' && 'isPrimary' in it && it.isPrimary))
                 .map((it) => it.filePath);
               return (
-                <div className="mb-3 px-3 py-2 rounded-2xl bg-indigo-950/35 border border-indigo-400/35 flex flex-wrap items-center justify-between gap-2">
+                <div className="animate-batch-bar-in fixed bottom-5 left-1/2 z-40 max-w-[92vw] px-4 py-2.5 rounded-2xl bg-[#101424]/95 backdrop-blur-xl border border-indigo-400/45 shadow-[0_20px_50px_rgba(0,0,0,0.7)] flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-xs font-semibold text-indigo-200">
                       {selectedPaths.length} selected
@@ -3712,7 +4162,10 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             })()}
 
           {/* Internal Tab Content */}
-          <div className="flex-1 overflow-y-auto pr-1">
+          <div
+            key={`${openedBucket.username}-${internalTab}`}
+            className="flex-1 overflow-y-auto pr-1 animate-panel-enter"
+          >
             {internalTab === 'recordings' && (
               <>
                 {openedModelFullRecordings.length === 0 ? (
@@ -3727,19 +4180,12 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   </div>
                 ) : (
                   <>
-                  <div
-                    className={
-                      density === 'compact'
-                        ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5 pb-4'
-                        : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 pb-4'
-                    }
-                  >
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 pb-4">
                     {openedModelFullRecordings.slice(0, recChunked.limit).map((item) => (
                       <VideoRecordingCard
                         key={item.filePath}
                         item={item}
                         tierColor={openedBucket.tierColor}
-                        compact={density === 'compact'}
                         batchMode={batchMode}
                         selected={selectedPathSet.has(item.filePath)}
                         onToggleSelect={(rec) => toggleSelectedPath(rec.filePath)}
@@ -3780,27 +4226,24 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   </div>
                 ) : (
                   <>
-                  <div
-                    className={
-                      density === 'compact'
-                        ? 'grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-2.5 pb-4'
-                        : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 pb-4'
-                    }
-                  >
-                    {openedModelClips.slice(0, clipChunked.limit).map((item) => (
-                      <VideoRecordingCard
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 pb-4">
+                    {openedModelClips.slice(0, clipChunked.limit).map((item, clipIdx) => (
+                      <div
                         key={item.filePath}
-                        item={item}
-                        tierColor={openedBucket.tierColor}
-                        compact={density === 'compact'}
-                        batchMode={batchMode}
-                        selected={selectedPathSet.has(item.filePath)}
-                        onToggleSelect={(rec) => toggleSelectedPath(rec.filePath)}
-                        onOpenPlayer={openVideoPlayer}
-                        onToggleStar={(rec) => void handleToggleRecordingStar(rec)}
-                        onRename={handleOpenRename}
-                        onDelete={(rec) => void handleDeleteItem(rec.filePath)}
-                      />
+                        className={recentClipPulse && clipIdx === 0 ? 'animate-clip-shimmer rounded-2xl' : ''}
+                      >
+                        <VideoRecordingCard
+                          item={item}
+                          tierColor={openedBucket.tierColor}
+                          batchMode={batchMode}
+                          selected={selectedPathSet.has(item.filePath)}
+                          onToggleSelect={(rec) => toggleSelectedPath(rec.filePath)}
+                          onOpenPlayer={openVideoPlayer}
+                          onToggleStar={(rec) => void handleToggleRecordingStar(rec)}
+                          onRename={handleOpenRename}
+                          onDelete={(rec) => void handleDeleteItem(rec.filePath)}
+                        />
+                      </div>
                     ))}
                   </div>
                   {clipChunked.hasMore && (
@@ -3833,13 +4276,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   </div>
                 ) : (
                   <>
-                  <div
-                    className={
-                      density === 'compact'
-                        ? 'grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-2 pb-4'
-                        : 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5 pb-4'
-                    }
-                  >
+                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5 pb-4">
                     {openedModelSnapshots.slice(0, snapChunked.limit).map((snap) => {
                       const model = modelMap.get(snap.username.toLowerCase());
                       const isModelPinnedHere = Boolean(
@@ -3858,11 +4295,20 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                           }`}
                         >
                           <div
-                            onClick={() =>
-                              batchMode
-                                ? toggleSelectedPath(snap.filePath)
-                                : setLightboxSnap(snap)
-                            }
+                            onClick={(e) => {
+                              if (batchMode) {
+                                toggleSelectedPath(snap.filePath);
+                              } else {
+                                const r = e.currentTarget.getBoundingClientRect();
+                                setLightboxOrigin({
+                                  left: r.left,
+                                  top: r.top,
+                                  width: r.width,
+                                  height: r.height,
+                                });
+                                setLightboxSnap(snap);
+                              }
+                            }}
                             className="relative aspect-video bg-black/60 cursor-pointer overflow-hidden"
                           >
                             <img
@@ -3976,10 +4422,17 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             )}
 
             {internalTab === 'external' && (() => {
-              const openedModel = modelMap.get(openedBucket.username);
+              const openedModel =
+                modelMap.get(openedBucket.username) ||
+                trashedModelMap.get(openedBucket.username);
               const q = searchQuery.trim().toLowerCase();
               const rawLinks = openedModel?.customLinks ?? [];
               const filteredLinks = rawLinks.filter((lnk) => {
+                const isLocal = lnk.sourceType === 'local' || isLocalVodPath(lnk.url);
+                const isMega = !isLocal && isMegaVodUrl(lnk.url);
+                if (vodSourceFilter === 'local' && !isLocal) return false;
+                if (vodSourceFilter === 'mega' && !isMega) return false;
+                if (vodSourceFilter === 'web' && (isLocal || isMega)) return false;
                 if (!q) return true;
                 const hitLabel = lnk.label.toLowerCase().includes(q);
                 const hitUrl = lnk.url.toLowerCase().includes(q);
@@ -4560,11 +5013,18 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                   onClick={() => void handleCaptureFrameFromPlayer()}
                   className="px-3 py-1.5 rounded-xl text-xs font-medium bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 flex items-center gap-1.5"
                 >
-                  <Camera className="w-3.5 h-3.5 text-emerald-300" />
+                  <Camera
+                    key={`vault-cam-${vaultShutterNonce}`}
+                    className={`w-3.5 h-3.5 text-emerald-300 ${
+                      vaultShutterNonce > 0 ? 'animate-shutter-bounce' : ''
+                    }`}
+                  />
                   <span>Snap</span>
                 </button>
 
-                {hasNativeVideoPlayer && typeof document !== 'undefined' && document.pictureInPictureEnabled && (
+                {hasNativeVideoPlayer &&
+                  (desktopBridge.isElectron() ||
+                    (typeof document !== 'undefined' && document.pictureInPictureEnabled)) && (
                   <button
                     type="button"
                     onClick={() => void handleToggleVideoPip()}
@@ -4631,7 +5091,14 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                       </button>
                     </div>
                   )}
-                  <div className="rounded-2xl overflow-hidden bg-black border border-white/10 h-[58vh]">
+                  <div
+                    ref={vodWebviewContainerRef}
+                    onMouseMove={bumpVaultHud}
+                    onMouseLeave={hideVaultHud}
+                    className={`relative rounded-2xl overflow-hidden bg-black border border-white/10 ${
+                      isVodWebviewFs ? 'w-screen h-screen rounded-none border-0' : 'h-[58vh]'
+                    }`}
+                  >
                     {desktopBridge.isElectron() ? (
                       <webview
                         key={`${activeExternalVod.entry.id}:${activeExternalVod.streamUrl}`}
@@ -4651,11 +5118,66 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                         allow="autoplay; fullscreen; encrypted-media"
                       />
                     )}
+                    {vaultShutterNonce > 0 && (
+                      <div
+                        key={`vault-wv-shutter-${vaultShutterNonce}`}
+                        aria-hidden="true"
+                        className="animate-shutter-flash absolute inset-0 pointer-events-none z-20"
+                      />
+                    )}
+                    <WatchPulsePlayerHud
+                      mode="webview"
+                      visible={vaultHudVisible}
+                      isPlaying={true}
+                      muted={vodWebviewMuted}
+                      volume={vaultVolume}
+                      fitMode={vaultFitMode}
+                      isFullscreen={isVodWebviewFs}
+                      title={activeExternalVod.entry.label || 'External VOD'}
+                      onToggleMute={() => {
+                        setVodWebviewMuted((m) => {
+                          const next = !m;
+                          try {
+                            vodWebviewRef.current?.setAudioMuted?.(next);
+                          } catch {
+                            // ignore
+                          }
+                          return next;
+                        });
+                        bumpVaultHud();
+                      }}
+                      onReload={() => {
+                        try {
+                          vodWebviewRef.current?.reload?.();
+                        } catch {
+                          // ignore
+                        }
+                        bumpVaultHud();
+                      }}
+                      onSnap={() => void handleCaptureFrameFromPlayer()}
+                      onOpenExternal={() => void desktopBridge.openExternal(activeExternalVod.entry.url)}
+                      onToggleFullscreen={toggleVodWebviewFs}
+                      onUserInteraction={bumpVaultHud}
+                    />
                   </div>
                 </div>
               ) : (
                 <>
-                  <div className="relative rounded-2xl overflow-hidden bg-black border border-white/10 max-h-[52vh] flex items-center justify-center">
+                  <div
+                    ref={vaultPlayerContainerRef}
+                    onMouseMove={bumpVaultHud}
+                    onMouseLeave={hideVaultHud}
+                    className={`relative rounded-2xl overflow-hidden bg-black border border-white/10 flex items-center justify-center group ${
+                      isVaultPlayerFs ? 'w-screen h-screen rounded-none border-0' : 'max-h-[52vh]'
+                    }`}
+                  >
+                    {vaultShutterNonce > 0 && (
+                      <div
+                        key={`vault-shutter-${vaultShutterNonce}`}
+                        aria-hidden="true"
+                        className="animate-shutter-flash absolute inset-0 pointer-events-none z-20 rounded-2xl"
+                      />
+                    )}
                     <video
                       key={activeVideo?.filePath || activeExternalVod?.entry.id || 'player'}
                       ref={videoRef}
@@ -4665,12 +5187,28 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                           ? activeExternalVod.streamUrl
                           : undefined)
                       }
-                      controls
                       autoPlay
+                      playsInline
                       disablePictureInPicture={false}
-                      className="w-full max-h-[52vh] object-contain"
+                      onClick={() => {
+                        const vid = videoRef.current;
+                        if (!vid) return;
+                        if (vid.paused) void vid.play().catch(() => {});
+                        else vid.pause();
+                        bumpVaultHud();
+                      }}
+                      onDoubleClick={() => {
+                        toggleVaultPlayerFs();
+                        bumpVaultHud();
+                      }}
+                      className={`w-full cursor-pointer ${
+                        isVaultPlayerFs ? 'h-full' : 'max-h-[52vh]'
+                      } ${vaultFitMode === 'cover' ? 'object-cover' : 'object-contain'}`}
                       onLoadedMetadata={(e) => {
                         const vid = e.currentTarget;
+                        vid.volume = vaultVolume;
+                        vid.muted = vaultMuted;
+                        vid.playbackRate = playbackRate;
                         const dur = vid.duration;
                         if (resumeSeekAfterRenameRef.current !== null) {
                           const targetSeek = resumeSeekAfterRenameRef.current;
@@ -4736,6 +5274,77 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                           notify(`Could not play video file: ${activeVideo.fileName}`, 'error');
                         }
                       }}
+                    />
+                    <WatchPulsePlayerHud
+                      mode="vod"
+                      visible={vaultHudVisible}
+                      isPlaying={isPlaying}
+                      muted={vaultMuted}
+                      volume={vaultVolume}
+                      fitMode={vaultFitMode}
+                      isFullscreen={isVaultPlayerFs}
+                      title={
+                        activeVideo?.fileName || activeExternalVod?.entry.label || 'Vault Video'
+                      }
+                      currentTime={currentTime}
+                      duration={videoDuration}
+                      markers={activeVideo?.markers || activeExternalVod?.entry.chapters || []}
+                      viewerTimeline={activeViewerTimeline}
+                      playbackRate={playbackRate}
+                      onTogglePlay={() => {
+                        const v = videoRef.current;
+                        if (!v) return;
+                        if (v.paused) void v.play().catch(() => {});
+                        else v.pause();
+                        bumpVaultHud();
+                      }}
+                      onSeekTo={(sec) => {
+                        seekTo(sec);
+                        bumpVaultHud();
+                      }}
+                      onSeekBy={(delta) => {
+                        seekTo(currentTime + delta);
+                        bumpVaultHud();
+                      }}
+                      onToggleMute={() => {
+                        setVaultMuted((prev) => {
+                          const next = !prev;
+                          if (videoRef.current) videoRef.current.muted = next;
+                          return next;
+                        });
+                        bumpVaultHud();
+                      }}
+                      onChangeVolume={(nextVol) => {
+                        const clamped = setPersistentPlayerVolume(nextVol);
+                        setVaultVolume(clamped);
+                        const shouldMute = clamped <= 0;
+                        setVaultMuted(shouldMute);
+                        if (videoRef.current) {
+                          videoRef.current.volume = clamped;
+                          videoRef.current.muted = shouldMute;
+                        }
+                        bumpVaultHud();
+                      }}
+                      onSelectPlaybackRate={(rate) => {
+                        setPlaybackRate(rate);
+                        if (videoRef.current) videoRef.current.playbackRate = rate;
+                        bumpVaultHud();
+                      }}
+                      onToggleFit={() => {
+                        setVaultFitMode((m) => (m === 'contain' ? 'cover' : 'contain'));
+                        bumpVaultHud();
+                      }}
+                      onSnap={() => void handleCaptureFrameFromPlayer()}
+                      onTogglePip={
+                        hasNativeVideoPlayer &&
+                        (desktopBridge.isElectron() ||
+                          (typeof document !== 'undefined' && document.pictureInPictureEnabled))
+                          ? () => void handleToggleVideoPip()
+                          : undefined
+                      }
+                      isPipActive={isVideoPipActive}
+                      onToggleFullscreen={toggleVaultPlayerFs}
+                      onUserInteraction={bumpVaultHud}
                     />
                   </div>
 
@@ -4890,6 +5499,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                     endSec={trimEnd}
                     currentSec={currentTime}
                     markers={sortedActiveMarkers}
+                    viewerTimeline={activeViewerTimeline}
                     onScrubbingChange={(scrubbing) => {
                       isScrubbingTrimRef.current = scrubbing;
                     }}
@@ -5189,7 +5799,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                         value={newChapterDesc}
                         onChange={(e) => setNewChapterDesc(e.target.value)}
                         placeholder="Short scene description..."
-                        className="studio-input text-xs py-1 px-2.5 w-48"
+                        className="studio-input text-xs py-1 px-2.5 w-44"
                       />
                       <button
                         type="submit"
@@ -5201,10 +5811,57 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                     </form>
                   </div>
 
-                  {sortedActiveMarkers.length > 0 && (
+                  {presentSpikeKinds.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <button
+                        type="button"
+                        onClick={() => setChapterKindFilter('all')}
+                        className={`px-2 py-0.5 rounded-full border transition-colors ${
+                          chapterKindFilter === 'all'
+                            ? 'bg-indigo-500/25 border-indigo-400/50 text-white'
+                            : 'bg-white/[0.03] border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        All ({sortedActiveMarkers.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setChapterKindFilter('manual')}
+                        className={`px-2 py-0.5 rounded-full border flex items-center gap-1 transition-colors ${
+                          chapterKindFilter === 'manual'
+                            ? 'bg-pink-500/25 border-pink-400/50 text-pink-100'
+                            : 'bg-white/[0.03] border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <span className="w-2 h-2 rounded-full" style={{ backgroundColor: DEFAULT_USER_CHAPTER_COLOR }} />
+                        Chapters
+                      </button>
+                      {presentSpikeKinds.map((sk) => {
+                        const meta = SPIKE_CATEGORY_META[sk];
+                        const active = chapterKindFilter === sk;
+                        return (
+                          <button
+                            key={sk}
+                            type="button"
+                            onClick={() => setChapterKindFilter(sk)}
+                            className={`px-2 py-0.5 rounded-full border flex items-center gap-1 transition-colors ${
+                              active
+                                ? 'bg-white/15 border-white/35 text-white'
+                                : 'bg-white/[0.03] border-white/10 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            <span className="w-2 h-2 rounded-full" style={{ backgroundColor: meta.color }} />
+                            {meta.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {filteredActiveMarkers.length > 0 && (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1">
-                      {sortedActiveMarkers.map((mk, idx) => {
-                        const nextChapter = sortedActiveMarkers[idx + 1];
+                      {filteredActiveMarkers.map((mk, idx) => {
+                        const nextChapter = filteredActiveMarkers[idx + 1];
                         const hasExplicitEnd =
                           typeof mk.endSec === 'number' && mk.endSec > mk.offsetSec;
                         const isWebview = activeExternalVod?.streamType === 'webview';
@@ -5220,6 +5877,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                             ? nextChapter.offsetSec
                             : Math.max(videoDuration, activeVideo?.durationSec || mk.offsetSec);
                         const spanDur = Math.max(0, chapterSpanEnd - mk.offsetSec);
+                        const chapterColor = getChapterDisplayColor(mk);
 
                         if (editingChapterId === mk.id) {
                           return (
@@ -5253,13 +5911,17 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                                   className="studio-input text-xs py-1 px-2 flex-1"
                                 />
                               </div>
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <input
                                   type="text"
                                   value={editChapterDesc}
                                   onChange={(e) => setEditChapterDesc(e.target.value)}
                                   placeholder="Short scene description..."
-                                  className="studio-input text-xs py-1 px-2 flex-1"
+                                  className="studio-input text-xs py-1 px-2 flex-1 min-w-[120px]"
+                                />
+                                <ChapterColorPicker
+                                  value={editChapterColor}
+                                  onChange={setEditChapterColor}
                                 />
                                 <button
                                   type="submit"
@@ -5283,10 +5945,20 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                         return (
                           <div
                             key={mk.id}
+                            style={{
+                              borderColor: isCurrentChapter
+                                ? chapterColor
+                                : hexToRgba(chapterColor, 0.32),
+                              backgroundColor: isCurrentChapter
+                                ? hexToRgba(chapterColor, 0.14)
+                                : undefined,
+                            }}
                             className={`flex items-start justify-between gap-2 p-2 rounded-xl border transition-colors ${
-                              isCurrentChapter
-                                ? 'bg-indigo-500/15 border-indigo-400/50'
-                                : 'bg-black/25 border-white/10 hover:border-white/20'
+                              flashedChapterId === mk.id
+                                ? 'animate-chapter-flash'
+                                : isCurrentChapter
+                                  ? ''
+                                  : 'bg-black/25 hover:bg-black/35'
                             }`}
                           >
                             <button
@@ -5299,12 +5971,29 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                                   );
                                 } else {
                                   seekTo(mk.offsetSec);
+                                  setFlashedChapterId(mk.id);
+                                  window.setTimeout(
+                                    () => setFlashedChapterId((prev) => (prev === mk.id ? null : prev)),
+                                    650
+                                  );
                                 }
                               }}
                               className="flex-1 min-w-0 text-left group"
                             >
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-200 font-mono text-[10px] font-semibold">
+                                <span
+                                  aria-hidden="true"
+                                  style={{ backgroundColor: chapterColor }}
+                                  className="w-2 h-2 rounded-full shrink-0"
+                                />
+                                <span
+                                  style={{
+                                    backgroundColor: hexToRgba(chapterColor, 0.2),
+                                    color: chapterColor,
+                                    borderColor: hexToRgba(chapterColor, 0.4),
+                                  }}
+                                  className="px-1.5 py-0.5 rounded border font-mono text-[10px] font-semibold"
+                                >
                                   {formatDuration(mk.offsetSec)}
                                   {hasExplicitEnd ? ` → ${formatDuration(mk.endSec!)}` : ''}
                                 </span>
@@ -5328,7 +6017,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                               {activeVideo && (
                                 <button
                                   type="button"
-                                  onClick={() => handleClipChapter(mk, idx)}
+                                  onClick={() => handleClipChapter(mk, sortedActiveMarkers.indexOf(mk))}
                                   title="Load chapter into clip trimmer"
                                   className="p-1 rounded-md text-slate-400 hover:text-amber-300 hover:bg-amber-500/15"
                                 >
@@ -5487,8 +6176,12 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       {/* Snapshot Lightbox */}
       {lightboxSnap && (
         <div
-          onClick={() => setLightboxSnap(null)}
-          className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4 sm:p-8"
+          onClick={closeLightbox}
+          className={`fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-4 sm:p-8 ${
+            lightboxClosing
+              ? 'animate-modal-backdrop-out pointer-events-none'
+              : 'animate-modal-backdrop-in'
+          }`}
         >
           {openedModelSnapshots.length > 1 && (
             <button
@@ -5507,7 +6200,25 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
 
           <div
             onClick={(e) => e.stopPropagation()}
-            className="max-w-5xl w-full liquid-panel rounded-2xl border border-white/15 overflow-hidden relative"
+            style={(() => {
+              const delta = computeModalOriginDelta(lightboxOrigin);
+              return delta
+                ? ({
+                    '--modal-origin-dx': `${delta.dx}px`,
+                    '--modal-origin-dy': `${delta.dy}px`,
+                    contain: 'layout style',
+                  } as React.CSSProperties)
+                : ({ contain: 'layout style' } as React.CSSProperties);
+            })()}
+            className={`max-w-5xl w-full liquid-panel rounded-2xl border border-white/15 overflow-hidden relative ${
+              lightboxClosing
+                ? lightboxOrigin
+                  ? 'animate-modal-morph-out'
+                  : 'animate-modal-panel-out'
+                : lightboxOrigin
+                  ? 'animate-modal-morph-in'
+                  : 'animate-modal-panel-in'
+            }`}
           >
             <div className="px-4 py-2.5 border-b border-white/10 flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -5562,7 +6273,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => setLightboxSnap(null)}
+                  onClick={closeLightbox}
                   className="p-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300"
                 >
                   <X className="w-4 h-4" />
@@ -5570,9 +6281,10 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               </div>
             </div>
             <img
+              key={lightboxSnap.filePath}
               src={lightboxSnap.mediaUrl}
               alt={lightboxSnap.username}
-              className="w-full max-h-[80vh] object-contain bg-black"
+              className="animate-fade-in w-full max-h-[80vh] object-contain bg-black"
             />
           </div>
 

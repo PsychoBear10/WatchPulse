@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   RotateCcw,
@@ -29,6 +29,24 @@ export const RecyclingBinModal: React.FC<RecyclingBinModalProps> = ({
 
   const [search, setSearch] = useState('');
   const [confirmEmpty, setConfirmEmpty] = useState(false);
+  const [exitingId, setExitingId] = useState<string | null>(null);
+  const tuckTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (tuckTimerRef.current !== null) window.clearTimeout(tuckTimerRef.current);
+    };
+  }, []);
+
+  const runTuckAction = (modelId: string, fn: () => void) => {
+    if (exitingId) return;
+    setExitingId(modelId);
+    tuckTimerRef.current = window.setTimeout(() => {
+      tuckTimerRef.current = null;
+      setExitingId(null);
+      fn();
+    }, 180);
+  };
 
   const retentionDays = data.settings.trashRetentionDays || 45;
   const trashed = data.trashedModels ?? [];
@@ -157,7 +175,9 @@ export const RecyclingBinModal: React.FC<RecyclingBinModalProps> = ({
               return (
                 <div
                   key={model.id}
-                  className="p-3 rounded-xl bg-[#161B27] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3"
+                  className={`p-3 rounded-xl bg-[#161B27] border border-white/[0.08] flex flex-wrap items-center justify-between gap-3 ${
+                    exitingId === model.id ? 'animate-card-tuck' : ''
+                  }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <ModelAvatar
@@ -191,17 +211,19 @@ export const RecyclingBinModal: React.FC<RecyclingBinModalProps> = ({
                   <div className="flex items-center gap-2 shrink-0">
                     <button
                       type="button"
-                      onClick={() => restoreFromTrash([model.id])}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/35"
+                      disabled={exitingId === model.id}
+                      onClick={() => runTuckAction(model.id, () => restoreFromTrash([model.id]))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 border border-emerald-500/35 disabled:opacity-45"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       Restore
                     </button>
                     <button
                       type="button"
-                      onClick={() => permanentlyDeleteTrashed([model.id])}
+                      disabled={exitingId === model.id}
+                      onClick={() => runTuckAction(model.id, () => permanentlyDeleteTrashed([model.id]))}
                       title="Delete permanently right now"
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/10 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-rose-500/10 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 disabled:opacity-45"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       Purge

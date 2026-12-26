@@ -32,6 +32,7 @@ import {
   SnapshotCapturedEvent,
   StrikeSource,
   ThemeMode,
+  ThemePalette,
   TierDefinition,
   ToastNotice,
   UndoEntry,
@@ -41,6 +42,10 @@ import {
   computeActivitySummary,
   recordPresenceTick,
 } from '../utils/activityStats';
+import {
+  applyDvrSessionTelemetryToModel,
+  applyLiveViewerSampleToModel,
+} from '../utils/viewerTelemetry';
 import {
   applyModelStrike,
   clampStrikeScore,
@@ -66,6 +71,7 @@ import {
   evaluateVaultStorageHealth,
 } from '../utils/vaultStorageHealth';
 import { buildOriginalProfileUrl, isLikelyUrl, normalizeExternalUrl, sanitizeUsername } from '../utils/sanitizer';
+import { ThemeRevealOrigin, runThemeCircularReveal } from '../utils/viewTransition';
 
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -230,7 +236,8 @@ interface AppContextValue {
   reorderTiers: (orderedIds: string[]) => void;
   deleteTier: (id: string, reassignToTierId: string) => void;
   updateSettings: (patch: Partial<AppSettings>) => void;
-  setThemeMode: (mode: ThemeMode) => void;
+  setThemeMode: (mode: ThemeMode, origin?: ThemeRevealOrigin) => void;
+  setThemePalette: (palette: ThemePalette, origin?: ThemeRevealOrigin) => void;
   restoreBackupData: (rawData: AppData) => void;
   loadDemoModels: () => number;
 
@@ -414,6 +421,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   const pollSeqRef = useRef(0);
   const initialPollDoneRef = useRef(false);
   const liveRoomsRef = useRef<Record<string, LiveRoomInfo>>({});
+  const liveViewerSpikesRef = useRef<
+    Map<string, { baseline: number; lastSpikeMs: number }>
+  >(new Map());
   liveRoomsRef.current = liveRoomsByUsername;
   const lastPresenceFlushRef = useRef(0);
   const latestDataRef = useRef<AppData>(data);
@@ -1639,23 +1649,72 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     [commitData]
   );
 
+  const triggerThemeCrossWash = useCallback(() => {
+    if (typeof document !== 'undefined') {
+      const root = document.documentElement;
+      root.setAttribute('data-theme-switching', 'true');
+      window.setTimeout(() => {
+        root.removeAttribute('data-theme-switching');
+      }, 320);
+    }
+  }, []);
+
   const setThemeMode = useCallback(
-    (mode: ThemeMode) => {
+    (mode: ThemeMode, origin?: ThemeRevealOrigin) => {
       desktopBridge.writeDiagnosticLog({
         level: 'INFO',
         source: 'ui',
         event: 'Changed theme mode',
         details: { mode },
       });
-      updateSettings({ themeMode: mode });
+      const didCircularReveal = runThemeCircularReveal(() => {
+        if (typeof document !== 'undefined') {
+          document.documentElement.setAttribute('data-theme', mode);
+        }
+        updateSettings({ themeMode: mode });
+      }, origin);
+      if (!didCircularReveal) {
+        triggerThemeCrossWash();
+      }
     },
-    [updateSettings]
+    [triggerThemeCrossWash, updateSettings]
+  );
+
+  const setThemePalette = useCallback(
+    (palette: ThemePalette, origin?: ThemeRevealOrigin) => {
+      desktopBridge.writeDiagnosticLog({
+        level: 'INFO',
+        source: 'ui',
+        event: 'Changed color palette',
+        details: { palette },
+      });
+      const didCircularReveal = runThemeCircularReveal(() => {
+        if (typeof document !== 'undefined') {
+          document.documentElement.setAttribute('data-palette', palette);
+        }
+        updateSettings({ themePalette: palette });
+      }, origin);
+      if (!didCircularReveal) {
+        triggerThemeCrossWash();
+      }
+    },
+    [triggerThemeCrossWash, updateSettings]
   );
 
   useEffect(() => {
-    const mode = data.settings.themeMode || 'dark';
+    const mode = data.settings.themeMode === 'light' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', mode);
   }, [data.settings.themeMode]);
+
+  useEffect(() => {
+    const palette = data.settings.themePalette || 'smoky_lavender';
+    document.documentElement.setAttribute('data-palette', palette);
+  }, [data.settings.themePalette]);
+
+  useEffect(() => {
+    const bgPreset = data.settings.backgroundPreset || 'nebula_blooms';
+    document.documentElement.setAttribute('data-bg-preset', bgPreset);
+  }, [data.settings.backgroundPreset]);
 
   const restoreBackupData = useCallback(
     (rawData: AppData) => {
@@ -1787,15 +1846,47 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
       const matchedSet = new Set(rooms.map((r) => r.username.toLowerCase()));
       if (matchedSet.size > 0) {
+        const nowTickMs = nowDate.getTime();
         commitData((prev) => ({
           ...prev,
           models: prev.models.map((m) => {
-            const room = nextRooms[m.username.toLowerCase()];
-            if (!room || !matchedSet.has(m.username.toLowerCase())) return m;
+            const uname = m.username.toLowerCase();
+            const room = nextRooms[uname];
+            if (!room || !matchedSet.has(uname)) return m;
             const nextLiveTags = extractLiveRoomTags(room);
             const tagsChanged = !areTagListsEqual(m.liveTags, nextLiveTags);
+            const viewers = room.numUsers || 0;
+            let spikeInc = 0;
+            if (viewers > 0) {
+              const prevTrack = liveViewerSpikesRef.current.get(uname);
+              if (prevTrack) {
+                const base = prevTrack.baseline;
+                const delta = viewers - base;
+                if (
+                  base > 0 &&
+                  viewers >= base * 1.18 &&
+                  delta >= 15 &&
+                  nowTickMs - prevTrack.lastSpikeMs >= 120_000
+                ) {
+                  spikeInc = 1;
+                  prevTrack.lastSpikeMs = nowTickMs;
+                }
+                prevTrack.baseline = Math.round(base * 0.7 + viewers * 0.3);
+              } else {
+                liveViewerSpikesRef.current.set(uname, {
+                  baseline: viewers,
+                  lastSpikeMs: -1,
+                });
+              }
+            }
+            const withViewers = applyLiveViewerSampleToModel(
+              m,
+              viewers,
+              nowDate,
+              spikeInc
+            );
             return {
-              ...m,
+              ...withViewers,
               lastSeenLiveAt: nowIso,
               presenceHours: recordPresenceTick(m.presenceHours, 1, nowDate),
               ...(tagsChanged
@@ -2020,12 +2111,43 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           (prev) => ({
             ...prev,
             models: prev.models.map((m) => {
-              const room = matchedMap[m.username.toLowerCase()];
+              const uname = m.username.toLowerCase();
+              const room = matchedMap[uname];
               if (!room) return m;
               const nextLiveTags = extractLiveRoomTags(room);
               const tagsChanged = !areTagListsEqual(m.liveTags, nextLiveTags);
+              const viewers = room.numUsers || 0;
+              let spikeInc = 0;
+              if (viewers > 0) {
+                const prevTrack = liveViewerSpikesRef.current.get(uname);
+                if (prevTrack) {
+                  const base = prevTrack.baseline;
+                  const delta = viewers - base;
+                  if (
+                    base > 0 &&
+                    viewers >= base * 1.18 &&
+                    delta >= 15 &&
+                    nowMs - prevTrack.lastSpikeMs >= 120_000
+                  ) {
+                    spikeInc = 1;
+                    prevTrack.lastSpikeMs = nowMs;
+                  }
+                  prevTrack.baseline = Math.round(base * 0.7 + viewers * 0.3);
+                } else {
+                  liveViewerSpikesRef.current.set(uname, {
+                    baseline: viewers,
+                    lastSpikeMs: -1,
+                  });
+                }
+              }
+              const withViewers = applyLiveViewerSampleToModel(
+                m,
+                viewers,
+                nowDate,
+                spikeInc
+              );
               return {
-                ...m,
+                ...withViewers,
                 lastSeenLiveAt: nowIso,
                 presenceHours: recordPresenceTick(
                   m.presenceHours,
@@ -2451,6 +2573,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         const audioTag = evt.item.hasAudio ? 'Audio + Video' : 'Video';
         const prefix = evt.recovered ? 'Recovered MP4' : 'Saved MP4';
         notify(`${prefix} for @${evt.username} (${audioTag})`, 'success');
+        const finishedItem = evt.item;
+        const targetLower = evt.username.toLowerCase();
+        commitData((prev) => ({
+          ...prev,
+          models: prev.models.map((m) =>
+            m.username.toLowerCase() === targetLower
+              ? applyDvrSessionTelemetryToModel(m, {
+                  viewerPeak: finishedItem.viewerPeak,
+                  markers: finishedItem.markers,
+                  finishedAtIso: finishedItem.createdAt,
+                })
+              : m
+          ),
+        }));
       }
     });
 
@@ -2998,6 +3134,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       deleteTier,
       updateSettings,
       setThemeMode,
+      setThemePalette,
       restoreBackupData,
       loadDemoModels,
       dvrStatus,
@@ -3067,6 +3204,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       deleteTier,
       updateSettings,
       setThemeMode,
+      setThemePalette,
       restoreBackupData,
       loadDemoModels,
       dvrStatus,

@@ -7,11 +7,11 @@ import {
   Plus,
   Search,
   Table2,
-  Trash2,
   X,
   Zap,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { HoldToDeleteButton } from '../common/HoldToDeleteButton';
 import { ModelRecord } from '../../types/models';
 import {
   DEFAULT_REVIEW_SPREAD_DAYS,
@@ -23,6 +23,7 @@ import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LinkPillGroup } from '../common/LinkPillGroup';
 import { ModelAvatar } from '../common/ModelAvatar';
 import { TagFilterDropdown } from '../common/TagFilterDropdown';
+import { useFlipGrid } from '../../hooks/useFlipGrid';
 
 interface KanbanViewProps {
   onEditModel: (model: ModelRecord) => void;
@@ -31,7 +32,7 @@ interface KanbanViewProps {
   onOpenTriageDeck?: () => void;
   onOpenDataGrid?: () => void;
   onJumpToDeckForTier: (tierId: string) => void;
-  onRequestDelete: (models: ModelRecord[]) => void;
+  onRequestDelete: (models: ModelRecord[], options?: { skipConfirm?: boolean }) => void;
 }
 
 interface ColumnDef {
@@ -115,6 +116,16 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
   const [draggedModelId, setDraggedModelId] = useState<string | null>(null);
   const [dragOverColumnId, setDragOverColumnId] = useState<string | null>(null);
   const [dragOverCardId, setDragOverCardId] = useState<string | null>(null);
+  const [recentlyDroppedId, setRecentlyDroppedId] = useState<string | null>(null);
+  const dropTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (dropTimerRef.current !== null) {
+        window.clearTimeout(dropTimerRef.current);
+      }
+    };
+  }, []);
 
   const reviewHelper = useMemo(
     () =>
@@ -191,6 +202,15 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
     return counts;
   }, [data.models, validColIdSet]);
 
+  const kanbanFlipSig = useMemo(
+    () =>
+      columns
+        .map((c) => `${c.id}:${(modelsByColumn.get(c.id) || []).map((m) => m.id).join(',')}`)
+        .join('|'),
+    [columns, modelsByColumn]
+  );
+  const boardRef = useFlipGrid<HTMLDivElement>(kanbanFlipSig, 280);
+
   const handleDragStart = (e: React.DragEvent, modelId: string) => {
     const target = e.target as HTMLElement | null;
     if (
@@ -255,11 +275,15 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
       moveModelToTier(modelId, targetColId, insertIndex);
     }
 
+    setRecentlyDroppedId(modelId);
+    if (dropTimerRef.current !== null) window.clearTimeout(dropTimerRef.current);
+    dropTimerRef.current = window.setTimeout(() => setRecentlyDroppedId(null), 550);
+
     handleDragEnd();
   };
 
   const handleDeleteCard = (model: ModelRecord) => {
-    onRequestDelete([model]);
+    onRequestDelete([model], { skipConfirm: true });
   };
 
   const hasActiveFilter =
@@ -381,7 +405,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
 
       {/* Columns Scroller */}
       <div className="flex-1 overflow-x-auto overflow-y-hidden p-4">
-        <div className="flex gap-4 h-full min-w-max">
+        <div ref={boardRef} className="flex gap-4 h-full min-w-max">
           {columns.map((col) => {
             const colCards = modelsByColumn.get(col.id) ?? [];
             const totalInCol = totalByColumn.get(col.id) ?? 0;
@@ -444,7 +468,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                       >
                         <Play className="w-3 h-3" />
                       </button>
-                    )}
+                      )}
                   </div>
                 </div>
 
@@ -471,6 +495,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                     <>
                       {visibleCards.map((model) => {
                       const isDragging = draggedModelId === model.id;
+                      const isRecentlyDropped = recentlyDroppedId === model.id;
                       const isInsertTarget =
                         dragOverCardId === model.id && draggedModelId !== model.id;
 
@@ -478,6 +503,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                         <article
                           key={model.id}
                           id={`kanban-card-${model.id}`}
+                          data-flip-id={model.id}
                           draggable
                           onDragStart={(e) => handleDragStart(e, model.id)}
                           onDragEnd={handleDragEnd}
@@ -491,12 +517,14 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                               setDragOverCardId(model.id);
                             }
                           }}
-                          className={`group rounded-xl liquid-glass border p-3 space-y-2.5 cursor-grab active:cursor-grabbing transition-all hover:border-white/25 hover:shadow-elevation ${
+                          className={`group rounded-xl liquid-glass border p-3 space-y-2.5 cursor-grab active:cursor-grabbing transition-[border-color,opacity,box-shadow] duration-200 hover:border-white/25 hover:shadow-elevation ${
                             isDragging
-                              ? 'opacity-40 scale-[0.98] border-indigo-400/50'
-                              : isInsertTarget
-                                ? 'border-t-2 border-t-indigo-400 border-white/15 pt-2.5'
-                                : 'border-white/[0.08]'
+                              ? 'opacity-45 scale-[1.03] rotate-[1deg] shadow-2xl border-indigo-400/70'
+                              : isRecentlyDropped
+                                ? 'animate-strike-pop border-indigo-400/70 ring-2 ring-indigo-400/40 shadow-[0_0_20px_rgba(99,102,241,0.3)]'
+                                : isInsertTarget
+                                  ? 'border-t-2 border-t-indigo-400 border-white/15 pt-2.5'
+                                  : 'border-white/[0.08]'
                           }`}
                         >
                           {/* Top Row: Grip + Avatar + Name + Edit/Delete */}
@@ -522,7 +550,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                                       title="Offline"
                                       className="w-2 h-2 rounded-full bg-slate-600/70 shrink-0"
                                     />
-                                  )}
+                                    )}
                                   <span className="text-xs font-semibold text-white truncate">
                                     {model.displayName || model.username}
                                   </span>
@@ -554,7 +582,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                                             {st.offlineBadgeLabel}
                                           </span>
                                         )
-                                      )}
+                                        )}
                                       {isDue && (
                                         <span
                                           title={`Due for periodic re-sort (Cadence + ${st.spreadOffsetDays}d random spread)`}
@@ -562,7 +590,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                                         >
                                           Re-sort Due
                                         </span>
-                                      )}
+                                        )}
                                     </div>
                                   );
                                 })()}
@@ -586,14 +614,12 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                               >
                                 <Pencil className="w-3.5 h-3.5" />
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteCard(model)}
-                                title="Delete card"
+                              <HoldToDeleteButton
+                                compact
+                                onConfirmDelete={() => handleDeleteCard(model)}
+                                title="Left-click & hold 5s to delete card"
                                 className="p-1 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                              />
                             </div>
                           </div>
 
@@ -632,16 +658,16 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                                       .length -
                                     4}
                                 </span>
-                              )}
+                                )}
                             </div>
-                          )}
+                            )}
 
                           {/* Notes snippet */}
                           {model.notes.trim() && (
                             <p className="text-[11px] text-slate-400 line-clamp-2 leading-relaxed">
                               {model.notes}
                             </p>
-                          )}
+                            )}
 
                           {/* Compact Links */}
                           <div className="pt-0.5">
@@ -693,7 +719,7 @@ export const KanbanView: React.FC<KanbanViewProps> = ({
                       >
                         <span>Show more ({colCards.length - visibleLimit} remaining)</span>
                       </button>
-                    )}
+                      )}
                   </>
                 )}
                 </div>

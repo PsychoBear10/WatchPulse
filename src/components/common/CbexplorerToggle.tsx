@@ -51,7 +51,7 @@ export const CbexplorerToggle: React.FC<CbexplorerToggleProps> = ({
       role="switch"
       aria-checked={checked}
       onClick={handleClick}
-      className={`group flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border text-left transition-all ${
+      className={`wp-toggle-btn group flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl border text-left transition-all ${
         checked
           ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200 shadow-[0_0_20px_-6px_rgba(16,185,129,0.45)]'
           : 'bg-white/[0.03] border-white/10 text-slate-300 hover:bg-white/[0.06] hover:border-white/20'
@@ -71,7 +71,7 @@ export const CbexplorerToggle: React.FC<CbexplorerToggleProps> = ({
         }`}
       >
         <div
-          className={`w-3.5 h-3.5 rounded-full bg-white shadow transition-transform ${
+          className={`wp-toggle-thumb w-3.5 h-3.5 rounded-full bg-white shadow ${
             checked ? 'translate-x-3.5' : 'translate-x-0'
           }`}
         />

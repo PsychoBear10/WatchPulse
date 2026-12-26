@@ -21,6 +21,12 @@ import { PipWindowView } from './components/views/PipWindowView';
 import { RapidSorterView } from './components/views/RapidSorterView';
 import { AppProvider, useAppStore } from './store/useAppStore';
 import { ActiveView, ModelRecord } from './types/models';
+import {
+  OriginRect,
+  VIEW_TRANSITION_ORDER,
+  getTransitionDirection,
+  runViewTransition,
+} from './utils/viewTransition';
 import { desktopBridge } from './services/bridge';
 
 const ACTIVE_VIEW_TELEMETRY_FEATURE: Record<ActiveView, string> = {
@@ -55,6 +61,7 @@ const StudioShell: React.FC = () => {
   const [scheduleMatrixOpen, setScheduleMatrixOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [settingsOriginRect, setSettingsOriginRect] = useState<OriginRect | null>(null);
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
   const [welcomeTourOpen, setWelcomeTourOpen] = useState(false);
   const [editingModelId, setEditingModelId] = useState<string | null>(null);
@@ -128,21 +135,52 @@ const StudioShell: React.FC = () => {
     Boolean(editingModel) ||
     pendingDeleteModels.length > 0;
 
-  const openSettings = (tab: SettingsTab = 'general') => {
+  const resolveSettingsTriggerRect = (explicit?: OriginRect | null): OriginRect | null => {
+    if (explicit) return explicit;
+    if (typeof document === 'undefined') return null;
+    const btn = document.querySelector('[data-tour="topnav-settings"]');
+    if (!btn) return null;
+    const r = btn.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  };
+
+  const navigateView = (nextView: ActiveView, extraUpdate?: () => void) => {
+    const dir = getTransitionDirection(
+      VIEW_TRANSITION_ORDER[activeView] ?? 0,
+      VIEW_TRANSITION_ORDER[nextView] ?? 0
+    );
+    runViewTransition(
+      () => {
+        extraUpdate?.();
+        setActiveView(nextView);
+      },
+      { direction: dir, scope: 'main' }
+    );
+  };
+
+  const openSettings = (tab: SettingsTab = 'general', originRect?: OriginRect | null) => {
+    setSettingsOriginRect(resolveSettingsTriggerRect(originRect));
     setSettingsTab(tab);
     setSettingsOpen(true);
   };
 
+  const closeSettings = () => {
+    setSettingsOriginRect(resolveSettingsTriggerRect());
+    setSettingsOpen(false);
+  };
+
   const openBlendedLiveView = (model: ModelRecord, fromView: ActiveView) => {
-    setActiveLiveModelId(model.id);
-    setReturnViewFromLive(fromView);
-    setActiveView('live');
+    navigateView('live', () => {
+      setActiveLiveModelId(model.id);
+      setReturnViewFromLive(fromView);
+    });
   };
 
   const openTriageDefault = () => {
-    setReturnViewFromLive(null);
-    updateSettings({ deckSourceFilter: '__due__' });
-    setActiveView('sorter');
+    navigateView('sorter', () => {
+      setReturnViewFromLive(null);
+      updateSettings({ deckSourceFilter: '__due__' });
+    });
   };
 
   const initialDeckResetDoneRef = useRef(false);
@@ -154,9 +192,12 @@ const StudioShell: React.FC = () => {
     }
   }, [data.settings.deckSourceFilter, isLoaded, updateSettings]);
 
-  const requestDeleteModels = (targets: ModelRecord[]) => {
+  const requestDeleteModels = (
+    targets: ModelRecord[],
+    options?: { skipConfirm?: boolean }
+  ) => {
     if (targets.length === 0) return;
-    if (!data.settings.confirmDelete) {
+    if (options?.skipConfirm || !data.settings.confirmDelete) {
       deleteModels(targets.map((m) => m.id));
       return;
     }
@@ -179,18 +220,19 @@ const StudioShell: React.FC = () => {
       <TopNav
         activeView={activeView}
         onChangeView={(view) => {
-          if (view !== 'live') {
-            setReturnViewFromLive(null);
-            setReturnStageNonce(0);
-          }
-          if (view === 'vault') {
-            setVaultModelFilter(null);
-          }
           if (view === 'sorter') {
             openTriageDefault();
             return;
           }
-          setActiveView(view);
+          navigateView(view, () => {
+            if (view !== 'live') {
+              setReturnViewFromLive(null);
+              setReturnStageNonce(0);
+            }
+            if (view === 'vault') {
+              setVaultModelFilter(null);
+            }
+          });
         }}
         backgroundStageModel={
           backgroundStageModel
@@ -203,53 +245,63 @@ const StudioShell: React.FC = () => {
             : null
         }
         onReturnToBackgroundStage={() => {
-          setReturnStageNonce((n) => n + 1);
-          setActiveView('live');
+          navigateView('live', () => setReturnStageNonce((n) => n + 1));
         }}
         onStopBackgroundStage={() => setBackgroundStageEnabled(false)}
         onOpenReleaseNotes={() => setReleaseNotesOpen(true)}
         onOpenImport={() => setImportOpen(true)}
         onOpenExport={() => setExportOpen(true)}
         onOpenTrash={() => setTrashOpen(true)}
-        onOpenSettings={() => openSettings('general')}
+        onOpenSettings={(originRect) => openSettings('general', originRect)}
+        settingsOpen={settingsOpen}
       />
 
-      <main className="flex-1 flex flex-col min-h-0 overflow-hidden relative z-[1] isolate">
+      <main className="app-view-stage flex-1 flex flex-col min-h-0 overflow-hidden relative z-[1] isolate">
+        <AppErrorBoundary
+          key={`view-boundary-${activeView}`}
+          scope={`${activeView} View`}
+          onReset={() => setActiveView('home')}
+        >
         {activeView === 'sorter' && (
-          <RapidSorterView
-            hasOpenModal={hasOpenModal}
-            onOpenImport={() => setImportOpen(true)}
-            onOpenTierManager={() => setTierManagerOpen(true)}
-            onOpenDataGrid={() => setActiveView('grid')}
-            onOpenVisualBoard={() => setActiveView('kanban')}
-            onSilentPreview={(model) => openBlendedLiveView(model, 'sorter')}
-            onEditModel={(model) => setEditingModelId(model.id)}
-            onRequestDelete={requestDeleteModels}
-          />
+          <div key="view-sorter" className="flex-1 flex flex-col min-h-0 overflow-hidden">
+            <RapidSorterView
+              hasOpenModal={hasOpenModal}
+              onOpenImport={() => setImportOpen(true)}
+              onOpenTierManager={() => setTierManagerOpen(true)}
+              onOpenDataGrid={() => navigateView('grid')}
+              onOpenVisualBoard={() => navigateView('kanban')}
+              onSilentPreview={(model) => openBlendedLiveView(model, 'sorter')}
+              onEditModel={(model) => setEditingModelId(model.id)}
+              onRequestDelete={requestDeleteModels}
+            />
+          </div>
         )}
         {activeView === 'kanban' && (
-          <KanbanView
-            onEditModel={(model) => setEditingModelId(model.id)}
-            onSilentPreview={(model) => openBlendedLiveView(model, 'kanban')}
-            onOpenImport={() => setImportOpen(true)}
-            onOpenTriageDeck={openTriageDefault}
-            onOpenDataGrid={() => setActiveView('grid')}
-            onRequestDelete={requestDeleteModels}
-            onJumpToDeckForTier={(tierId) => {
-              updateSettings({ deckSourceFilter: tierId });
-              setActiveView('sorter');
-            }}
-          />
+          <div key="view-kanban" className="flex-1 flex flex-col min-h-0 overflow-hidden">
+            <KanbanView
+              onEditModel={(model) => setEditingModelId(model.id)}
+              onSilentPreview={(model) => openBlendedLiveView(model, 'kanban')}
+              onOpenImport={() => setImportOpen(true)}
+              onOpenTriageDeck={openTriageDefault}
+              onOpenDataGrid={() => navigateView('grid')}
+              onRequestDelete={requestDeleteModels}
+              onJumpToDeckForTier={(tierId) => {
+                navigateView('sorter', () => updateSettings({ deckSourceFilter: tierId }));
+              }}
+            />
+          </div>
         )}
         {activeView === 'grid' && (
-          <DataGridView
-            onEditModel={(model) => setEditingModelId(model.id)}
-            onSilentPreview={(model) => openBlendedLiveView(model, 'grid')}
-            onOpenImport={() => setImportOpen(true)}
-            onOpenRapidSorter={openTriageDefault}
-            onOpenVisualBoard={() => setActiveView('kanban')}
-            onRequestDelete={requestDeleteModels}
-          />
+          <div key="view-grid" className="flex-1 flex flex-col min-h-0 overflow-hidden">
+            <DataGridView
+              onEditModel={(model) => setEditingModelId(model.id)}
+              onSilentPreview={(model) => openBlendedLiveView(model, 'grid')}
+              onOpenImport={() => setImportOpen(true)}
+              onOpenRapidSorter={openTriageDefault}
+              onOpenVisualBoard={() => navigateView('kanban')}
+              onRequestDelete={requestDeleteModels}
+            />
+          </div>
         )}
         {(activeView === 'live' || Boolean(backgroundStageModel)) && (
           <div
@@ -272,8 +324,7 @@ const StudioShell: React.FC = () => {
               onOpenImport={() => setImportOpen(true)}
               onOpenScheduleMatrix={() => setScheduleMatrixOpen(true)}
               onJumpToResortDue={() => {
-                updateSettings({ deckSourceFilter: '__due__' });
-                setActiveView('sorter');
+                navigateView('sorter', () => updateSettings({ deckSourceFilter: '__due__' }));
               }}
               returnLabel={
                 returnViewFromLive === 'home'
@@ -290,8 +341,7 @@ const StudioShell: React.FC = () => {
                 returnViewFromLive
                   ? () => {
                       const dest = returnViewFromLive;
-                      setReturnViewFromLive(null);
-                      setActiveView(dest);
+                      navigateView(dest, () => setReturnViewFromLive(null));
                     }
                   : undefined
               }
@@ -299,30 +349,34 @@ const StudioShell: React.FC = () => {
           </div>
         )}
         {activeView === 'home' && (
-          <HomeView
-            onOpenCaseFile={(modelId) => setEditingModelId(modelId)}
-            onOpenStage={(model) => openBlendedLiveView(model, 'home')}
-            onOpenVault={(username) => {
-              setVaultModelFilter(username);
-              setActiveView('vault');
-            }}
-            onAddModel={() => setImportOpen(true)}
-          />
+          <div key="view-home" className="flex-1 flex flex-col min-h-0 overflow-hidden">
+            <HomeView
+              onOpenCaseFile={(modelId) => setEditingModelId(modelId)}
+              onOpenStage={(model) => openBlendedLiveView(model, 'home')}
+              onOpenVault={(username) => {
+                navigateView('vault', () => setVaultModelFilter(username));
+              }}
+              onAddModel={() => setImportOpen(true)}
+            />
+          </div>
         )}
 
         {activeView === 'vault' && (
-          <LocalVaultView
-            initialModelUsername={vaultModelFilter}
-            onClearInitialModel={() => setVaultModelFilter(null)}
-            onOpenDvrSettings={() => openSettings('live')}
-            onOpenModelCaseFile={(username) => {
-              const target = data.models.find(
-                (m) => m.username.toLowerCase() === username.toLowerCase()
-              );
-              if (target) setEditingModelId(target.id);
-            }}
-          />
+          <div key="view-vault" className="flex-1 flex flex-col min-h-0 overflow-hidden">
+            <LocalVaultView
+              initialModelUsername={vaultModelFilter}
+              onClearInitialModel={() => setVaultModelFilter(null)}
+              onOpenDvrSettings={() => openSettings('live')}
+              onOpenModelCaseFile={(username) => {
+                const target = data.models.find(
+                  (m) => m.username.toLowerCase() === username.toLowerCase()
+                );
+                if (target) setEditingModelId(target.id);
+              }}
+            />
+          </div>
         )}
+        </AppErrorBoundary>
       </main>
 
       {/* Modals */}
@@ -337,16 +391,18 @@ const StudioShell: React.FC = () => {
         open={scheduleMatrixOpen}
         onClose={() => setScheduleMatrixOpen(false)}
         onSelectModel={(id) => {
-          setReturnViewFromLive(activeView !== 'live' ? activeView : null);
-          setActiveLiveModelId(id);
-          setReturnStageNonce((n) => n + 1);
-          setActiveView('live');
+          navigateView('live', () => {
+            setReturnViewFromLive(activeView !== 'live' ? activeView : null);
+            setActiveLiveModelId(id);
+            setReturnStageNonce((n) => n + 1);
+          });
         }}
       />
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        onClose={closeSettings}
         initialTab={settingsTab}
+        originRect={settingsOriginRect}
         onOpenReleaseNotes={() => {
           setSettingsOpen(false);
           setReleaseNotesOpen(true);
@@ -364,8 +420,7 @@ const StudioShell: React.FC = () => {
           if (nextView === 'sorter') {
             openTriageDefault();
           } else {
-            setReturnViewFromLive(null);
-            setActiveView(nextView);
+            navigateView(nextView, () => setReturnViewFromLive(null));
           }
         }}
         onOpenImport={() => setImportOpen(true)}
@@ -390,8 +445,7 @@ const StudioShell: React.FC = () => {
         onRequestDelete={requestDeleteModels}
         onOpenVaultForModel={(username) => {
           setEditingModelId(null);
-          setVaultModelFilter(username.toLowerCase());
-          setActiveView('vault');
+          navigateView('vault', () => setVaultModelFilter(username.toLowerCase()));
         }}
         onOpenStageForModel={(targetModel) => {
           setEditingModelId(null);
@@ -437,11 +491,20 @@ const StudioShell: React.FC = () => {
                   : toast.tone === 'error'
                     ? 'border-rose-500/40 bg-[#1D1014]'
                     : 'border-indigo-500/35 bg-[#121622]';
+            const barColor =
+              toast.tone === 'success'
+                ? 'bg-emerald-400/75'
+                : toast.tone === 'warning'
+                  ? 'bg-amber-400/75'
+                  : toast.tone === 'error'
+                    ? 'bg-rose-400/75'
+                    : 'bg-indigo-400/75';
+            const durationMs = toast.undoAction ? 6500 : 4200;
 
             return (
               <div
                 key={toast.id}
-                className={`animate-toast-in flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border shadow-xl text-xs text-slate-100 ${toneClass}`}
+                className={`animate-toast-in relative overflow-hidden flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border shadow-xl text-xs text-slate-100 transition-transform duration-200 ${toneClass}`}
               >
                 <span>{toast.message}</span>
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -466,6 +529,11 @@ const StudioShell: React.FC = () => {
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
+                <span
+                  aria-hidden="true"
+                  style={{ animationDuration: `${durationMs}ms` }}
+                  className={`animate-toast-countdown absolute bottom-0 left-0 right-0 h-[2px] ${barColor}`}
+                />
               </div>
             );
           })}
@@ -479,11 +547,17 @@ interface AppErrorBoundaryState {
   error: Error | null;
 }
 
+interface AppErrorBoundaryProps {
+  children: React.ReactNode;
+  scope?: string;
+  onReset?: () => void;
+}
+
 class AppErrorBoundary extends React.Component<
-  { children: React.ReactNode },
+  AppErrorBoundaryProps,
   AppErrorBoundaryState
 > {
-  constructor(props: { children: React.ReactNode }) {
+  constructor(props: AppErrorBoundaryProps) {
     super(props);
     this.state = { error: null };
   }
@@ -492,14 +566,28 @@ class AppErrorBoundary extends React.Component<
     return { error };
   }
 
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    desktopBridge.writeDiagnosticLog({
+      level: 'ERROR',
+      source: 'renderer-boundary',
+      event: `Unhandled UI error in ${this.props.scope || 'WatchPulse'}`,
+      details: {
+        message: error.message,
+        componentStack: (info.componentStack || '').slice(0, 600),
+      },
+    });
+  }
+
   render() {
     if (this.state.error) {
       return (
-        <div className="h-full flex items-center justify-center bg-[#090B10] text-slate-100 p-6">
-          <div className="max-w-md w-full p-6 rounded-2xl bg-[#11141D] border border-rose-500/35 space-y-4 text-center">
+        <div className="h-full flex items-center justify-center bg-transparent text-slate-100 p-6">
+          <div className="max-w-md w-full p-6 rounded-2xl liquid-glass border border-rose-500/40 space-y-4 text-center">
             <AlertTriangle className="w-8 h-8 text-rose-400 mx-auto" />
             <h2 className="text-base font-semibold text-white">
-              WatchPulse encountered a rendering error
+              {this.props.scope
+                ? `${this.props.scope} encountered a display error`
+                : 'WatchPulse encountered a rendering error'}
             </h2>
             <p className="text-xs text-slate-400 break-words">
               {this.state.error.message}
@@ -507,10 +595,13 @@ class AppErrorBoundary extends React.Component<
             <div className="flex items-center justify-center gap-2">
               <button
                 type="button"
-                onClick={() => this.setState({ error: null })}
+                onClick={() => {
+                  this.setState({ error: null });
+                  this.props.onReset?.();
+                }}
                 className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white"
               >
-                Recover Workspace
+                {this.props.onReset ? 'Recover & Return Home' : 'Recover Workspace'}
               </button>
               <button
                 type="button"
@@ -535,19 +626,37 @@ export function App() {
       : null;
   const isPip =
     urlParams?.get('pip') === '1' || urlParams?.get('pip') === 'true';
+  const pipMode: 'live' | 'video' =
+    urlParams?.get('mode') === 'video' ? 'video' : 'live';
   const pipUsername = urlParams?.get('username') || '';
   const pipMuted = urlParams?.get('muted') === '1';
   const pipVideoOnly = urlParams?.get('videoOnly') !== '0';
   const pipEmbedTemplate = urlParams?.get('embedTemplate') || undefined;
+  const pipVideoSrc = urlParams?.get('videoSrc') || undefined;
+  const pipVideoTitle = urlParams?.get('videoTitle') || undefined;
+  const rawInitialTime = Number(urlParams?.get('initialTimeSec') || '0');
+  const pipInitialTimeSec =
+    Number.isFinite(rawInitialTime) && rawInitialTime > 0 ? rawInitialTime : 0;
+  const rawPipVolume = urlParams?.get('volume');
+  const parsedPipVolume = rawPipVolume !== null ? Number(rawPipVolume) : 1;
+  const pipVolume =
+    Number.isFinite(parsedPipVolume) && parsedPipVolume >= 0 && parsedPipVolume <= 1
+      ? parsedPipVolume
+      : 1;
 
-  if (isPip && pipUsername) {
+  if (isPip && (pipUsername || pipMode === 'video')) {
     return (
       <AppErrorBoundary>
         <PipWindowView
-          username={pipUsername}
+          username={pipUsername || 'vault'}
+          initialMode={pipMode}
           initialMuted={pipMuted}
           initialVideoOnly={pipVideoOnly}
           embedTemplate={pipEmbedTemplate}
+          initialVideoSrc={pipVideoSrc}
+          initialVideoTitle={pipVideoTitle}
+          initialTimeSec={pipInitialTimeSec}
+          initialVolume={pipVolume}
         />
       </AppErrorBoundary>
     );

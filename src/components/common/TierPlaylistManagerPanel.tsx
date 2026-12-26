@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { useFlipGrid } from '../../hooks/useFlipGrid';
 
 interface TierPlaylistManagerPanelProps {
   active: boolean;
@@ -64,6 +65,8 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
     () => [...data.tiers].sort((a, b) => a.order - b.order),
     [data.tiers]
   );
+  const tierOrderSig = sortedTiers.map((t) => t.id).join(',');
+  const tierListRef = useFlipGrid<HTMLDivElement>(tierOrderSig, 260);
 
   const modelCountByTier = useMemo(() => {
     const counts = new Map<string, number>();
@@ -196,7 +199,7 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
             No custom playlists or tiers defined. Add your first one below!
           </div>
         ) : (
-          <div className="space-y-2">
+          <div ref={tierListRef} className="space-y-2">
             {sortedTiers.map((tier, idx) => {
               const count = modelCountByTier.get(tier.id) ?? 0;
               const isDeleting = pendingDeleteId === tier.id;
@@ -204,6 +207,7 @@ export const TierPlaylistManagerPanel: React.FC<TierPlaylistManagerPanelProps> =
               return (
                 <div
                   key={tier.id}
+                  data-flip-id={tier.id}
                   draggable
                   onDragStart={(e) => {
                     const target = e.target as HTMLElement | null;

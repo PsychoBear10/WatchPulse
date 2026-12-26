@@ -12,14 +12,12 @@ import {
   LayoutGrid,
   Lock,
   Maximize2,
-  Minus,
   MonitorPlay,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
   PictureInPicture2,
   Play,
-  Plus,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -42,6 +40,7 @@ import {
   UsuallyLiveNowMeta,
 } from '../../utils/activityStats';
 import { resolveMediaSrc } from '../../utils/media';
+import { computeModelStrikeTotals } from '../../utils/caseFileAnalytics';
 import {
   buildTierOrderMap,
   compareMonitorTierPriority,
@@ -53,10 +52,13 @@ import {
   formatRelativeAge,
 } from '../../utils/review';
 import { collectTagCounts, matchesModelQuery, modelHasTag } from '../../utils/tagSearch';
+import { getTransitionDirection, runViewTransition } from '../../utils/viewTransition';
 import { readPersistedViewState, usePersistedState, writePersistedViewState } from '../../utils/viewState';
-import { CbexplorerToggle } from '../common/CbexplorerToggle';
 import { LiveStreamPlayer } from '../common/LiveStreamPlayer';
 import { ModelAvatar } from '../common/ModelAvatar';
+import { SlidingPillTrack } from '../common/SlidingPillTrack';
+import { useFlipGrid } from '../../hooks/useFlipGrid';
+import { useNewlyLiveIds } from '../../hooks/useNewlyLiveIds';
 import {
   LiveMonitorSidebar,
   SidebarModelEntry,
@@ -186,8 +188,6 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     syncStaleModelsActivity,
     cancelBatchActivitySync,
     toggleManualLiveStatus,
-    moveModelToTier,
-    toggleCbexplorer,
     updateSettings,
     notify,
     activeRecordingsByUsername,
@@ -196,12 +196,20 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     addLiveBookmark,
     captureStreamSnapshot,
     toggleModelAutoDvr,
-    recordModelStrike,
   } = useAppStore();
 
   const hoverTimerRef = useRef<number | null>(null);
+  const [stageShutterNonce, setStageShutterNonce] = useState(0);
+  const newlyLiveIds = useNewlyLiveIds(data.models, liveRoomsByUsername);
 
   const [railOpen, setRailOpen] = usePersistedState('live.railOpen', true);
+  useEffect(() => {
+    const onTourOpenSidebar = () => setRailOpen(true);
+    window.addEventListener('watchpulse:tour-open-live-sidebar', onTourOpenSidebar);
+    return () => {
+      window.removeEventListener('watchpulse:tour-open-live-sidebar', onTourOpenSidebar);
+    };
+  }, [setRailOpen]);
   const [search, setSearch] = usePersistedState('live.search', '');
   const [tierFilter, setTierFilter] = usePersistedState<string>('live.tierFilter', 'all');
   const [tagFilter, setTagFilter] = usePersistedState<string>('live.tagFilter', 'all');
@@ -251,7 +259,6 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   const [failedThumbs, setFailedThumbs] = useState<Record<string, string>>({});
 
   const [stageMuted, setStageMuted] = useState(false);
-  const [wallMuted, setWallMuted] = useState(true);
   const videoOnly = true;
   const reloadToken = 0;
   const [capturingSnapshot, setCapturingSnapshot] = useState(false);
@@ -288,11 +295,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
   };
 
   const toggleActiveMuted = () => {
-    if (layoutMode === 'single') {
-      setStageMuted((v) => !v);
-    } else {
-      setWallMuted((v) => !v);
-    }
+    setStageMuted((v) => !v);
   };
 
   const [wallIds, setWallIds] = useState<string[]>([]);
@@ -1038,15 +1041,26 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
 
   const activeTier = activeModel ? tierMap.get(activeModel.tierId) : undefined;
   const activeTierColor = activeTier?.color ?? data.inbox.color;
-  const activeTierName = activeTier?.name ?? data.inbox.name;
   const activeLiveInfo = activeModel
     ? liveRoomsByUsername[activeModel.username.toLowerCase()]
     : undefined;
+  const liveGridFlipSig = useMemo(
+    () => `${layoutMode}:${gridShowFilter}:${gridCols}:${gridCards.map((c) => c.model.id).join(',')}`,
+    [layoutMode, gridShowFilter, gridCols, gridCards]
+  );
+  const liveGridRef = useFlipGrid<HTMLDivElement>(liveGridFlipSig);
 
   return (
-    <div className="flex-1 flex min-h-0 overflow-hidden bg-canvas">
-      {/* Left Watchlist-Grouped Sidebar — 3-Zone Dynamic Command Rail */}
-      {railOpen && (
+    <div className="flex-1 flex min-h-0 overflow-hidden bg-transparent">
+      {/* Left Watchlist-Grouped Sidebar — Smooth Slide & Width Expansion */}
+      <div
+        aria-hidden={!railOpen}
+        className={`shrink-0 flex min-h-0 overflow-hidden transition-[max-width,opacity,transform] duration-[400ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          railOpen
+            ? 'max-w-[340px] opacity-100 translate-x-0 pointer-events-auto'
+            : 'max-w-0 opacity-0 -translate-x-12 pointer-events-none'
+        }`}
+      >
         <LiveMonitorSidebar
           totalModelsCount={data.models.length}
           totalLiveCount={totalLiveCount}
@@ -1102,8 +1116,17 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
           onHideRail={() => setRailOpen(false)}
           onOpenImport={onOpenImport}
           onSelectModelToStage={(modelId) => {
-            onSelectModel(modelId);
-            setLayoutMode('single');
+            const subOrder = { grid: 0, wall: 1, single: 2 } as const;
+            runViewTransition(
+              () => {
+                onSelectModel(modelId);
+                setLayoutMode('single');
+              },
+              {
+                scope: 'sub',
+                direction: getTransitionDirection(subOrder[layoutMode], subOrder.single),
+              }
+            );
           }}
           onTogglePin={togglePin}
           onOpenPip={(username) => void handleToggleStagePip(username, false)}
@@ -1119,10 +1142,10 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             setSearch('');
           }}
         />
-      )}
+      </div>
 
       {/* Main Content Area */}
-      <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-canvas relative z-[1]">
+      <section className="flex-1 flex flex-col min-w-0 min-h-0 bg-transparent relative z-[1]">
         {/* Top WatchPulse Control Strip */}
         {/* Top Bar: Uniform Row 1 (Nav + Sync) + Uniform Row 2 (Stage Controls when in Stage) */}
         <div className="liquid-glass-header relative z-10 shrink-0 transition-colors">
@@ -1155,19 +1178,31 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               )}
 
               {/* Mode Tabs: Grid | Wall | Stage */}
-              <div
-                data-tour="live-layout-tabs"
+              <SlidingPillTrack
+                activeKey={`${layoutMode}:${wallModels.length}`}
+                dataTour="live-layout-tabs"
                 className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-xs gap-0.5 shadow-sm"
+                pillClassName="rounded-lg bg-indigo-600 shadow-sm border border-indigo-400/40 shadow-indigo-600/20"
               >
                 <button
                   type="button"
+                  data-pill-active={layoutMode === 'grid' ? 'true' : undefined}
                   onClick={() => {
-                    setLayoutMode('grid');
-                    onSetBackgroundStage?.(false);
+                    const subOrder = { grid: 0, wall: 1, single: 2 } as const;
+                    runViewTransition(
+                      () => {
+                        setLayoutMode('grid');
+                        onSetBackgroundStage?.(false);
+                      },
+                      {
+                        scope: 'sub',
+                        direction: getTransitionDirection(subOrder[layoutMode], subOrder.grid),
+                      }
+                    );
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                  className={`relative z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-transparent transition-colors ${
                     layoutMode === 'grid'
-                      ? 'bg-indigo-600 text-white shadow-sm border border-indigo-400/40 shadow-indigo-600/20'
+                      ? 'text-white'
                       : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                   }`}
                 >
@@ -1176,13 +1211,23 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  data-pill-active={layoutMode === 'wall' ? 'true' : undefined}
                   onClick={() => {
-                    setLayoutMode('wall');
-                    onSetBackgroundStage?.(false);
+                    const subOrder = { grid: 0, wall: 1, single: 2 } as const;
+                    runViewTransition(
+                      () => {
+                        setLayoutMode('wall');
+                        onSetBackgroundStage?.(false);
+                      },
+                      {
+                        scope: 'sub',
+                        direction: getTransitionDirection(subOrder[layoutMode], subOrder.wall),
+                      }
+                    );
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                  className={`relative z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-transparent transition-colors ${
                     layoutMode === 'wall'
-                      ? 'bg-indigo-600 text-white shadow-sm border border-indigo-400/40 shadow-indigo-600/20'
+                      ? 'text-white'
                       : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                   }`}
                 >
@@ -1191,17 +1236,29 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setLayoutMode('single')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                  data-pill-active={layoutMode === 'single' ? 'true' : undefined}
+                  onClick={() => {
+                    const subOrder = { grid: 0, wall: 1, single: 2 } as const;
+                    runViewTransition(
+                      () => {
+                        setLayoutMode('single');
+                      },
+                      {
+                        scope: 'sub',
+                        direction: getTransitionDirection(subOrder[layoutMode], subOrder.single),
+                      }
+                    );
+                  }}
+                  className={`relative z-10 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-transparent transition-colors ${
                     layoutMode === 'single'
-                      ? 'bg-indigo-600 text-white shadow-sm border border-indigo-400/40 shadow-indigo-600/20'
+                      ? 'text-white'
                       : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                   }`}
                 >
                   <MonitorPlay className="w-3.5 h-3.5" />
                   <span>Stage</span>
                 </button>
-              </div>
+              </SlidingPillTrack>
 
               {onOpenScheduleMatrix && (
                 <button
@@ -1217,26 +1274,6 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {layoutMode === 'wall' && (
-                <button
-                  type="button"
-                  onClick={toggleActiveMuted}
-                  title={wallMuted ? 'Unmute Watch Wall audio' : 'Mute Watch Wall audio'}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all shadow-sm ${
-                    wallMuted
-                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                      : 'bg-amber-500/20 text-amber-200 border-amber-500/40'
-                  }`}
-                >
-                  {wallMuted ? (
-                    <VolumeX className="w-3.5 h-3.5" />
-                  ) : (
-                    <Volume2 className="w-3.5 h-3.5" />
-                  )}
-                  {wallMuted ? 'Muted' : 'Audio'}
-                </button>
-              )}
-
               {layoutMode === 'single' && activeModel && (gridCards.length > 1 || flatVisibleModels.length > 1) && (
                 <div className="inline-flex items-center gap-1">
                   <button
@@ -1344,19 +1381,25 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     type="button"
                     onClick={() => handleToggleStagePip(activeModel.username)}
                     title={
-                      pipState.isOpen && pipState.username === activeModel.username.toLowerCase()
+                      pipState.isOpen &&
+                      pipState.mode !== 'video' &&
+                      pipState.username === activeModel.username.toLowerCase()
                         ? 'Stream is currently floating in Picture-in-Picture window. Click to close PiP and bring back to Stage.'
                         : 'Picture-in-Picture — float this model\'s live stream above other apps and windows'
                     }
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold border transition-all active:scale-95 shadow-sm ${
-                      pipState.isOpen && pipState.username === activeModel.username.toLowerCase()
+                      pipState.isOpen &&
+                      pipState.mode !== 'video' &&
+                      pipState.username === activeModel.username.toLowerCase()
                         ? 'bg-indigo-600 text-white border-indigo-400 ring-2 ring-indigo-400/50 shadow-glow'
                         : 'bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 hover:text-white border-white/15'
                     }`}
                   >
                     <PictureInPicture2 className="w-3.5 h-3.5 text-indigo-300" />
                     <span>
-                      {pipState.isOpen && pipState.username === activeModel.username.toLowerCase()
+                      {pipState.isOpen &&
+                      pipState.mode !== 'video' &&
+                      pipState.username === activeModel.username.toLowerCase()
                         ? 'In PiP'
                         : 'PiP'}
                     </span>
@@ -1400,6 +1443,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                         onClick={async () => {
                           if (!activeModel || capturingSnapshot) return;
                           setCapturingSnapshot(true);
+                          setStageShutterNonce((n) => n + 1);
                           try {
                             await captureStreamSnapshot(activeModel.username);
                           } finally {
@@ -1410,8 +1454,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold bg-white/[0.06] hover:bg-emerald-500/20 text-slate-200 hover:text-emerald-200 border border-white/15 transition-all active:scale-95 disabled:opacity-50"
                       >
                         <Camera
+                          key={`snap-cam-${stageShutterNonce}`}
                           className={`w-3.5 h-3.5 text-emerald-300 ${
-                            capturingSnapshot ? 'animate-pulse' : ''
+                            capturingSnapshot
+                              ? 'animate-pulse'
+                              : stageShutterNonce > 0
+                                ? 'animate-shutter-bounce'
+                                : ''
                           }`}
                         />
                         <span>{capturingSnapshot ? 'Saving...' : 'Snap'}</span>
@@ -1502,20 +1551,6 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     </>
                   )}
 
-                  <select
-                    value={activeModel.tierId}
-                    onChange={(e) => moveModelToTier(activeModel.id, e.target.value)}
-                    title={`Playlist / Tier: ${activeTierName}`}
-                    className="max-w-[120px] studio-input !w-auto text-xs px-2 py-1 rounded-xl border border-white/15 focus:outline-none focus:border-indigo-400 cursor-pointer"
-                  >
-                    <option value="inbox">{data.inbox.name}</option>
-                    {sortedTiers.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
-
                   <button
                     type="button"
                     onClick={() => toggleManualLiveStatus(activeModel.username)}
@@ -1529,54 +1564,34 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     {activeLiveInfo ? 'Live' : 'Mark Live'}
                   </button>
 
-                  <CbexplorerToggle
-                    checked={activeModel.cbexplorerAdded}
-                    onToggle={() => toggleCbexplorer(activeModel.id)}
-                    size="compact"
-                  />
-
-                  <div className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-white/[0.05] border border-white/15">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        recordModelStrike(activeModel.id, {
-                          delta: 1,
-                          source: 'stage',
-                        })
-                      }
-                      title="Add +1 Positive Strike"
-                      className="p-1 rounded-lg text-emerald-300 hover:bg-emerald-500/20 transition-colors"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                    <span
-                      title="Net Case File Strikes"
-                      className={`px-1 text-[10px] font-mono font-bold ${
-                        (activeModel.strikeScore ?? 0) > 0
-                          ? 'text-emerald-300'
-                          : (activeModel.strikeScore ?? 0) < 0
-                            ? 'text-rose-300'
-                            : 'text-slate-400'
-                      }`}
-                    >
-                      {(activeModel.strikeScore ?? 0) > 0
-                        ? `+${activeModel.strikeScore}`
-                        : (activeModel.strikeScore ?? 0)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        recordModelStrike(activeModel.id, {
-                          delta: -1,
-                          source: 'stage',
-                        })
-                      }
-                      title="Log -1 Negative Strike"
-                      className="p-1 rounded-lg text-rose-300 hover:bg-rose-500/20 transition-colors"
-                    >
-                      <Minus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
+                  {(() => {
+                    const { strikeScore, positiveStrikes, negativeStrikes } =
+                      computeModelStrikeTotals(activeModel);
+                    return (
+                      <div
+                        title={`Standing & Strikes: ${
+                          strikeScore > 0 ? `+${strikeScore}` : strikeScore
+                        } (+${positiveStrikes} positive / -${negativeStrikes} negative)`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white/[0.05] border border-white/15 text-[11px] font-mono font-bold select-none"
+                      >
+                        <span
+                          className={
+                            strikeScore > 0
+                              ? 'text-emerald-300'
+                              : strikeScore < 0
+                                ? 'text-rose-300'
+                                : 'text-slate-300'
+                          }
+                        >
+                          {strikeScore > 0 ? `+${strikeScore}` : strikeScore}
+                        </span>
+                        <span className="text-slate-500">·</span>
+                        <span className="text-emerald-300">+{positiveStrikes}</span>
+                        <span className="text-slate-500">/</span>
+                        <span className="text-rose-300">−{negativeStrikes}</span>
+                      </div>
+                    );
+                  })()}
 
                   <button
                     type="button"
@@ -1593,20 +1608,33 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
         </div>
 
         {/* Main Stage Body */}
-        <div className="flex-1 min-h-0 overflow-hidden relative flex flex-col">
+        <div className="app-sub-stage flex-1 min-h-0 overflow-hidden relative flex flex-col">
+          <div
+            key={layoutMode}
+            className="flex-1 min-h-0 flex flex-col overflow-hidden"
+          >
           {layoutMode === 'grid' ? (
             <>
               {/* CBExplorer-style Watchlist Grid Toolbar */}
               <div className="relative z-30 px-4 py-2 border-b border-white/10 bg-surface/85 backdrop-blur-md flex flex-wrap items-center justify-between gap-2 shrink-0 transition-colors">
                 <div className="flex flex-wrap items-center gap-2">
-                  {/* Show Filter: Public Live / All Online / All Models */}
-                  <div className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5 shadow-sm">
+                  {/* Show Filter: Public Live / All Online / Usually Now / All Models */}
+                  <SlidingPillTrack
+                    activeKey={`${gridShowFilter}:${totalPublicLiveCount}:${totalLiveCount}:${totalUsuallyNowCount}:${data.models.length}`}
+                    className="flex items-center p-0.5 rounded-xl liquid-segmented-pill text-[11px] gap-0.5 shadow-sm"
+                    pillClassName={`rounded-lg shadow-sm border ${
+                      gridShowFilter === 'all'
+                        ? 'bg-indigo-600 border-indigo-400/40 shadow-indigo-600/20'
+                        : 'bg-emerald-600 border-emerald-400/40 shadow-emerald-600/20'
+                    }`}
+                  >
                     <button
                       type="button"
+                      data-pill-active={gridShowFilter === 'public' ? 'true' : undefined}
                       onClick={() => setGridShowFilter('public')}
-                      className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
+                      className={`relative z-10 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                         gridShowFilter === 'public'
-                          ? 'bg-emerald-600 text-white font-semibold shadow-sm border border-emerald-400/40 shadow-emerald-600/20'
+                          ? 'text-white font-semibold'
                           : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                       }`}
                     >
@@ -1614,10 +1642,11 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      data-pill-active={gridShowFilter === 'online' ? 'true' : undefined}
                       onClick={() => setGridShowFilter('online')}
-                      className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
+                      className={`relative z-10 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                         gridShowFilter === 'online'
-                          ? 'bg-emerald-600 text-white font-semibold shadow-sm border border-emerald-400/40 shadow-emerald-600/20'
+                          ? 'text-white font-semibold'
                           : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                       }`}
                     >
@@ -1625,11 +1654,12 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      data-pill-active={gridShowFilter === 'usually_now' ? 'true' : undefined}
                       onClick={() => setGridShowFilter('usually_now')}
                       title="Show models whose 30-day CBExplorer schedule usually matches your current local hour (+/- 1h)"
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-colors ${
+                      className={`relative z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                         gridShowFilter === 'usually_now'
-                          ? 'bg-emerald-600 text-white font-semibold shadow-sm border border-emerald-400/40 shadow-emerald-600/20'
+                          ? 'text-white font-semibold'
                           : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                       }`}
                     >
@@ -1638,16 +1668,17 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      data-pill-active={gridShowFilter === 'all' ? 'true' : undefined}
                       onClick={() => setGridShowFilter('all')}
-                      className={`px-2.5 py-1 rounded-lg font-medium transition-colors ${
+                      className={`relative z-10 px-2.5 py-1 rounded-lg font-medium border border-transparent transition-colors ${
                         gridShowFilter === 'all'
-                          ? 'bg-indigo-600 text-white font-semibold shadow-sm border border-indigo-400/40 shadow-indigo-600/20'
+                          ? 'text-white font-semibold'
                           : 'text-slate-300 hover:text-white hover:bg-white/[0.08]'
                       }`}
                     >
                       All Models ({data.models.length})
                     </button>
-                  </div>
+                  </SlidingPillTrack>
 
                   {batchActivitySyncState.running && (
                     <button
@@ -1846,6 +1877,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 </div>
               ) : (
                 <div
+                  ref={liveGridRef}
                   className={`flex-1 overflow-y-auto p-3 grid gap-3 auto-rows-max ${
                     gridCols === 2
                       ? 'grid-cols-1 md:grid-cols-2'
@@ -1858,7 +1890,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4'
                   }`}
                 >
-                  {gridCards.map(({ model, live, review, usuallyNow }) => {
+                  {gridCards.map(({ model, live, review, usuallyNow }, gridIdx) => {
                     const cardTier = tierMap.get(model.tierId);
                     const cardColor = cardTier?.color ?? data.inbox.color;
                     const statusMeta = live
@@ -1882,6 +1914,8 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                     return (
                       <div
                         key={model.id}
+                        data-flip-id={model.id}
+                        style={gridIdx < 12 ? { animationDelay: `${gridIdx * 16}ms` } : undefined}
                         onMouseEnter={() =>
                           handleCardHoverStart(
                             model.id,
@@ -1889,11 +1923,11 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                           )
                         }
                         onMouseLeave={() => handleCardHoverEnd(model.id)}
-                        className={`group flex flex-col rounded-2xl overflow-hidden transition-all liquid-card-3d liquid-card-3d-interactive ${
+                        className={`animate-card-enter group flex flex-col rounded-2xl overflow-hidden transition-[border-color,opacity,box-shadow] liquid-card-3d liquid-card-3d-interactive ${
                           live
                             ? 'opacity-100'
                             : 'opacity-70 hover:opacity-100'
-                        }`}
+                        } ${newlyLiveIds.has(model.id) ? 'animate-live-halo border-emerald-400/60' : ''}`}
                       >
                         {/* 16:9 Live Preview Area */}
                         <div
@@ -2091,12 +2125,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                                 }}
                                 title={
                                   pipState.isOpen &&
+                                  pipState.mode !== 'video' &&
                                   pipState.username === model.username.toLowerCase()
                                     ? 'Close Picture in Picture window'
                                     : 'Pop out stream into floating Picture-in-Picture window'
                                 }
                                 className={`p-1 rounded-md border transition-opacity ${
                                   pipState.isOpen &&
+                                  pipState.mode !== 'video' &&
                                   pipState.username === model.username.toLowerCase()
                                     ? 'bg-indigo-600 text-white border-indigo-400 opacity-100'
                                     : 'bg-black/70 text-slate-300 hover:text-white hover:bg-white/20 border-white/15 opacity-0 group-hover:opacity-100 focus:opacity-100'
@@ -2503,12 +2539,14 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                                 }
                                 title={
                                   pipState.isOpen &&
+                                  pipState.mode !== 'video' &&
                                   pipState.username === model.username.toLowerCase()
                                     ? 'Close Picture-in-Picture window'
                                     : 'Open floating Picture-in-Picture window with audio'
                                 }
                                 className={`p-1 rounded shrink-0 transition-colors ${
                                   pipState.isOpen &&
+                                  pipState.mode !== 'video' &&
                                   pipState.username === model.username.toLowerCase()
                                     ? 'bg-indigo-600 text-white'
                                     : 'text-indigo-300 hover:text-white hover:bg-indigo-500/25'
@@ -2549,11 +2587,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                           {wallIdx < mountedWallCount ? (
                             <LiveStreamPlayer
                               username={model.username}
-                              muted={
-                                wallMuted ||
-                                (pipState.isOpen &&
-                                  pipState.username === model.username.toLowerCase())
-                              }
+                              muted
                               videoOnly={videoOnly}
                               embedTemplate={data.settings.urlTemplates.livePreview}
                               reloadToken={reloadToken}
@@ -2596,6 +2630,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               </div>
             </div>
           ) : pipState.isOpen &&
+            pipState.mode !== 'video' &&
             pipState.username === activeModel.username.toLowerCase() ? (
             <div className="w-full h-full flex flex-col items-center justify-center gap-3 p-6 text-center bg-[#090B10]/95 backdrop-blur-xl">
               <div className="w-14 h-14 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center text-indigo-400 shadow-glow animate-pulse">
@@ -2621,16 +2656,27 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
               </div>
             </div>
           ) : (
-            <LiveStreamPlayer
-              username={activeModel.username}
-              muted={stageMuted}
-              videoOnly={videoOnly}
-              embedTemplate={data.settings.urlTemplates.livePreview}
-              reloadToken={reloadToken}
-              liveRoom={activeLiveInfo}
-              showPipOverlay={false}
-            />
+            <>
+              <LiveStreamPlayer
+                username={activeModel.username}
+                muted={stageMuted}
+                videoOnly={videoOnly}
+                embedTemplate={data.settings.urlTemplates.livePreview}
+                reloadToken={reloadToken}
+                liveRoom={activeLiveInfo}
+                showPipOverlay={false}
+                onToggleMute={toggleActiveMuted}
+              />
+              {stageShutterNonce > 0 && (
+                <div
+                  key={`stage-shutter-${stageShutterNonce}`}
+                  aria-hidden="true"
+                  className="animate-shutter-flash absolute inset-0 pointer-events-none z-40 rounded-lg"
+                />
+              )}
+            </>
           )}
+          </div>
         </div>
       </section>
     </div>

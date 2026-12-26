@@ -13,6 +13,7 @@ import {
   FfmpegStatus,
   GitHubUpdateCheckResult,
   HygieneSweepResult,
+  ImportVerificationResult,
   LiveFetchResult,
   LiveFeedConfig,
   LiveRoomInfo,
@@ -169,6 +170,8 @@ export function createDefaultAppData(): AppData {
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',
+      themePalette: 'smoky_lavender',
+      backgroundPreset: 'nebula_blooms',
       tray: { ...DEFAULT_TRAY_SETTINGS },
       dvr: { ...DEFAULT_DVR_SETTINGS },
       snapshots: { ...DEFAULT_SNAPSHOT_SETTINGS, targetTierIds: [] },
@@ -649,6 +652,7 @@ export const desktopBridge = {
     endSec?: number;
     label: string;
     description?: string;
+    color?: string;
   }): Promise<VaultMarker | null> {
     if (window.electronAPI?.addRecordingMarker) {
       return window.electronAPI.addRecordingMarker(params);
@@ -663,6 +667,7 @@ export const desktopBridge = {
     description?: string;
     offsetSec?: number;
     endSec?: number | null;
+    color?: string | null;
   }): Promise<VaultMarker | null> {
     if (window.electronAPI?.updateRecordingMarker) {
       return window.electronAPI.updateRecordingMarker(params);
@@ -1021,5 +1026,26 @@ export const desktopBridge = {
       return window.electronAPI.onWindowVisibilityChanged(callback);
     }
     return () => {};
+  },
+
+  async verifyImportUsernames(
+    usernames: string[]
+  ): Promise<ImportVerificationResult[]> {
+    if (window.electronAPI?.verifyImportUsernames) {
+      return window.electronAPI.verifyImportUsernames(usernames);
+    }
+    return usernames.map((u) => ({
+      username: u.trim().toLowerCase(),
+      status: 'unverified' as const,
+      error: 'Username verification requires the desktop app.',
+    }));
+  },
+
+  reportPipVideoTime(timeSec: number): void {
+    try {
+      window.electronAPI?.reportPipVideoTime?.(timeSec);
+    } catch {
+      // ignore
+    }
   },
 };

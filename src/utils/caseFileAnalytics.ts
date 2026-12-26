@@ -9,6 +9,11 @@ import {
   getUsuallyLiveNowMeta,
 } from './activityStats';
 import { getModelReviewStatus } from './review';
+import {
+  ModelViewerAnalytics,
+  computeModelViewerAnalytics,
+} from './viewerTelemetry';
+import { isSpikeMarkerKind } from './vodChapters';
 
 export interface CaseFileIntelFlag {
   severity: 'critical' | 'warning' | 'info' | 'verified';
@@ -18,11 +23,29 @@ export interface CaseFileIntelFlag {
 
 export interface PeerRankEntry {
   id: string;
+  username: string;
   hours: number;
   strikeScore: number;
   positiveStrikes: number;
   negativeStrikes: number;
+  avgViewers30d: number;
+  viewerMomentumPct: number;
+  recentSpikeCount30d: number;
+  consistencyPct: number;
   rankScore: number;
+}
+
+export interface PlaylistRankMeta extends PeerRankEntry {
+  tierId: string;
+  tierOrder: number;
+  tierRank: number;
+  tierCount: number;
+}
+
+export interface GlobalRankMeta extends PeerRankEntry {
+  tierId: string;
+  globalRank: number;
+  globalCount: number;
 }
 
 export interface CaseFileAnalytics {
@@ -40,11 +63,16 @@ export interface CaseFileAnalytics {
   tierPeerCount: number;
   tierTopPct: number;
   tierBenchmarkLabel: string;
+  globalRank: number;
+  globalCount: number;
   strikeScore: number;
   positiveStrikes: number;
   negativeStrikes: number;
   unbackedRecordingsCount: number;
   unbackedRecordingsBytes: number;
+  viewerAnalytics: ModelViewerAnalytics;
+  tierViewerMedian: number;
+  tierViewerRatio: number;
   verifiedSources: Array<{
     id: ActivitySyncSourceId;
     label: string;
@@ -101,17 +129,144 @@ export function computeModelStrikeTotals(model: ModelRecord): {
   return { strikeScore, positiveStrikes, negativeStrikes };
 }
 
-function makePeerRankEntry(model: ModelRecord): PeerRankEntry {
-  const hours = computeActivitySummary(model).tracked30DayHours;
+function computeConsistencyFromPresenceBuckets(
+  presenceHours: Record<string, number> | undefined,
+  confidencePct: number,
+  nowMs: number
+): { consistencyPct: number; activeDaysCount: number } {
+  const cutoff30dMs = nowMs - 30 * 24 * 60 * 60 * 1000;
+  const maxFutureMs = nowMs + 3_600_000;
+  const hourTotals = new Array<number>(24).fill(0);
+  const hoursByDay = new Map<string, Set<number>>();
+
+  if (presenceHours) {
+    for (const [key, rawVal] of Object.entries(presenceHours)) {
+      if (!rawVal || rawVal <= 0) continue;
+      const parsed = parseLocalHourKeyMs(key);
+      if (!parsed || parsed.ms < cutoff30dMs || parsed.ms > maxFutureMs) continue;
+      const mins = Math.min(60, rawVal);
+      hourTotals[parsed.hour] += mins;
+      const daySet = hoursByDay.get(parsed.dayKey) ?? new Set<number>();
+      daySet.add(parsed.hour);
+      hoursByDay.set(parsed.dayKey, daySet);
+    }
+  }
+
+  let peakHour = 0;
+  let peakHourMins = -1;
+  for (let h = 0; h < 24; h += 1) {
+    if (hourTotals[h] > peakHourMins) {
+      peakHourMins = hourTotals[h];
+      peakHour = h;
+    }
+  }
+  let peakDayHits = 0;
+  if (hoursByDay.size > 0 && peakHourMins > 0) {
+    const hPrev = (peakHour + 23) % 24;
+    const hNext = (peakHour + 1) % 24;
+    for (const dayHours of hoursByDay.values()) {
+      if (dayHours.has(peakHour) || dayHours.has(hPrev) || dayHours.has(hNext)) {
+        peakDayHits += 1;
+      }
+    }
+  }
+  const consistencyPct =
+    hoursByDay.size > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (peakDayHits / hoursByDay.size) * 70 +
+              Math.min(30, (confidencePct / 100) * 30)
+          )
+        )
+      : 0;
+  return { consistencyPct, activeDaysCount: hoursByDay.size };
+}
+
+function makePeerRankEntry(model: ModelRecord, nowMs = Date.now()): PeerRankEntry {
+  const summary = computeActivitySummary(model);
+  const hours = summary.tracked30DayHours;
   const { strikeScore, positiveStrikes, negativeStrikes } = computeModelStrikeTotals(model);
-  // Link active standing & positive/negative strike balance directly with 30d activity
-  const rankScore = hours + strikeScore * 20 + (positiveStrikes - negativeStrikes) * 2;
+  const viewerStats = computeModelViewerAnalytics(model, hours, nowMs);
+  const usuallyConfidence = getUsuallyLiveNowMeta(model, new Date(nowMs)).confidencePct;
+  const { consistencyPct, activeDaysCount } = computeConsistencyFromPresenceBuckets(
+    model.presenceHours,
+    usuallyConfidence,
+    nowMs
+  );
+
+  // 1. Conduct & Strikes (Strongest Anchor)
+  const conductPts = strikeScore * 20 + (positiveStrikes - negativeStrikes) * 2;
+
+  // 2. Presence & Routine (Newcomer Pace Normalization + 3h/day = 90h/mo Sniper Cap + Consistency)
+  const createdMs = Date.parse(model.createdAt || '');
+  const daysSinceAdded = Number.isFinite(createdMs)
+    ? Math.max(1, Math.min(30, Math.floor((nowMs - createdMs) / 86_400_000) + 1))
+    : 30;
+  let effectiveHours = hours;
+  if (daysSinceAdded < 21 && !model.activitySyncedAt && hours > 0) {
+    const projected30d = (hours / daysSinceAdded) * 30;
+    const rampConfidence = Math.min(1, daysSinceAdded / 7);
+    effectiveHours = hours + (projected30d - hours) * rampConfidence;
+  }
+  // Full credit up to 3h/day (90h/30d), steep diminishing return beyond 90h (capped at +12 extra)
+  const cappedHoursPts =
+    effectiveHours <= 90
+      ? effectiveHours
+      : 90 + Math.min(12, (effectiveHours - 90) * 0.15);
+  // Consistency rewards fixed-window reliable performers (ramped smoothly over >= 4 active days)
+  const consistencyWeight = Math.min(1, Math.max(activeDaysCount, summary.activeDaysLast30) / 4);
+  const consistencyPts = (consistencyPct / 100) * 30 * consistencyWeight;
+
+  // 3. Plateau-Safe Audience Reach, High-Hold Credit & Scale-Aware Growth + Spikes/Hour
+  const avgV30 = viewerStats.avgViewers30d;
+  const avgV7 = viewerStats.avgViewers7d;
+  const reachPts = avgV30 > 0 ? Math.min(32, Math.log10(avgV30 + 1) * 9) : 0;
+
+  // Sustained high-hold credit: holding steady at strong room scale (>= 200 avg) doesn't drop to 0
+  const plateauPts =
+    avgV30 >= 200 &&
+    viewerStats.viewerMomentumPct >= -12 &&
+    viewerStats.viewerMomentumPct <= 12
+      ? Math.min(14, 8 + Math.log10(Math.max(1, avgV30 - 199)) * 2.2)
+      : 0;
+
+  let growthPts = 0;
+  if (viewerStats.viewerMomentumPct > 0 && avgV7 > 0) {
+    const scaleDampener = Math.min(1, Math.log10(Math.max(avgV7, avgV30) + 1) / 2.2);
+    growthPts = Math.min(20, (viewerStats.viewerMomentumPct / 4.5) * scaleDampener);
+  } else if (viewerStats.viewerMomentumPct <= -18 && avgV30 > 0) {
+    growthPts = Math.max(-10, viewerStats.viewerMomentumPct / 4.5);
+  }
+  const trajectoryPts = growthPts >= 0 ? Math.max(growthPts, plateauPts) : growthPts;
+
+  const spikesPerHour =
+    effectiveHours >= 2
+      ? viewerStats.recentSpikeCount30d / Math.min(90, effectiveHours)
+      : viewerStats.recentSpikeCount30d > 0
+        ? Math.min(0.4, viewerStats.recentSpikeCount30d * 0.15)
+        : 0;
+  const hypePts = Math.min(15, spikesPerHour * 28);
+
+  const rankScore =
+    conductPts +
+    cappedHoursPts +
+    consistencyPts +
+    reachPts +
+    trajectoryPts +
+    hypePts;
+
   return {
     id: model.id,
+    username: model.username,
     hours,
     strikeScore,
     positiveStrikes,
     negativeStrikes,
+    avgViewers30d: viewerStats.avgViewers30d,
+    viewerMomentumPct: viewerStats.viewerMomentumPct,
+    recentSpikeCount30d: viewerStats.recentSpikeCount30d,
+    consistencyPct,
     rankScore,
   };
 }
@@ -121,12 +276,13 @@ function makePeerRankEntry(model: ModelRecord): PeerRankEntry {
  * from her presenceHours map, standing & strikes, sync telemetry, tier peers, and Vault overview.
  */
 export function buildTierPeerHoursIndex(
-  allModels: ModelRecord[]
+  allModels: ModelRecord[],
+  nowMs = Date.now()
 ): Map<string, PeerRankEntry[]> {
   const grouped = new Map<string, PeerRankEntry[]>();
   for (const m of allModels) {
     const bucket = grouped.get(m.tierId) ?? [];
-    bucket.push(makePeerRankEntry(m));
+    bucket.push(makePeerRankEntry(m, nowMs));
     grouped.set(m.tierId, bucket);
   }
   for (const bucket of grouped.values()) {
@@ -134,10 +290,79 @@ export function buildTierPeerHoursIndex(
       (a, b) =>
         b.rankScore - a.rankScore ||
         b.strikeScore - a.strikeScore ||
-        b.hours - a.hours
+        b.hours - a.hours ||
+        a.username.localeCompare(b.username)
     );
   }
   return grouped;
+}
+
+/**
+ * Ranks the full model library (#1..#N) globally regardless of playlist/tier using the same
+ * fairness & plateau-safe scoring engine.
+ */
+export function buildGlobalModelRankMap(
+  allModels: ModelRecord[],
+  nowMs = Date.now()
+): Map<string, GlobalRankMeta> {
+  const entries = allModels.map((m) => ({
+    tierId: m.tierId,
+    entry: makePeerRankEntry(m, nowMs),
+  }));
+  entries.sort(
+    (a, b) =>
+      b.entry.rankScore - a.entry.rankScore ||
+      b.entry.strikeScore - a.entry.strikeScore ||
+      b.entry.hours - a.entry.hours ||
+      a.entry.username.localeCompare(b.entry.username)
+  );
+  const globalMap = new Map<string, GlobalRankMeta>();
+  const globalCount = entries.length;
+  for (let i = 0; i < globalCount; i += 1) {
+    const item = entries[i];
+    globalMap.set(item.entry.id, {
+      ...item.entry,
+      tierId: item.tierId,
+      globalRank: i + 1,
+      globalCount,
+    });
+  }
+  return globalMap;
+}
+
+/**
+ * Maps every model ID to its Case File Playlist Rank and playlist hierarchy order
+ * (configured playlists sorted by `order` ascending, `'inbox'` placed last).
+ */
+export function buildModelPlaylistRankMap(
+  allModels: ModelRecord[],
+  tiers: TierDefinition[]
+): Map<string, PlaylistRankMeta> {
+  const tierOrderById = new Map<string, number>();
+  for (const t of tiers) {
+    tierOrderById.set(t.id, t.order);
+  }
+  const peerIndex = buildTierPeerHoursIndex(allModels);
+  const rankMap = new Map<string, PlaylistRankMeta>();
+
+  for (const [tierId, bucket] of peerIndex.entries()) {
+    const tierOrder =
+      tierId === 'inbox'
+        ? Number.MAX_SAFE_INTEGER
+        : tierOrderById.get(tierId) ?? Number.MAX_SAFE_INTEGER - 1;
+    const tierCount = bucket.length;
+    for (let i = 0; i < tierCount; i++) {
+      const entry = bucket[i];
+      rankMap.set(entry.id, {
+        ...entry,
+        tierId,
+        tierOrder,
+        tierRank: i + 1,
+        tierCount,
+      });
+    }
+  }
+  return rankMap;
 }
 
 export function computeCaseFileAnalytics(params: {
@@ -324,18 +549,22 @@ export function computeCaseFileAnalytics(params: {
         )
       : 0;
 
-  // Tier Benchmark Ranking (standing + positives/negatives linked with 30d hours)
+  // Tier Benchmark Ranking (standing + positives/negatives + capped hours + consistency + audience)
   const { strikeScore, positiveStrikes, negativeStrikes } = computeModelStrikeTotals(model);
   const sortedPeers =
     tierPeerHoursIndex?.get(model.tierId) ??
     [...allModels.filter((m) => m.tierId === model.tierId)]
-      .map(makePeerRankEntry)
+      .map((m) => makePeerRankEntry(m, nowMs))
       .sort(
         (a, b) =>
           b.rankScore - a.rankScore ||
           b.strikeScore - a.strikeScore ||
           b.hours - a.hours
       );
+  const globalRankMap = buildGlobalModelRankMap(allModels, nowMs);
+  const globalMeta = globalRankMap.get(model.id);
+  const globalRank = globalMeta?.globalRank ?? 1;
+  const globalCount = Math.max(1, allModels.length);
   const rankIdx = sortedPeers.findIndex((p) => p.id === model.id);
   const tierRank = rankIdx >= 0 ? rankIdx + 1 : 1;
   const tierPeerCount = Math.max(1, sortedPeers.length);
@@ -350,12 +579,47 @@ export function computeCaseFileAnalytics(params: {
       ? `Only model in ${tierLabel}${standingSummary}`
       : `#${tierRank} of ${tierPeerCount} · Top ${tierTopPct}% in ${tierLabel}${standingSummary}`;
 
-  // Storage Unbacked Check
-  const unbackedRecs = (vaultStats?.recordings ?? []).filter(
+  // Storage Unbacked Check + Vault Recording Viewer Spikes / Peak
+  const allRecs = vaultStats?.recordings ?? [];
+  const unbackedRecs = allRecs.filter(
     (r) => !r.isClip && !r.isStarred && !r.backedUpToCloud
   );
   const unbackedRecordingsCount = unbackedRecs.length;
   const unbackedRecordingsBytes = unbackedRecs.reduce((sum, r) => sum + (r.sizeBytes || 0), 0);
+
+  let vaultSpikeCount = 0;
+  let vaultPeakViewers = 0;
+  for (const r of allRecs) {
+    if (typeof r.viewerPeak === 'number' && Number.isFinite(r.viewerPeak)) {
+      vaultPeakViewers = Math.max(vaultPeakViewers, Math.round(r.viewerPeak));
+    }
+    for (const mk of r.markers ?? []) {
+      if (isSpikeMarkerKind(mk.kind) && mk.kind !== 'spike_drop') {
+        vaultSpikeCount += 1;
+      }
+    }
+  }
+
+  const viewerAnalytics = computeModelViewerAnalytics(
+    model,
+    summary.tracked30DayHours,
+    nowMs,
+    vaultSpikeCount,
+    vaultPeakViewers
+  );
+
+  const peerViewerSamples = sortedPeers
+    .map((p) => p.avgViewers30d)
+    .filter((v) => v > 0)
+    .sort((a, b) => a - b);
+  const tierViewerMedian =
+    peerViewerSamples.length > 0
+      ? peerViewerSamples[Math.floor(peerViewerSamples.length / 2)]
+      : 0;
+  const tierViewerRatio =
+    tierViewerMedian > 0 && viewerAnalytics.avgViewers30d > 0
+      ? Number((viewerAnalytics.avgViewers30d / tierViewerMedian).toFixed(2))
+      : 0;
 
   // Verified Sources Matrix
   const verifiedSet = new Set(model.activityVerifiedSources ?? []);
@@ -399,6 +663,51 @@ export function computeCaseFileAnalytics(params: {
       severity: 'info',
       code: `RECOVERED FROM ${origin.toUpperCase()}`,
       message: `Subject was automatically demoted to ${inboxName} after 1mo+ offline hiatus.`,
+    });
+  }
+
+  if (viewerAnalytics.viewerMomentumTone === 'surge' && viewerAnalytics.avgViewers7d >= 25) {
+    intelFlags.push({
+      severity: 'verified',
+      code: `AUDIENCE SURGE · +${viewerAnalytics.viewerMomentumPct}%`,
+      message: `7d average audience (${viewerAnalytics.avgViewers7d.toLocaleString()} viewers) jumped vs 30d baseline (${viewerAnalytics.dailyBaselineAvgViewers.toLocaleString()}) — strong promotion or Auto-DVR candidate.`,
+    });
+  } else if (
+    viewerAnalytics.viewerMomentumTone === 'cooling' &&
+    viewerAnalytics.dailyBaselineAvgViewers >= 25
+  ) {
+    intelFlags.push({
+      severity: 'warning',
+      code: `AUDIENCE COOLING · ${viewerAnalytics.viewerMomentumPct}%`,
+      message: `7d average crowd (${viewerAnalytics.avgViewers7d.toLocaleString()}) is below prior baseline (${viewerAnalytics.dailyBaselineAvgViewers.toLocaleString()} viewers).`,
+    });
+  }
+
+  if (tierViewerMedian >= 20 && viewerAnalytics.avgViewers30d >= tierViewerMedian * 1.75) {
+    intelFlags.push({
+      severity: 'info',
+      code: `OUTPERFORMING PLAYLIST · ${tierViewerRatio}X`,
+      message: `Averages ${viewerAnalytics.avgViewers30d.toLocaleString()} viewers (${tierViewerRatio}x ${tierLabel} median of ${tierViewerMedian.toLocaleString()}) — review for tier upgrade.`,
+    });
+  }
+
+  if (viewerAnalytics.recentSpikeCount30d >= 4) {
+    intelFlags.push({
+      severity: 'verified',
+      code: `HIGH SPIKE CONVERSION · ${viewerAnalytics.recentSpikeCount30d}`,
+      message: `Captured ${viewerAnalytics.recentSpikeCount30d} viewer spikes (~${viewerAnalytics.spikesPerHour.toFixed(2)}/hr) — inspect Vault trendline bookmarks.`,
+    });
+  }
+
+  if (
+    viewerAnalytics.avgViewers30d >= 15 &&
+    viewerAnalytics.bestCrowdAvgViewers >= viewerAnalytics.avgViewers30d * 1.6 &&
+    viewerAnalytics.bestCrowdWindowLabel !== 'N/A'
+  ) {
+    intelFlags.push({
+      severity: 'info',
+      code: `PRIME CROWD · ${viewerAnalytics.bestCrowdWindowLabel}`,
+      message: `Best crowd draw hits ~${viewerAnalytics.bestCrowdAvgViewers.toLocaleString()} avg viewers during ${viewerAnalytics.bestCrowdWindowLabel} (vs ${viewerAnalytics.avgViewers30d.toLocaleString()} overall avg).`,
     });
   }
 
@@ -456,11 +765,16 @@ export function computeCaseFileAnalytics(params: {
     tierPeerCount,
     tierTopPct,
     tierBenchmarkLabel,
+    globalRank,
+    globalCount,
     strikeScore,
     positiveStrikes,
     negativeStrikes,
     unbackedRecordingsCount,
     unbackedRecordingsBytes,
+    viewerAnalytics,
+    tierViewerMedian,
+    tierViewerRatio,
     verifiedSources,
     intelFlags,
   };

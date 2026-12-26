@@ -77,6 +77,12 @@ export interface ExternalVodResolveResult {
   error?: string;
 }
 
+export interface ViewerHourlyBucket {
+  avg: number;
+  peak: number;
+  samples: number;
+}
+
 export interface ManualActivityStats {
   monthlyHours?: number;
   avgHoursPerDay?: number;
@@ -101,6 +107,10 @@ export interface ModelRecord {
   lastReviewedAt?: string;
   lastSeenLiveAt?: string;
   presenceHours?: Record<string, number>;
+  hourlyViewers?: Record<string, ViewerHourlyBucket>;
+  peakViewersAllTime?: number;
+  peakViewersAt?: string;
+  recentSpikeCount30d?: number;
   activitySyncedAt?: string;
   activityVerifiedSources?: ActivitySyncSourceId[];
   activitySyncSummary?: string;
@@ -135,7 +145,18 @@ export interface LiveFeedConfig {
   autoRefreshSnapshots: boolean;
 }
 
-export type ThemeMode = 'dark' | 'grey' | 'light';
+export type ThemeMode = 'dark' | 'light';
+export type ThemePalette =
+  | 'smoky_lavender'
+  | 'warm_mocha'
+  | 'forest_olive'
+  | 'midnight_slate'
+  | 'burgundy_rose';
+export type BackgroundPreset =
+  | 'nebula_blooms'
+  | 'silk_dunes'
+  | 'prism_curtains'
+  | 'celestial_orbit';
 
 export type DvrQualityCap = 'source' | '1080p' | '720p' | '480p';
 export type DvrDiskCapPolicy = 'stop' | 'prune_oldest';
@@ -191,6 +212,8 @@ export interface AppSettings {
   trayDaemonDefaultsMigrated?: boolean;
   showKeyboardHints?: boolean;
   themeMode?: ThemeMode;
+  themePalette?: ThemePalette;
+  backgroundPreset?: BackgroundPreset;
   defaultReviewCadenceDays: number;
   reviewSpreadDays?: number;
   staleOfflineDays: number;
@@ -270,11 +293,20 @@ export interface PipParams {
   muted?: boolean;
   videoOnly?: boolean;
   embedTemplate?: string;
+  mode?: 'live' | 'video';
+  videoSrc?: string;
+  videoTitle?: string;
+  initialTimeSec?: number;
+  volume?: number;
+  markers?: VaultMarker[];
 }
 
 export interface PipState {
   isOpen: boolean;
   username: string | null;
+  mode?: 'live' | 'video';
+  videoSrc?: string | null;
+  lastVideoTimeSec?: number;
 }
 
 export interface AppInfo {
@@ -284,6 +316,7 @@ export interface AppInfo {
   thumbnailsPath: string;
   defaultVaultPath?: string;
   platform: string;
+  buildType?: 'portable' | 'installed';
 }
 
 export interface FfmpegStatus {
@@ -295,14 +328,28 @@ export interface FfmpegStatus {
   error?: string;
 }
 
+export type VaultMarkerKind =
+  | 'manual'
+  | 'viewer_spike'
+  | 'spike_surge'
+  | 'spike_breakout'
+  | 'spike_viral'
+  | 'spike_peak'
+  | 'spike_drop'
+  | 'goal_change'
+  | 'show_change';
+
 export interface VaultMarker {
   id: string;
   offsetSec: number;
   endSec?: number;
   label: string;
   description?: string;
-  kind: 'manual' | 'viewer_spike' | 'goal_change' | 'show_change';
+  kind: VaultMarkerKind;
+  color?: string;
   viewers?: number;
+  spikeDelta?: number;
+  spikePct?: number;
   createdAt: string;
 }
 
@@ -472,10 +519,13 @@ export interface GitHubUpdateCheckResult {
   hasUpdate: boolean;
   currentVersion: string;
   latestVersion: string;
+  buildType?: 'portable' | 'installed';
   releaseTitle?: string;
   releaseNotes?: string;
   releaseUrl: string;
   downloadUrl?: string;
+  setupDownloadUrl?: string;
+  portableDownloadUrl?: string;
   publishedAt?: string;
   checkedAt: string;
   error?: string;

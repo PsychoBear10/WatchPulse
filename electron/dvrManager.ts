@@ -29,6 +29,11 @@ import {
   computeRollingBurnRateMbPerMin,
 } from './dvrChapterHelpers';
 import {
+  createInitialSpikeTracker,
+  evaluateViewerSpikeSample,
+  SpikeTrackerState,
+} from './viewerSpikeHelpers';
+import {
   buildVaultMediaUrl,
   formatLocalRecordingBaseName,
   getModelVaultDirs,
@@ -62,8 +67,7 @@ interface ActiveSession {
   markers: VaultMarker[];
   viewerTimeline: ViewerTimelinePoint[];
   viewerPeak: number;
-  lastBaselineViewers: number;
-  lastSpikeAtSec: number;
+  spikeTracker: SpikeTrackerState;
   stderrTail: string;
   hasAudio: boolean;
   relayToken?: string;
@@ -309,31 +313,16 @@ export class DvrManager {
       if (live) {
         const offsetSec = Math.max(0, Math.round((now - session.startedAtMs) / 1000));
         const viewers = live.numUsers || 0;
-        session.viewerPeak = Math.max(session.viewerPeak, viewers);
-        session.viewerTimeline.push({ offsetSec, viewers });
-        if (session.viewerTimeline.length > 720) {
-          session.viewerTimeline.shift();
-        }
-        if (
-          session.lastBaselineViewers > 0 &&
-          viewers >= session.lastBaselineViewers * 1.35 &&
-          viewers - session.lastBaselineViewers >= 80 &&
-          offsetSec - session.lastSpikeAtSec >= 120
-        ) {
-          session.lastSpikeAtSec = offsetSec;
-          session.markers.push({
-            id: `spk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            offsetSec,
-            label: `Viewer spike (${viewers.toLocaleString()})`,
-            kind: 'viewer_spike',
-            viewers,
-            createdAt: new Date().toISOString(),
-          });
-        }
-        session.lastBaselineViewers =
-          session.lastBaselineViewers === 0
-            ? viewers
-            : Math.round(session.lastBaselineViewers * 0.7 + viewers * 0.3);
+        const spikeStep = evaluateViewerSpikeSample({
+          state: session.spikeTracker,
+          markers: session.markers,
+          timeline: session.viewerTimeline,
+          offsetSec,
+          viewers,
+          previousPeak: session.viewerPeak,
+          createdAtIso: new Date(now).toISOString(),
+        });
+        session.viewerPeak = spikeStep.nextPeak;
 
         // Trust active socket if bytes are flowing; only start away countdown on explicit non-public show OR true stall
         const isValidShow =
@@ -767,8 +756,7 @@ export class DvrManager {
           },
         ],
         viewerPeak: resolved.numViewers ?? 0,
-        lastBaselineViewers: resolved.numViewers ?? 0,
-        lastSpikeAtSec: -999,
+        spikeTracker: createInitialSpikeTracker(resolved.numViewers ?? 0),
         stderrTail: '',
         hasAudio: true,
         relayToken: relayHandle.token,

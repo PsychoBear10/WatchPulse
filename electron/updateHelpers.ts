@@ -30,6 +30,21 @@ export function parseVersionTuple(raw: string): [number, number, number] | null 
   return null;
 }
 
+/**
+ * Parses pre-public release stage weight so `-c` < `-b` < `-a` < stable release (0).
+ * User nomenclature: c = Third last, b = Second last, a = Last version before public release.
+ */
+export function getPreReleaseStageWeight(raw: string): number {
+  const clean = String(raw || '').trim().replace(/^v/i, '');
+  const match = /^\d+\.\d+\.\d+(?:-?([a-z]+))$/i.exec(clean);
+  if (!match || !match[1]) return 0;
+  const tag = match[1].toLowerCase();
+  if (tag === 'c') return -3;
+  if (tag === 'b') return -2;
+  if (tag === 'a') return -1;
+  return -4;
+}
+
 export function compareVersions(a: string, b: string): number {
   const va = parseVersionTuple(a);
   const vb = parseVersionTuple(b);
@@ -38,6 +53,10 @@ export function compareVersions(a: string, b: string): number {
     if (va[i] > vb[i]) return 1;
     if (va[i] < vb[i]) return -1;
   }
+  const wa = getPreReleaseStageWeight(a);
+  const wb = getPreReleaseStageWeight(b);
+  if (wa > wb) return 1;
+  if (wa < wb) return -1;
   return 0;
 }
 
@@ -56,4 +75,45 @@ export function isAllowedGitHubWatchPulseUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+export interface ReleaseAssetCandidate {
+  name?: string;
+  browser_download_url?: string;
+}
+
+export function selectReleaseDownloadAssets(
+  assets: ReleaseAssetCandidate[],
+  buildType: 'portable' | 'installed'
+): {
+  downloadUrl?: string;
+  setupDownloadUrl?: string;
+  portableDownloadUrl?: string;
+} {
+  const safeAssets = (Array.isArray(assets) ? assets : []).filter(
+    (a) =>
+      typeof a?.name === 'string' &&
+      typeof a?.browser_download_url === 'string' &&
+      isAllowedGitHubWatchPulseUrl(a.browser_download_url)
+  );
+
+  const portableAsset = safeAssets.find((a) => /portable.*\.exe$/i.test(a.name!));
+  const setupAsset =
+    safeAssets.find((a) => /setup.*\.exe$/i.test(a.name!)) ||
+    safeAssets.find(
+      (a) => /\.exe$/i.test(a.name!) && !/portable/i.test(a.name!)
+    );
+
+  const portableDownloadUrl = portableAsset?.browser_download_url;
+  const setupDownloadUrl = setupAsset?.browser_download_url;
+  const downloadUrl =
+    buildType === 'portable'
+      ? portableDownloadUrl || setupDownloadUrl
+      : setupDownloadUrl || portableDownloadUrl;
+
+  return {
+    downloadUrl,
+    setupDownloadUrl,
+    portableDownloadUrl,
+  };
 }

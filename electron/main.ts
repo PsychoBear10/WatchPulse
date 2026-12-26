@@ -32,6 +32,11 @@ import {
   parseWebCamStatsHtml,
 } from './multiSourceActivityHelpers';
 import { diagLog } from './diagnosticLogger';
+import {
+  classifyChaturbateVerifyResponse,
+  ImportVerificationResult,
+  normalizeVerifyUsername,
+} from './importVerifyHelpers';
 import { isGpuChildProcessCrash } from './gpuRecoveryHelpers';
 import { detectFfmpeg } from './ffmpegUtils';
 import { liveHlsRelay } from './liveHlsRelay';
@@ -87,6 +92,7 @@ import {
   updateMarkerInRecording,
 } from './vaultService';
 import { VodDownloadManager } from './vodDownloadManager';
+import { CrashLoopTracker } from './crashRecoveryHelpers';
 import { externalVodProxy, resolveExternalVodStream } from './vodResolver';
 
 protocol.registerSchemesAsPrivileged([
@@ -201,6 +207,7 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
 let startedSilentlyInTray = false;
 let gpuProcessDegraded = false;
+const rendererCrashTracker = new CrashLoopTracker(3, 30_000);
 
 function computeStartedSilentlyInTray(initialData: AppData | null): boolean {
   const argvLower = process.argv.map((arg) => arg.toLowerCase());
@@ -310,12 +317,30 @@ function isAllowedAppNavigation(targetUrl: string): boolean {
 let mainWindow: BrowserWindow | null = null;
 let pipWindow: BrowserWindow | null = null;
 let currentPipUsername: string | null = null;
-let pendingPipNavigate: {
-  username: string;
-  muted: boolean;
-  videoOnly: boolean;
-  embedTemplate?: string;
-} | null = null;
+let currentPipMode: 'live' | 'video' = 'live';
+let currentPipVideoSrc: string | null = null;
+let lastPipVideoTimeSec = 0;
+let pendingPipNavigate: PipParams | null = null;
+
+function isSafePipVideoUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'local-media:' || parsed.protocol === 'https:') {
+      return true;
+    }
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 let storageService: JsonStorageService | null = null;
 let dvrManager: DvrManager | null = null;
 let snapshotManager: SnapshotManager | null = null;
@@ -329,6 +354,9 @@ function broadcastPipState(): void {
   const state: PipState = {
     isOpen: Boolean(pipWindow && !pipWindow.isDestroyed()),
     username: currentPipUsername,
+    mode: currentPipMode,
+    videoSrc: currentPipVideoSrc,
+    lastVideoTimeSec: lastPipVideoTimeSec,
   };
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('pip:stateChanged', state);
@@ -340,30 +368,71 @@ function openPipWindow(params: PipParams): PipState {
     return { isOpen: false, username: null };
   }
   const isDev = process.env.NODE_ENV === 'development';
-  const cleanUsername = String(params.username || '').trim().toLowerCase();
-  if (!cleanUsername) {
+  const mode: 'live' | 'video' = params.mode === 'video' ? 'video' : 'live';
+  const cleanUsername = String(params.username || '').trim().toLowerCase() || (mode === 'video' ? 'vault' : '');
+  const cleanVideoSrc = mode === 'video' ? String(params.videoSrc || '').trim() : '';
+  if (mode === 'live' && !cleanUsername) {
+    return { isOpen: false, username: null };
+  }
+  if (mode === 'video' && !isSafePipVideoUrl(cleanVideoSrc)) {
     return { isOpen: false, username: null };
   }
 
+  const cleanVideoTitle = mode === 'video' ? String(params.videoTitle || cleanUsername).trim() : '';
+  const initialTimeSec =
+    mode === 'video' && Number.isFinite(params.initialTimeSec) && Number(params.initialTimeSec) > 0
+      ? Number(params.initialTimeSec)
+      : 0;
+  const volume =
+    Number.isFinite(params.volume) && Number(params.volume) >= 0 && Number(params.volume) <= 1
+      ? Number(params.volume)
+      : 1;
+
   const queryParams = new URLSearchParams({
     pip: '1',
+    mode,
     username: cleanUsername,
     muted: params.muted ? '1' : '0',
     videoOnly: params.videoOnly !== false ? '1' : '0',
     ...(params.embedTemplate ? { embedTemplate: params.embedTemplate } : {}),
+    ...(mode === 'video'
+      ? {
+          videoSrc: cleanVideoSrc,
+          videoTitle: cleanVideoTitle,
+          initialTimeSec: String(initialTimeSec),
+          volume: String(volume),
+        }
+      : {}),
   });
   const queryString = queryParams.toString();
 
-  const navParams = {
+  const navParams: PipParams = {
     username: cleanUsername,
+    mode,
     muted: Boolean(params.muted),
     videoOnly: params.videoOnly !== false,
     embedTemplate: params.embedTemplate,
+    ...(mode === 'video'
+      ? {
+          videoSrc: cleanVideoSrc,
+          videoTitle: cleanVideoTitle,
+          initialTimeSec,
+          volume,
+          markers: Array.isArray(params.markers) ? params.markers : undefined,
+        }
+      : {}),
   };
 
   if (pipWindow && !pipWindow.isDestroyed()) {
     currentPipUsername = cleanUsername;
-    pipWindow.setTitle(`WatchPulse PiP — ${cleanUsername}`);
+    currentPipMode = mode;
+    currentPipVideoSrc = mode === 'video' ? cleanVideoSrc : null;
+    lastPipVideoTimeSec = initialTimeSec;
+    pipWindow.setTitle(
+      mode === 'video'
+        ? `WatchPulse PiP — ${cleanVideoTitle || cleanUsername}`
+        : `WatchPulse PiP — ${cleanUsername}`
+    );
     if (pipWindow.webContents.isLoading()) {
       pendingPipNavigate = navParams;
     } else {
@@ -378,7 +447,13 @@ function openPipWindow(params: PipParams): PipState {
       muted: navParams.muted,
       videoOnly: navParams.videoOnly,
     });
-    return { isOpen: true, username: cleanUsername };
+    return {
+      isOpen: true,
+      username: cleanUsername,
+      mode,
+      videoSrc: currentPipVideoSrc,
+      lastVideoTimeSec: lastPipVideoTimeSec,
+    };
   }
 
   const primaryDisplay = screen.getPrimaryDisplay();
@@ -400,7 +475,10 @@ function openPipWindow(params: PipParams): PipState {
     minHeight: 200,
     x,
     y,
-    title: `WatchPulse PiP — ${cleanUsername}`,
+    title:
+      mode === 'video'
+        ? `WatchPulse PiP — ${cleanVideoTitle || cleanUsername}`
+        : `WatchPulse PiP — ${cleanUsername}`,
     backgroundColor: '#090B10',
     frame: false,
     alwaysOnTop: true,
@@ -421,6 +499,9 @@ function openPipWindow(params: PipParams): PipState {
   pipWindow = createdPipWin;
 
   currentPipUsername = cleanUsername;
+  currentPipMode = mode;
+  currentPipVideoSrc = mode === 'video' ? cleanVideoSrc : null;
+  lastPipVideoTimeSec = initialTimeSec;
   pendingPipNavigate = navParams;
 
   try {
@@ -450,11 +531,18 @@ function openPipWindow(params: PipParams): PipState {
 
   pipWindow.webContents.on('render-process-gone', (_event, details) => {
     console.error('[WatchPulse] PiP renderer process gone:', details.reason);
+    const decision = rendererCrashTracker.recordCrash('pip');
     diagLog.error('renderer', 'PiP renderer process gone', {
       reason: details.reason,
       exitCode: details.exitCode,
+      crashesInWindow: decision.crashesInWindow,
+      circuitTripped: decision.circuitTripped,
     });
     if (details.reason !== 'clean-exit' && pipWindow === createdPipWin && !createdPipWin.isDestroyed()) {
+      if (decision.circuitTripped) {
+        createdPipWin.close();
+        return;
+      }
       if (isDev) {
         void createdPipWin.loadURL(`http://localhost:5173?${queryString}`);
       } else {
@@ -488,11 +576,20 @@ function openPipWindow(params: PipParams): PipState {
   pipWindow.on('closed', () => {
     if (pipWindow === createdPipWin) {
       const prevUser = currentPipUsername;
+      const closedMode = currentPipMode;
+      const closedTime = lastPipVideoTimeSec;
       pipWindow = null;
       currentPipUsername = null;
+      currentPipVideoSrc = null;
       pendingPipNavigate = null;
       broadcastPipState();
-      diagLog.info('pip', 'Closed PiP window', { username: prevUser });
+      currentPipMode = 'live';
+      lastPipVideoTimeSec = 0;
+      diagLog.info('pip', 'Closed PiP window', {
+        username: prevUser,
+        mode: closedMode,
+        lastVideoTimeSec: closedTime,
+      });
     }
   });
 
@@ -507,10 +604,17 @@ function openPipWindow(params: PipParams): PipState {
   broadcastPipState();
   diagLog.info('pip', 'Opened PiP window', {
     username: cleanUsername,
+    mode,
     muted: navParams.muted,
     videoOnly: navParams.videoOnly,
   });
-  return { isOpen: true, username: cleanUsername };
+  return {
+    isOpen: true,
+    username: cleanUsername,
+    mode,
+    videoSrc: currentPipVideoSrc,
+    lastVideoTimeSec: lastPipVideoTimeSec,
+  };
 }
 
 function closePipWindow(): boolean {
@@ -518,9 +622,12 @@ function closePipWindow(): boolean {
   if (win && !win.isDestroyed()) {
     pipWindow = null;
     currentPipUsername = null;
+    currentPipVideoSrc = null;
     pendingPipNavigate = null;
     win.close();
     broadcastPipState();
+    currentPipMode = 'live';
+    lastPipVideoTimeSec = 0;
     return true;
   }
   return false;
@@ -704,11 +811,18 @@ function createWindow(): void {
 
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     console.error('[WatchPulse] Renderer process gone:', details.reason);
+    const decision = rendererCrashTracker.recordCrash('main');
     diagLog.error('renderer', 'Main renderer process gone', {
       reason: details.reason,
       exitCode: details.exitCode,
+      crashesInWindow: decision.crashesInWindow,
+      circuitTripped: decision.circuitTripped,
     });
     if (details.reason !== 'clean-exit' && mainWindow && !mainWindow.isDestroyed()) {
+      if (decision.circuitTripped) {
+        gpuProcessDegraded = true;
+        return;
+      }
       if (isDev) {
         void mainWindow.loadURL('http://localhost:5173');
       } else {
@@ -1479,6 +1593,7 @@ function registerIpcHandlers(): void {
       thumbnailsPath: getThumbnailsDir(),
       defaultVaultPath: getDefaultVaultFolder(),
       platform: process.platform,
+      buildType: detectBuildType(process.env),
     };
   });
 
@@ -1741,12 +1856,26 @@ function registerIpcHandlers(): void {
     return closePipWindow();
   });
 
+  ipcMain.on('pip:reportVideoTime', (_event, rawTimeSec: unknown) => {
+    const t = Number(rawTimeSec);
+    if (currentPipMode === 'video' && Number.isFinite(t) && t >= 0) {
+      lastPipVideoTimeSec = t;
+    }
+  });
+
   ipcMain.handle('pip:toggle', async (_event, params: PipParams): Promise<PipState> => {
     if (!params || typeof params !== 'object') {
       return { isOpen: false, username: null };
     }
-    const clean = String(params.username || '').trim().toLowerCase();
-    if (pipWindow && !pipWindow.isDestroyed() && currentPipUsername === clean) {
+    const mode: 'live' | 'video' = params.mode === 'video' ? 'video' : 'live';
+    const clean = String(params.username || '').trim().toLowerCase() || (mode === 'video' ? 'vault' : '');
+    const cleanSrc = mode === 'video' ? String(params.videoSrc || '').trim() : '';
+    const isSameTarget =
+      mode === 'video'
+        ? currentPipMode === 'video' && currentPipVideoSrc === cleanSrc
+        : currentPipMode === 'live' && currentPipUsername === clean;
+
+    if (pipWindow && !pipWindow.isDestroyed() && isSameTarget) {
       closePipWindow();
       return { isOpen: false, username: null };
     }
@@ -1758,6 +1887,9 @@ function registerIpcHandlers(): void {
     return {
       isOpen: Boolean(pipWindow && !pipWindow.isDestroyed()),
       username: currentPipUsername,
+      mode: currentPipMode,
+      videoSrc: currentPipVideoSrc,
+      lastVideoTimeSec: lastPipVideoTimeSec,
     };
   });
 
@@ -2030,6 +2162,7 @@ function registerIpcHandlers(): void {
         endSec?: number;
         label: string;
         description?: string;
+        color?: string;
       }
     ) => {
       const root = currentVaultRoot || getDefaultVaultFolder();
@@ -2039,7 +2172,8 @@ function registerIpcHandlers(): void {
         params.offsetSec,
         params.label,
         params.description,
-        params.endSec
+        params.endSec,
+        params.color
       );
     }
   );
@@ -2055,6 +2189,7 @@ function registerIpcHandlers(): void {
         description?: string;
         offsetSec?: number;
         endSec?: number | null;
+        color?: string | null;
       }
     ) => {
       const root = currentVaultRoot || getDefaultVaultFolder();
@@ -2065,7 +2200,8 @@ function registerIpcHandlers(): void {
         params.label,
         params.description,
         params.offsetSec,
-        params.endSec
+        params.endSec,
+        params.color
       );
     }
   );
@@ -2483,6 +2619,91 @@ function registerIpcHandlers(): void {
       const res = await checkGitHubForUpdates(Boolean(manual));
       sendToMainWindow('app:updateStatusChanged', res);
       return res;
+    }
+  );
+
+  ipcMain.handle(
+    'import:verifyUsernames',
+    async (_event, rawUsernames: unknown): Promise<ImportVerificationResult[]> => {
+      const list = Array.isArray(rawUsernames) ? rawUsernames : [];
+      const seen = new Set<string>();
+      const targets: string[] = [];
+      for (const item of list) {
+        const clean = normalizeVerifyUsername(String(item || ''));
+        if (clean && !seen.has(clean)) {
+          seen.add(clean);
+          targets.push(clean);
+        }
+        if (targets.length >= 250) break;
+      }
+
+      if (targets.length === 0) return [];
+
+      const results: ImportVerificationResult[] = new Array(targets.length);
+      let nextIdx = 0;
+      const concurrency = Math.min(4, targets.length);
+
+      const verifyOne = async (clean: string): Promise<ImportVerificationResult> => {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 6500);
+        try {
+          const apiRes = await net.fetch(
+            `https://chaturbate.com/api/chatvideocontext/${encodeURIComponent(clean)}/`,
+            {
+              method: 'GET',
+              headers: {
+                Accept: 'application/json, text/plain, */*',
+                'User-Agent': CHATURBATE_BROWSER_UA,
+                Referer: `https://chaturbate.com/${encodeURIComponent(clean)}/`,
+                'X-Requested-With': 'XMLHttpRequest',
+              },
+              signal: controller.signal,
+            }
+          );
+          let jsonBody: unknown = undefined;
+          if (apiRes.ok) {
+            jsonBody = await apiRes.json().catch(() => undefined);
+          }
+          return classifyChaturbateVerifyResponse(clean, apiRes.status, jsonBody);
+        } catch (err) {
+          return {
+            username: clean,
+            status: 'unverified',
+            error:
+              err instanceof Error && err.name === 'AbortError'
+                ? 'Verification timed out.'
+                : 'Network error during verification.',
+          };
+        } finally {
+          clearTimeout(timeoutId);
+        }
+      };
+
+      const worker = async () => {
+        while (nextIdx < targets.length) {
+          const idx = nextIdx++;
+          results[idx] = await verifyOne(targets[idx]);
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+      let verified = 0;
+      let notFound = 0;
+      let unverified = 0;
+      for (const r of results) {
+        if (r.status === 'not_found') notFound++;
+        else if (r.status === 'unverified') unverified++;
+        else verified++;
+      }
+      diagLog.info('import', 'Verified bulk import usernames', {
+        total: results.length,
+        verified,
+        notFound,
+        unverified,
+      });
+
+      return results;
     }
   );
 

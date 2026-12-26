@@ -1,5 +1,6 @@
 import { app, net } from 'electron';
 import { diagLog } from './diagnosticLogger';
+import { detectBuildType } from './telemetryHelpers';
 import { GitHubUpdateCheckResult } from './types';
 import {
   GITHUB_LATEST_API_URL,
@@ -7,6 +8,7 @@ import {
   GITHUB_RELEASES_URL,
   compareVersions,
   isAllowedGitHubWatchPulseUrl,
+  selectReleaseDownloadAssets,
 } from './updateHelpers';
 
 interface GitHubReleaseAsset {
@@ -44,6 +46,10 @@ export async function checkGitHubForUpdates(manual = false): Promise<GitHubUpdat
 
   const run = async (): Promise<GitHubUpdateCheckResult> => {
     const currentVersion = app.getVersion();
+    const buildType = detectBuildType({
+      portableExecutableDir: process.env.PORTABLE_EXECUTABLE_DIR,
+      portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE,
+    });
     const checkedAt = new Date().toISOString();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
@@ -65,21 +71,7 @@ export async function checkGitHubForUpdates(manual = false): Promise<GitHubUpdat
             ? rel.html_url
             : GITHUB_RELEASES_URL;
         const assets = Array.isArray(rel.assets) ? rel.assets : [];
-        const setupAsset =
-          assets.find(
-            (a) =>
-              typeof a.name === 'string' &&
-              /setup\.exe$/i.test(a.name) &&
-              typeof a.browser_download_url === 'string' &&
-              isAllowedGitHubWatchPulseUrl(a.browser_download_url)
-          ) ||
-          assets.find(
-            (a) =>
-              typeof a.name === 'string' &&
-              /\.exe$/i.test(a.name) &&
-              typeof a.browser_download_url === 'string' &&
-              isAllowedGitHubWatchPulseUrl(a.browser_download_url)
-          );
+        const picked = selectReleaseDownloadAssets(assets, buildType);
 
         const cleanLatest = latestTag.replace(/^v/i, '') || currentVersion;
         const hasUpdate =
@@ -89,11 +81,14 @@ export async function checkGitHubForUpdates(manual = false): Promise<GitHubUpdat
           hasUpdate,
           currentVersion,
           latestVersion: cleanLatest,
+          buildType,
           releaseTitle: typeof rel.name === 'string' ? rel.name : undefined,
           releaseNotes:
             typeof rel.body === 'string' ? rel.body.slice(0, 1500) : undefined,
           releaseUrl,
-          downloadUrl: setupAsset?.browser_download_url,
+          downloadUrl: picked.downloadUrl,
+          setupDownloadUrl: picked.setupDownloadUrl,
+          portableDownloadUrl: picked.portableDownloadUrl,
           publishedAt: rel.published_at,
           checkedAt,
         };
@@ -102,6 +97,7 @@ export async function checkGitHubForUpdates(manual = false): Promise<GitHubUpdat
         diagLog.info('updater', 'GitHub release check complete', {
           currentVersion,
           latestVersion: result.latestVersion,
+          buildType,
           hasUpdate: result.hasUpdate,
         });
         return result;
@@ -121,6 +117,7 @@ export async function checkGitHubForUpdates(manual = false): Promise<GitHubUpdat
             hasUpdate,
             currentVersion,
             latestVersion: repoVer || currentVersion,
+            buildType,
             releaseUrl: GITHUB_RELEASES_URL,
             checkedAt,
           };
@@ -134,6 +131,7 @@ export async function checkGitHubForUpdates(manual = false): Promise<GitHubUpdat
         hasUpdate: false,
         currentVersion,
         latestVersion: currentVersion,
+        buildType,
         releaseUrl: GITHUB_RELEASES_URL,
         checkedAt,
         error: `GitHub returned HTTP ${apiRes.status}`,
@@ -147,6 +145,7 @@ export async function checkGitHubForUpdates(manual = false): Promise<GitHubUpdat
         hasUpdate: false,
         currentVersion,
         latestVersion: currentVersion,
+        buildType,
         releaseUrl: GITHUB_RELEASES_URL,
         checkedAt,
         error: msg,

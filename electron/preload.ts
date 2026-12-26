@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import { ImportVerificationResult } from './importVerifyHelpers';
 import {
   ActiveExternalVodDownload,
   AppData,
@@ -140,6 +141,7 @@ const electronAPI = {
     endSec?: number;
     label: string;
     description?: string;
+    color?: string;
   }): Promise<VaultMarker | null> => ipcRenderer.invoke('vault:addRecordingMarker', params),
   updateRecordingMarker: (params: {
     filePath: string;
@@ -148,6 +150,7 @@ const electronAPI = {
     description?: string;
     offsetSec?: number;
     endSec?: number | null;
+    color?: string | null;
   }): Promise<VaultMarker | null> => ipcRenderer.invoke('vault:updateRecordingMarker', params),
   deleteRecordingMarker: (params: { filePath: string; markerId: string }): Promise<boolean> =>
     ipcRenderer.invoke('vault:deleteRecordingMarker', params),
@@ -291,6 +294,11 @@ const electronAPI = {
       callback(Boolean(visible));
     ipcRenderer.on('window:visibility-change', handler);
     return () => ipcRenderer.removeListener('window:visibility-change', handler);
+  },
+  verifyImportUsernames: (usernames: string[]): Promise<ImportVerificationResult[]> =>
+    ipcRenderer.invoke('import:verifyUsernames', usernames),
+  reportPipVideoTime: (timeSec: number): void => {
+    ipcRenderer.send('pip:reportVideoTime', timeSec);
   },
 };
 

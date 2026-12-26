@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   AppData,
+  BackgroundPreset,
   DvrSettings,
   LiveFeedConfig,
   ManualActivityStats,
@@ -13,9 +14,12 @@ import {
   SnapshotSettings,
   StrikePresetSettings,
   ThemeMode,
+  ThemePalette,
   TraySettings,
   UrlTemplates,
   VaultMarker,
+  VaultMarkerKind,
+  ViewerHourlyBucket,
 } from './types';
 
 export const DATA_FILE_NAME = 'watchpulse-data.json';
@@ -223,6 +227,8 @@ export function createDefaultAppData(): AppData {
       urlTemplates: { ...DEFAULT_URL_TEMPLATES },
       liveFeed: { ...DEFAULT_LIVE_FEED },
       themeMode: 'dark',
+      themePalette: 'smoky_lavender',
+      backgroundPreset: 'nebula_blooms',
       tray: { ...DEFAULT_TRAY_SETTINGS },
       dvr: { ...DEFAULT_DVR_SETTINGS },
       snapshots: { ...DEFAULT_SNAPSHOT_SETTINGS, targetTierIds: [] },
@@ -363,12 +369,33 @@ function sanitizeModelRecord(
                     ...(typeof ch.description === 'string' && ch.description.trim()
                       ? { description: ch.description.trim().slice(0, 400) }
                       : {}),
-                    kind:
+                    kind: (
                       ch.kind === 'viewer_spike' ||
+                      ch.kind === 'spike_surge' ||
+                      ch.kind === 'spike_breakout' ||
+                      ch.kind === 'spike_viral' ||
+                      ch.kind === 'spike_peak' ||
+                      ch.kind === 'spike_drop' ||
                       ch.kind === 'goal_change' ||
                       ch.kind === 'show_change'
                         ? ch.kind
-                        : 'manual',
+                        : 'manual'
+                    ) as VaultMarkerKind,
+                    ...(typeof ch.spikeDelta === 'number' && Number.isFinite(ch.spikeDelta)
+                      ? { spikeDelta: Math.round(ch.spikeDelta) }
+                      : {}),
+                    ...(typeof ch.spikePct === 'number' && Number.isFinite(ch.spikePct)
+                      ? { spikePct: Math.round(ch.spikePct) }
+                      : {}),
+                    ...(typeof ch.color === 'string' &&
+                    /^#(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})$/.test(ch.color.trim())
+                      ? {
+                          color:
+                            ch.color.trim().length === 4
+                              ? `#${ch.color.trim()[1]}${ch.color.trim()[1]}${ch.color.trim()[2]}${ch.color.trim()[2]}${ch.color.trim()[3]}${ch.color.trim()[3]}`.toUpperCase()
+                              : ch.color.trim().toUpperCase(),
+                        }
+                      : {}),
                     ...(typeof ch.viewers === 'number' &&
                     Number.isFinite(ch.viewers) &&
                     ch.viewers >= 0
@@ -424,6 +451,49 @@ function sanitizeModelRecord(
       presenceHours = cleaned;
     }
   }
+
+  let hourlyViewers: Record<string, ViewerHourlyBucket> | undefined;
+  if (isRecord(m.hourlyViewers)) {
+    const cleanedViewers: Record<string, ViewerHourlyBucket> = {};
+    for (const [bucket, val] of Object.entries(m.hourlyViewers)) {
+      if (!isValidPresenceBucket(bucket) || !isRecord(val)) continue;
+      const avg =
+        typeof val.avg === 'number' && Number.isFinite(val.avg) && val.avg >= 0
+          ? Math.round(val.avg)
+          : 0;
+      const peak =
+        typeof val.peak === 'number' && Number.isFinite(val.peak) && val.peak >= 0
+          ? Math.max(avg, Math.round(val.peak))
+          : avg;
+      const samples =
+        typeof val.samples === 'number' && Number.isFinite(val.samples) && val.samples > 0
+          ? Math.min(10_000, Math.round(val.samples))
+          : 1;
+      if (avg > 0 || peak > 0) {
+        cleanedViewers[bucket] = { avg, peak, samples };
+      }
+    }
+    if (Object.keys(cleanedViewers).length > 0) {
+      hourlyViewers = cleanedViewers;
+    }
+  }
+
+  const peakViewersAllTime =
+    typeof m.peakViewersAllTime === 'number' &&
+    Number.isFinite(m.peakViewersAllTime) &&
+    m.peakViewersAllTime > 0
+      ? Math.round(m.peakViewersAllTime)
+      : undefined;
+  const peakViewersAt =
+    peakViewersAllTime !== undefined && isValidIsoTimestamp(m.peakViewersAt)
+      ? m.peakViewersAt
+      : undefined;
+  const recentSpikeCount30d =
+    typeof m.recentSpikeCount30d === 'number' &&
+    Number.isFinite(m.recentSpikeCount30d) &&
+    m.recentSpikeCount30d > 0
+      ? Math.min(50_000, Math.round(m.recentSpikeCount30d))
+      : undefined;
 
   let manualActivityStats: ManualActivityStats | undefined;
   if (isRecord(m.manualActivityStats)) {
@@ -562,6 +632,10 @@ function sanitizeModelRecord(
       ? m.lastSeenLiveAt
       : undefined,
     presenceHours,
+    ...(hourlyViewers ? { hourlyViewers } : {}),
+    ...(peakViewersAllTime !== undefined ? { peakViewersAllTime } : {}),
+    ...(peakViewersAt ? { peakViewersAt } : {}),
+    ...(recentSpikeCount30d !== undefined ? { recentSpikeCount30d } : {}),
     activitySyncedAt: isValidIsoTimestamp(m.activitySyncedAt)
       ? m.activitySyncedAt
       : undefined,
@@ -931,11 +1005,41 @@ export function sanitizeAppData(raw: unknown): AppData {
           ? liveFeedRaw.autoRefreshSnapshots
           : DEFAULT_LIVE_FEED.autoRefreshSnapshots,
     },
-    themeMode: (settingsRaw.themeMode === 'light' ||
-      settingsRaw.themeMode === 'grey' ||
-      settingsRaw.themeMode === 'dark'
-        ? settingsRaw.themeMode
-        : 'dark') as ThemeMode,
+    themeMode: (settingsRaw.themeMode === 'light' ? 'light' : 'dark') as ThemeMode,
+    themePalette: ((
+      settingsRaw.themePalette === 'smoky_lavender' ||
+      settingsRaw.themePalette === 'warm_mocha' ||
+      settingsRaw.themePalette === 'forest_olive' ||
+      settingsRaw.themePalette === 'midnight_slate' ||
+      settingsRaw.themePalette === 'burgundy_rose'
+        ? settingsRaw.themePalette
+        : 'smoky_lavender'
+    )) as ThemePalette,
+    backgroundPreset: ((() => {
+      const rawBg = settingsRaw.backgroundPreset;
+      if (
+        rawBg === 'nebula_blooms' ||
+        rawBg === 'silk_dunes' ||
+        rawBg === 'prism_curtains' ||
+        rawBg === 'celestial_orbit'
+      ) {
+        return rawBg;
+      }
+      const legacyMap: Record<string, BackgroundPreset> = {
+        aura_drift: 'nebula_blooms',
+        mesh: 'nebula_blooms',
+        horizon_tide: 'silk_dunes',
+        aurora_waves: 'silk_dunes',
+        aurora: 'silk_dunes',
+        sunset: 'silk_dunes',
+        prism_caustics: 'prism_curtains',
+        ember: 'prism_curtains',
+        ocean: 'prism_curtains',
+        orbital_halos: 'celestial_orbit',
+        orchid: 'celestial_orbit',
+      };
+      return (typeof rawBg === 'string' && legacyMap[rawBg]) || 'nebula_blooms';
+    })()) as BackgroundPreset,
     tray: (() => {
       const trayRaw = isRecord(settingsRaw.tray) ? settingsRaw.tray : {};
       const trayMigrated = settingsRaw.trayDaemonDefaultsMigrated === true;

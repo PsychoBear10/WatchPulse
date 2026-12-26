@@ -3,7 +3,7 @@
 **Your private Windows desktop studio for Chaturbate—built to watch, record, forecast, and archive your favourite models in one place.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/badge/Release-v5.1.2-brightgreen.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
+[![Latest Release](https://img.shields.io/badge/Release-v5.1.1-brightgreen.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows-blue.svg)](https://github.com/PsychoBear10/WatchPulse/releases/latest)
 
 ---

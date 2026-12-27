@@ -68,8 +68,8 @@ With **WatchPulse**, you build your own private watchlist right on your PC—no 
 ## ⚡ Get Started in 3 Steps
 
 1. **Download the latest release (`v5.1.1`)** from **[Releases](https://github.com/PsychoBear10/WatchPulse/releases/latest)**:
-   - **`WatchPulse-5.1.3-Setup.exe`** — Standard Windows installer *(recommended for seamless in-place updates)*.
-   - **`WatchPulse-5.1.3-Portable.exe`** — Portable build *(just double-click and run, zero install)*.
+   - **`WatchPulse-5.1.1-Setup.exe`** — Standard Windows installer *(recommended for seamless in-place updates)*.
+   - **`WatchPulse-5.1.1-Portable.exe`** — Portable build *(just double-click and run, zero install)*.
 2. **Take the quick interactive tour** (or skip straight past it on first launch).
 3. **Paste your Chaturbate usernames or links**—WatchPulse checks handles automatically so your library starts clean.
 

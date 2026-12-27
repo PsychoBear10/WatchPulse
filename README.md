@@ -12,6 +12,8 @@
 
 With **WatchPulse**, you build your own private watchlist right on your PC—no accounts, no cloud, no messy folders. Just launch, add the models you follow, and let WatchPulse handle the rest.
 
+![WatchPulse Home — Private Model Catalogue & Global Rankings](docs/screenshots/home.jpg)
+
 ---
 
 ## ✨ What You Get with WatchPulse
@@ -32,11 +34,42 @@ With **WatchPulse**, you build your own private watchlist right on your PC—no 
 
 ---
 
+## 📸 Inside WatchPulse
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/watch-wall.jpg" alt="WatchPulse Multi-Cam Watch Wall" />
+      <br />
+      <strong>Multi-Cam Watch Wall</strong> — Watch multiple live rooms side-by-side with <em>Auto-Drop Offline</em>, instant Snap, and unmuted PiP.
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/stage-mode.jpg" alt="WatchPulse Stage Mode with Auto-DVR and Keep in Background" />
+      <br />
+      <strong>Stage Mode</strong> — Full-focus stream with live DVR timer, manual <em>Mark</em> chapters, Snap, PiP, and <em>Keep in Bg</em> audio.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/case-file-insights.jpg" alt="WatchPulse Model Case File KPIs and Insights" />
+      <br />
+      <strong>Model Case File (Analytics & Insights)</strong> — Live status, 7d vs 30d momentum, audience median draw, and Global/Playlist Ranks.
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/case-file-heatmap.jpg" alt="WatchPulse Model Case File 7x24 Schedule Heatmap and 5-Source Verification" />
+      <br />
+      <strong>Case File (7×24 Heatmap & Vault Summary)</strong> — Forecast usual broadcast windows, verify 5 schedule sources, and manage Vault & Auto-DVR.
+    </td>
+  </tr>
+</table>
+
+---
+
 ## ⚡ Get Started in 3 Steps
 
 1. **Download the latest release (`v5.1.1`)** from **[Releases](https://github.com/PsychoBear10/WatchPulse/releases/latest)**:
-   - **`WatchPulse-5.1.1-Setup.exe`** — Standard Windows installer *(recommended for seamless in-place updates)*.
-   - **`WatchPulse-5.1.1-Portable.exe`** — Portable build *(just double-click and run, zero install)*.
+   - **`WatchPulse-5.1.3-Setup.exe`** — Standard Windows installer *(recommended for seamless in-place updates)*.
+   - **`WatchPulse-5.1.3-Portable.exe`** — Portable build *(just double-click and run, zero install)*.
 2. **Take the quick interactive tour** (or skip straight past it on first launch).
 3. **Paste your Chaturbate usernames or links**—WatchPulse checks handles automatically so your library starts clean.
 

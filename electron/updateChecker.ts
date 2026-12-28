@@ -9,6 +9,7 @@ import {
   compareVersions,
   isAllowedGitHubWatchPulseUrl,
   selectReleaseDownloadAssets,
+  truncateMarkdownOnLineBoundary,
 } from './updateHelpers';
 
 interface GitHubReleaseAsset {
@@ -84,7 +85,9 @@ export async function checkGitHubForUpdates(manual = false): Promise<GitHubUpdat
           buildType,
           releaseTitle: typeof rel.name === 'string' ? rel.name : undefined,
           releaseNotes:
-            typeof rel.body === 'string' ? rel.body.slice(0, 1500) : undefined,
+            typeof rel.body === 'string'
+              ? truncateMarkdownOnLineBoundary(rel.body, 4000)
+              : undefined,
           releaseUrl,
           downloadUrl: picked.downloadUrl,
           setupDownloadUrl: picked.setupDownloadUrl,

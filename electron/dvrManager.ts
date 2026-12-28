@@ -12,6 +12,7 @@ import {
 import { liveHlsRelay } from './liveHlsRelay';
 import {
   ActiveRecordingStatus,
+  DvrPendingRemuxManifest,
   DvrSettings,
   DvrStatusSnapshot,
   DvrSyncPayload,
@@ -46,19 +47,27 @@ import {
   STORYBOARD_FORMAT_VERSION,
   writeSidecarMeta,
 } from './vaultService';
+import type { VaultQuotaPolicy } from './vaultPruneHelpers';
+
+const RECONNECT_WAIT_BEFORE_REMUX_MS = 30_000;
+const RECONNECT_RETRY_OFFSETS_MS = [5_000, 12_000, 22_000];
 
 interface ActiveSession {
   username: string;
   tierId: string;
   startedAtMs: number;
   startedAtIso: string;
+  partStartedAtMs: number;
+  baseRecordedDurationSec: number;
+  completedPartsBytes: number;
   stagingTsPath: string;
+  tsParts: string[];
   targetMp4Path: string;
   qualityLabel: string;
   isManual: boolean;
   showType: string;
   proc: ChildProcess;
-  status: 'starting' | 'recording' | 'finalizing';
+  status: 'starting' | 'recording' | 'reconnecting' | 'finalizing';
   bytesWritten: number;
   rateSamples: BurnRateSample[];
   lastBytesGrewAtMs: number;
@@ -71,12 +80,22 @@ interface ActiveSession {
   stderrTail: string;
   hasAudio: boolean;
   relayToken?: string;
+  proxyRouteLabel?: string;
   audioProbed?: boolean;
   stopRequested?: boolean;
   stopPromise?: Promise<void>;
   finalizingPromise?: Promise<void>;
   discardOnStop?: boolean;
   requeueOnSplit?: boolean;
+}
+
+interface PendingReconnectSession {
+  session: ActiveSession;
+  graceTimer: NodeJS.Timeout;
+  retryTimers: NodeJS.Timeout[];
+  createdAtMs: number;
+  attemptInFlight: boolean;
+  settled: boolean;
 }
 
 const GIGABYTE = 1024 * 1024 * 1024;
@@ -86,8 +105,18 @@ function isPublicShow(show?: string): boolean {
   return s === '' || s === 'public' || s === 'free';
 }
 
+export function isModelDvrTemporarilyPaused(
+  pausedUntil?: string,
+  nowMs = Date.now()
+): boolean {
+  if (!pausedUntil || typeof pausedUntil !== 'string') return false;
+  const ts = Date.parse(pausedUntil);
+  return Number.isFinite(ts) && ts > nowMs;
+}
+
 export class DvrManager {
   private sessions = new Map<string, ActiveSession>();
+  private pendingReconnects = new Map<string, PendingReconnectSession>();
   private startingUsers = new Set<string>();
   private failureCooldowns = new Map<string, { untilMs: number; attempts: number }>();
   private latestPayload: DvrSyncPayload | null = null;
@@ -96,6 +125,8 @@ export class DvrManager {
   private evaluatingAutoDvr = false;
   private reEvaluatePending = false;
   private tickRunning = false;
+  private deferFinalizationOnQuit = false;
+  private observedPausedUsers = new Set<string>();
   private finalizingPaths = new Set<string>();
   private finalizingTasks = new Map<string, FinalizingDvrTask>();
   private lastFinalizingEmitMs = 0;
@@ -113,21 +144,29 @@ export class DvrManager {
   private resolveStream: (username: string) => Promise<{
     ok: boolean;
     hlsUrl?: string;
+    proxyId?: string;
+    proxyRouteLabel?: string;
+    proxyIsFreePool?: boolean;
     roomStatus?: string;
     numViewers?: number;
     error?: string;
   }>;
+  private getProxyFetcher?: (
+    proxyId?: string
+  ) => ((input: string, init?: RequestInit) => Promise<Response>) | undefined;
   private onStatusChanged: (status: DvrStatusSnapshot) => void;
   private onRecordingFinished: (evt: RecordingFinishedEvent) => void;
   private onRecoveryNotice: (message: string) => void;
 
   constructor(opts: {
     resolveStream: DvrManager['resolveStream'];
+    getProxyFetcher?: DvrManager['getProxyFetcher'];
     onStatusChanged: (status: DvrStatusSnapshot) => void;
     onRecordingFinished: (evt: RecordingFinishedEvent) => void;
     onRecoveryNotice: (message: string) => void;
   }) {
     this.resolveStream = opts.resolveStream;
+    this.getProxyFetcher = opts.getProxyFetcher;
     this.onStatusChanged = opts.onStatusChanged;
     this.onRecordingFinished = opts.onRecordingFinished;
     this.onRecoveryNotice = opts.onRecoveryNotice;
@@ -155,6 +194,11 @@ export class DvrManager {
           void this.stopRecording(session.username, false);
         }
       }
+      for (const pending of Array.from(this.pendingReconnects.values())) {
+        if (!pending.session.isManual) {
+          void this.stopRecording(pending.session.username, false);
+        }
+      }
     } else {
       diagLog.info('dvr', 'Auto-DVR resumed');
       this.pausedByGuardrail = undefined;
@@ -179,18 +223,72 @@ export class DvrManager {
   }
 
   getActiveCount(): number {
-    return this.sessions.size;
+    return this.sessions.size + this.pendingReconnects.size;
   }
 
   getActiveStagingPaths(): Set<string> {
     const out = new Set<string>();
     for (const s of this.sessions.values()) {
       out.add(path.resolve(s.stagingTsPath));
+      for (const part of s.tsParts) {
+        out.add(path.resolve(part));
+      }
+    }
+    for (const p of this.pendingReconnects.values()) {
+      out.add(path.resolve(p.session.stagingTsPath));
+      for (const part of p.session.tsParts) {
+        out.add(path.resolve(part));
+      }
     }
     for (const fp of this.finalizingPaths) {
       out.add(path.resolve(fp));
     }
     return out;
+  }
+
+  private getSessionElapsedSec(session: ActiveSession, nowMs: number): number {
+    const activePartSec =
+      session.status === 'reconnecting'
+        ? 0
+        : Math.max(0, (nowMs - session.partStartedAtMs) / 1000);
+    return Math.max(0, Math.round(session.baseRecordedDurationSec + activePartSec));
+  }
+
+  private getVaultQuotaPolicy(): VaultQuotaPolicy | undefined {
+    const payload = this.latestPayload;
+    if (!payload) return undefined;
+    const perModelQuota: Record<string, number> = {};
+    for (const m of payload.models) {
+      if (
+        typeof m.minProtectedRecordings === 'number' &&
+        Number.isFinite(m.minProtectedRecordings) &&
+        m.minProtectedRecordings >= 0
+      ) {
+        perModelQuota[sanitizeVaultSegment(m.username)] = Math.min(
+          500,
+          Math.round(m.minProtectedRecordings)
+        );
+      }
+    }
+    return {
+      defaultMinProtectedRecordings: Math.min(
+        500,
+        Math.max(0, Math.round(payload.settings.dvr.defaultMinProtectedRecordings ?? 0))
+      ),
+      perModelQuota,
+    };
+  }
+
+  private clearPendingReconnect(username: string): PendingReconnectSession | undefined {
+    const pending = this.pendingReconnects.get(username);
+    if (!pending) return undefined;
+    pending.settled = true;
+    clearTimeout(pending.graceTimer);
+    for (const t of pending.retryTimers) {
+      clearTimeout(t);
+    }
+    this.pendingReconnects.delete(username);
+    return pending;
   }
 
   private recordByteSample(session: ActiveSession, bytes: number, nowMs: number): void {
@@ -221,19 +319,20 @@ export class DvrManager {
     const active: ActiveRecordingStatus[] = [];
     let totalBurnRate = 0;
     for (const s of this.sessions.values()) {
-      let bytes = s.bytesWritten;
+      let currentBytes = 0;
       try {
         const st = fsSync.statSync(s.stagingTsPath);
-        if (st.size > s.bytesWritten) {
-          s.lastBytesGrewAtMs = now;
-        }
-        bytes = st.size;
-        s.bytesWritten = bytes;
+        currentBytes = st.size;
       } catch {
-        // ignore if finalizing
+        currentBytes = Math.max(0, s.bytesWritten - s.completedPartsBytes);
       }
+      const bytes = s.completedPartsBytes + currentBytes;
+      if (bytes > s.bytesWritten) {
+        s.lastBytesGrewAtMs = now;
+      }
+      s.bytesWritten = bytes;
       this.recordByteSample(s, bytes, now);
-      const durationSec = Math.max(0, Math.round((now - s.startedAtMs) / 1000));
+      const durationSec = this.getSessionElapsedSec(s, now);
       const burnRateMbPerMin =
         s.status === 'recording'
           ? computeRollingBurnRateMbPerMin(s.rateSamples, now, durationSec, bytes)
@@ -250,6 +349,23 @@ export class DvrManager {
         isManual: s.isManual,
         hasAudio: s.hasAudio,
         status: s.status,
+        proxyRouteLabel: s.proxyRouteLabel,
+      });
+    }
+    for (const pending of this.pendingReconnects.values()) {
+      const s = pending.session;
+      active.push({
+        username: s.username,
+        tierId: s.tierId,
+        startedAt: s.startedAtIso,
+        durationSec: Math.max(0, Math.round(s.baseRecordedDurationSec)),
+        bytesWritten: s.completedPartsBytes,
+        burnRateMbPerMin: 0,
+        qualityLabel: s.qualityLabel,
+        isManual: s.isManual,
+        hasAudio: s.hasAudio,
+        status: 'reconnecting',
+        proxyRouteLabel: s.proxyRouteLabel,
       });
     }
 
@@ -284,14 +400,34 @@ export class DvrManager {
     for (const t of payload.tiers) {
       tierAutoMap.set(t.id, Boolean(t.autoDvr));
     }
+
+    const now = Date.now();
+    const nextObservedPaused = new Set<string>();
     const autoEligibleUsernames = new Set(
       payload.models
-        .filter((m) => Boolean(m.autoDvr || tierAutoMap.get(m.tierId)))
+        .filter((m) => {
+          const baseEligible = Boolean(m.autoDvr || tierAutoMap.get(m.tierId));
+          if (!baseEligible) return false;
+          if (isModelDvrTemporarilyPaused(m.autoDvrPausedUntil, now)) {
+            nextObservedPaused.add(sanitizeVaultSegment(m.username));
+            return false;
+          }
+          return true;
+        })
         .map((m) => sanitizeVaultSegment(m.username))
     );
+    this.observedPausedUsers = nextObservedPaused;
+
+    for (const pending of Array.from(this.pendingReconnects.values())) {
+      if (
+        !pending.session.isManual &&
+        (!payload.settings.dvr.enabled || !autoEligibleUsernames.has(pending.session.username))
+      ) {
+        void this.stopRecording(pending.session.username, false);
+      }
+    }
 
     // Record live viewer timeline samples + viewer spike markers for active sessions
-    const now = Date.now();
     for (const session of this.sessions.values()) {
       if (
         !session.isManual &&
@@ -311,7 +447,7 @@ export class DvrManager {
           ? payload.liveRooms[rawName] || payload.liveRooms[rawName.toLowerCase()]
           : undefined);
       if (live) {
-        const offsetSec = Math.max(0, Math.round((now - session.startedAtMs) / 1000));
+        const offsetSec = this.getSessionElapsedSec(session, now);
         const viewers = live.numUsers || 0;
         const spikeStep = evaluateViewerSpikeSample({
           state: session.spikeTracker,
@@ -362,6 +498,24 @@ export class DvrManager {
     const dvrCfg = this.latestPayload.settings.dvr;
     const vaultRoot = resolveVaultRoot(dvrCfg.vaultFolder);
 
+    // Auto-resume Auto-DVR if any previously observed per-model timed pause just expired
+    if (this.observedPausedUsers.size > 0) {
+      let anyResumed = false;
+      for (const m of this.latestPayload.models) {
+        const uname = sanitizeVaultSegment(m.username);
+        if (
+          this.observedPausedUsers.has(uname) &&
+          !isModelDvrTemporarilyPaused(m.autoDvrPausedUntil, now)
+        ) {
+          this.observedPausedUsers.delete(uname);
+          anyResumed = true;
+        }
+      }
+      if (anyResumed) {
+        void this.evaluateAutoDvr();
+      }
+    }
+
     // Check active recordings against duration split, away grace window & disk guardrails
     if (this.sessions.size > 0) {
       const stats = await getVaultDiskStats(vaultRoot).catch(() => null);
@@ -377,6 +531,9 @@ export class DvrManager {
           for (const session of this.sessions.values()) {
             void this.stopRecording(session.username, false);
           }
+          for (const pending of Array.from(this.pendingReconnects.values())) {
+            void this.stopRecording(pending.session.username, false);
+          }
           await this.emitStatus();
           return;
         }
@@ -385,9 +542,13 @@ export class DvrManager {
           const maxBytes = dvrCfg.maxVaultSizeGb * GIGABYTE;
           if (stats.vaultBytesUsed >= maxBytes) {
             if (dvrCfg.diskCapPolicy === 'prune_oldest') {
-              const freed = await pruneOldestUnstarredRecordings(vaultRoot, 2 * GIGABYTE);
+              const freed = await pruneOldestUnstarredRecordings(
+                vaultRoot,
+                2 * GIGABYTE,
+                this.getVaultQuotaPolicy()
+              );
               if (freed === 0) {
-                this.pausedByGuardrail = `Paused: Vault reached ${dvrCfg.maxVaultSizeGb} GB cap (starred items preserved).`;
+                this.pausedByGuardrail = `Paused: Vault reached ${dvrCfg.maxVaultSizeGb} GB cap (starred & protected quota items preserved).`;
                 diagLog.warn('dvr', 'Auto-DVR paused by Vault cap guardrail', {
                   maxVaultSizeGb: dvrCfg.maxVaultSizeGb,
                   policy: 'prune_oldest',
@@ -414,14 +575,15 @@ export class DvrManager {
         // Refresh written bytes from disk
         try {
           const st = fsSync.statSync(session.stagingTsPath);
-          if (st.size > session.bytesWritten) {
-            session.bytesWritten = st.size;
+          const totalBytes = session.completedPartsBytes + st.size;
+          if (totalBytes > session.bytesWritten) {
+            session.bytesWritten = totalBytes;
             session.lastBytesGrewAtMs = now;
-            if (now - session.startedAtMs > 15_000) {
+            if (now - session.partStartedAtMs > 15_000) {
               this.failureCooldowns.delete(session.username);
             }
           }
-          this.recordByteSample(session, st.size, now);
+          this.recordByteSample(session, totalBytes, now);
         } catch {
           // ignore if file not yet flushed
         }
@@ -512,15 +674,26 @@ export class DvrManager {
     }
 
     // Eligible models sorted by Tier Priority (lower order = higher priority)
+    const nowMs = Date.now();
     const eligible = payload.models
-      .filter((m) => Boolean(m.autoDvr || tierAutoDvrMap.get(m.tierId)))
+      .filter(
+        (m) =>
+          Boolean(m.autoDvr || tierAutoDvrMap.get(m.tierId)) &&
+          !isModelDvrTemporarilyPaused(m.autoDvrPausedUntil, nowMs)
+      )
       .map((m) => ({
         model: m,
         uname: sanitizeVaultSegment(m.username),
         tierRank: tierOrderMap.get(m.tierId) ?? 999,
       }))
       .filter(({ model, uname }) => {
-        if (this.sessions.has(uname) || this.startingUsers.has(uname)) return false;
+        if (
+          this.sessions.has(uname) ||
+          this.startingUsers.has(uname) ||
+          this.pendingReconnects.has(uname)
+        ) {
+          return false;
+        }
         const cooldown = this.failureCooldowns.get(uname);
         if (cooldown && Date.now() < cooldown.untilMs) return false;
         const live =
@@ -528,13 +701,16 @@ export class DvrManager {
           payload.liveRooms[uname.toLowerCase()] ||
           payload.liveRooms[model.username] ||
           payload.liveRooms[model.username.toLowerCase()];
-        if (!live) return false;
+        if (!live) {
+          return Boolean(model.geoProxyFallback && payload.settings.proxyModule?.enabled);
+        }
         return !dvrCfg.recordPublicOnly || isPublicShow(live.currentShow);
       })
       .sort((a, b) => a.tierRank - b.tierRank);
 
     for (const candidate of eligible) {
-      const activeTotal = this.sessions.size + this.startingUsers.size;
+      const activeTotal =
+        this.sessions.size + this.startingUsers.size + this.pendingReconnects.size;
       if (activeTotal >= dvrCfg.maxConcurrentRecordings) break;
       await this.launchRecording(candidate.uname, candidate.model.tierId, false);
     }
@@ -557,12 +733,16 @@ export class DvrManager {
 
     if (dvrCfg.maxVaultSizeGb > 0 && stats.vaultBytesUsed >= dvrCfg.maxVaultSizeGb * GIGABYTE) {
       if (dvrCfg.diskCapPolicy === 'prune_oldest') {
-        const freed = await pruneOldestUnstarredRecordings(vaultRoot, 2 * GIGABYTE);
+        const freed = await pruneOldestUnstarredRecordings(
+          vaultRoot,
+          2 * GIGABYTE,
+          this.getVaultQuotaPolicy()
+        );
         if (freed > 0) return { ok: true };
       }
       return {
         ok: false,
-        reason: `Vault reached ${dvrCfg.maxVaultSizeGb} GB cap (starred items preserved).`,
+        reason: `Vault reached ${dvrCfg.maxVaultSizeGb} GB cap (starred & protected quota items preserved).`,
       };
     }
 
@@ -577,6 +757,10 @@ export class DvrManager {
       return { ok: false, error: 'FFmpeg is not detected. Configure it in Settings -> DVR & Vault.' };
     }
     if (this.sessions.has(uname) || this.startingUsers.has(uname)) {
+      return { ok: true };
+    }
+    if (this.pendingReconnects.has(uname)) {
+      void this.attemptReconnectSession(uname);
       return { ok: true };
     }
 
@@ -595,6 +779,173 @@ export class DvrManager {
     return this.launchRecording(uname, matchedModel?.tierId || 'inbox', true);
   }
 
+  private async spawnFfmpegPart(
+    username: string,
+    stagingTsPath: string,
+    isManual: boolean,
+    bypassCooldowns = false
+  ): Promise<
+    | {
+        ok: true;
+        proc: ChildProcess;
+        relayToken: string;
+        qualityLabel: string;
+        roomStatus: string;
+        numViewers: number;
+        proxyRouteLabel?: string;
+      }
+    | { ok: false; error: string }
+  > {
+    if (!this.ffmpegStatus.ffmpegPath) {
+      return { ok: false, error: 'FFmpeg not available.' };
+    }
+
+    const resolved = await this.resolveStream(username);
+    if (!resolved.ok || !resolved.hlsUrl) {
+      if (!isManual && !bypassCooldowns) {
+        const prev = this.failureCooldowns.get(username);
+        const attempts = (prev?.attempts ?? 0) + 1;
+        const delayMs = Math.min(180_000, 20_000 * Math.pow(2, attempts - 1));
+        this.failureCooldowns.set(username, {
+          attempts,
+          untilMs: Date.now() + delayMs,
+        });
+      }
+      diagLog.warn('dvr', 'Stream resolve failed for recording', {
+        username,
+        isManual,
+        error: resolved.error || 'no HLS URL',
+      });
+      return { ok: false, error: resolved.error || 'Model is not streaming live HLS.' };
+    }
+
+    const dvrCfg = this.latestPayload?.settings.dvr;
+    if (!isManual && dvrCfg?.recordPublicOnly && !isPublicShow(resolved.roomStatus)) {
+      return { ok: false, error: `Room status is ${resolved.roomStatus || 'private'}.` };
+    }
+
+    const modelCfg = this.latestPayload?.models.find(
+      (m) => sanitizeVaultSegment(m.username) === username
+    );
+    const qualityCap = modelCfg?.dvrQualityCap || dvrCfg?.qualityCap || '1080p';
+    const proxyCap = this.latestPayload?.settings.proxyModule?.freeProxyQualityCap;
+    const capOrder = { '480p': 480, '720p': 720, '1080p': 1080, source: 99999 } as const;
+    const effectiveCap =
+      resolved.proxyIsFreePool && proxyCap && capOrder[proxyCap] < capOrder[qualityCap]
+        ? proxyCap
+        : qualityCap;
+    const proxyFetcher = this.getProxyFetcher?.(resolved.proxyId);
+    const selected = await selectHlsStreamArgs(resolved.hlsUrl, effectiveCap, proxyFetcher);
+    diagLog.info('dvr', 'Spawning FFmpeg capture part', {
+      username,
+      qualityCap: effectiveCap,
+      qualityLabel: selected.qualityLabel,
+      hasSplitAudio: Boolean(selected.audioUrl),
+      isManual,
+      proxyRouteLabel: resolved.proxyRouteLabel,
+      stagingTsPath: path.basename(stagingTsPath),
+    });
+
+    await fs.mkdir(path.dirname(stagingTsPath), { recursive: true });
+
+    // Relay both video and audio chunklists through Chromium's net.fetch loopback proxy
+    // (avoids edge CDN 403 rejections against FFmpeg's GnuTLS stack) and pass permissive
+    // HLS segment flags so LL-HLS .m4s segments and relay URLs are accepted cleanly.
+    const permissiveArgs = await getPermissiveHlsFfmpegArgs(this.ffmpegStatus.ffmpegPath);
+    const relayHandle = await liveHlsRelay.registerStream(
+      [
+        resolved.hlsUrl,
+        selected.videoUrl,
+        ...(selected.audioUrl ? [selected.audioUrl] : []),
+      ],
+      proxyFetcher ? { fetcher: proxyFetcher } : undefined
+    );
+    const relayedVideoUrl = relayHandle.mapUrl(selected.videoUrl, true);
+    const relayedAudioUrl = selected.audioUrl
+      ? relayHandle.mapUrl(selected.audioUrl, true)
+      : undefined;
+
+    const inputHeadArgs = (url: string): string[] => [
+      '-thread_queue_size',
+      '1024',
+      ...permissiveArgs,
+      '-rw_timeout',
+      '15000000',
+      '-i',
+      url,
+    ];
+
+    const args = [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'warning',
+      // Preserve original CDN HLS PTS clock across separate video+audio inputs so live-edge
+      // offsets never collapse independently, and zero out MPEG-TS default mux preload lag.
+      '-copyts',
+      '-fflags',
+      '+discardcorrupt',
+      ...inputHeadArgs(relayedVideoUrl),
+      ...(relayedAudioUrl ? inputHeadArgs(relayedAudioUrl) : []),
+      '-map',
+      '0:v:0?',
+      ...(relayedAudioUrl ? ['-map', '1:a:0?'] : ['-map', '0:a:0?']),
+      '-c',
+      'copy',
+      '-muxdelay',
+      '0',
+      '-muxpreload',
+      '0',
+      '-max_muxing_queue_size',
+      '1024',
+      '-f',
+      'mpegts',
+      stagingTsPath,
+    ];
+
+    let proc: ChildProcess;
+    try {
+      proc = spawn(this.ffmpegStatus.ffmpegPath, args, {
+        windowsHide: true,
+        stdio: ['pipe', 'ignore', 'pipe'],
+      });
+    } catch (spawnErr) {
+      relayHandle.unregister();
+      throw spawnErr;
+    }
+
+    return {
+      ok: true,
+      proc,
+      relayToken: relayHandle.token,
+      qualityLabel: selected.qualityLabel,
+      roomStatus: resolved.roomStatus || 'public',
+      numViewers: resolved.numViewers ?? 0,
+      proxyRouteLabel: resolved.proxyRouteLabel,
+    };
+  }
+
+  private attachProcessListeners(session: ActiveSession, proc: ChildProcess): void {
+    proc.stderr?.on('data', (chunk: Buffer) => {
+      if (session.proc !== proc) return;
+      const text = chunk.toString('utf8');
+      if (text) {
+        session.stderrTail = (session.stderrTail + text).slice(-4096);
+      }
+    });
+
+    proc.on('error', (err) => {
+      if (session.proc !== proc) return;
+      session.stderrTail = (session.stderrTail + `\nProcess error: ${err.message}`).slice(-4096);
+      void this.handleProcessClosed(session, proc, 1);
+    });
+
+    proc.on('close', (code) => {
+      if (session.proc !== proc) return;
+      void this.handleProcessClosed(session, proc, code);
+    });
+  }
+
   private async launchRecording(
     username: string,
     tierId: string,
@@ -603,49 +954,17 @@ export class DvrManager {
     if (!this.ffmpegStatus.ffmpegPath) {
       return { ok: false, error: 'FFmpeg not available.' };
     }
-    if (this.sessions.has(username) || this.startingUsers.has(username)) {
+    if (
+      this.sessions.has(username) ||
+      this.startingUsers.has(username) ||
+      this.pendingReconnects.has(username)
+    ) {
       return { ok: true };
     }
 
     this.startingUsers.add(username);
     try {
-      const resolved = await this.resolveStream(username);
-      if (!resolved.ok || !resolved.hlsUrl) {
-        if (!isManual) {
-          const prev = this.failureCooldowns.get(username);
-          const attempts = (prev?.attempts ?? 0) + 1;
-          const delayMs = Math.min(180_000, 20_000 * Math.pow(2, attempts - 1));
-          this.failureCooldowns.set(username, {
-            attempts,
-            untilMs: Date.now() + delayMs,
-          });
-        }
-        diagLog.warn('dvr', 'Stream resolve failed for recording', {
-          username,
-          isManual,
-          error: resolved.error || 'no HLS URL',
-        });
-        return { ok: false, error: resolved.error || 'Model is not streaming live HLS.' };
-      }
-
       const dvrCfg = this.latestPayload?.settings.dvr;
-      if (!isManual && dvrCfg?.recordPublicOnly && !isPublicShow(resolved.roomStatus)) {
-        return { ok: false, error: `Room status is ${resolved.roomStatus || 'private'}.` };
-      }
-
-      const modelCfg = this.latestPayload?.models.find(
-        (m) => sanitizeVaultSegment(m.username) === username
-      );
-      const qualityCap = modelCfg?.dvrQualityCap || dvrCfg?.qualityCap || '1080p';
-      const selected = await selectHlsStreamArgs(resolved.hlsUrl, qualityCap);
-      diagLog.info('dvr', 'Starting recording session', {
-        username,
-        qualityCap,
-        qualityLabel: selected.qualityLabel,
-        hasSplitAudio: Boolean(selected.audioUrl),
-        isManual,
-      });
-
       const vaultRoot = resolveVaultRoot(dvrCfg?.vaultFolder);
       const dirs = getModelVaultDirs(vaultRoot, username);
       await fs.mkdir(dirs.stagingDir, { recursive: true });
@@ -667,67 +986,9 @@ export class DvrManager {
       );
       const targetMp4Path = resolveUniqueMp4Path(dirs.recordingsDir, localBaseName);
 
-      // Relay both video and audio chunklists through Chromium's net.fetch loopback proxy
-      // (avoids edge CDN 403 rejections against FFmpeg's GnuTLS stack) and pass permissive
-      // HLS segment flags so LL-HLS .m4s segments and relay URLs are accepted cleanly.
-      const permissiveArgs = await getPermissiveHlsFfmpegArgs(this.ffmpegStatus.ffmpegPath);
-      const relayHandle = await liveHlsRelay.registerStream([
-        resolved.hlsUrl,
-        selected.videoUrl,
-        ...(selected.audioUrl ? [selected.audioUrl] : []),
-      ]);
-      const relayedVideoUrl = relayHandle.mapUrl(selected.videoUrl, true);
-      const relayedAudioUrl = selected.audioUrl
-        ? relayHandle.mapUrl(selected.audioUrl, true)
-        : undefined;
-
-      const inputHeadArgs = (url: string): string[] => [
-        '-thread_queue_size',
-        '1024',
-        ...permissiveArgs,
-        '-rw_timeout',
-        '15000000',
-        '-i',
-        url,
-      ];
-
-      const args = [
-        '-y',
-        '-hide_banner',
-        '-loglevel',
-        'warning',
-        // Preserve original CDN HLS PTS clock across separate video+audio inputs so live-edge
-        // offsets never collapse independently, and zero out MPEG-TS default mux preload lag.
-        '-copyts',
-        '-fflags',
-        '+discardcorrupt',
-        ...inputHeadArgs(relayedVideoUrl),
-        ...(relayedAudioUrl ? inputHeadArgs(relayedAudioUrl) : []),
-        '-map',
-        '0:v:0?',
-        ...(relayedAudioUrl ? ['-map', '1:a:0?'] : ['-map', '0:a:0?']),
-        '-c',
-        'copy',
-        '-muxdelay',
-        '0',
-        '-muxpreload',
-        '0',
-        '-max_muxing_queue_size',
-        '1024',
-        '-f',
-        'mpegts',
-        stagingTsPath,
-      ];
-
-      let proc: ChildProcess;
-      try {
-        proc = spawn(this.ffmpegStatus.ffmpegPath, args, {
-          windowsHide: true,
-          stdio: ['pipe', 'ignore', 'pipe'],
-        });
-      } catch (spawnErr) {
-        relayHandle.unregister();
-        throw spawnErr;
+      const partRes = await this.spawnFfmpegPart(username, stagingTsPath, isManual, false);
+      if (!partRes.ok) {
+        return { ok: false, error: partRes.error };
       }
 
       const startedAtMs = Date.now();
@@ -736,12 +997,16 @@ export class DvrManager {
         tierId,
         startedAtMs,
         startedAtIso: now.toISOString(),
+        partStartedAtMs: startedAtMs,
+        baseRecordedDurationSec: 0,
+        completedPartsBytes: 0,
         stagingTsPath,
+        tsParts: [stagingTsPath],
         targetMp4Path,
-        qualityLabel: selected.qualityLabel,
+        qualityLabel: partRes.qualityLabel,
         isManual,
-        showType: resolved.roomStatus || 'public',
-        proc,
+        showType: partRes.roomStatus,
+        proc: partRes.proc,
         status: 'recording',
         bytesWritten: 0,
         rateSamples: [{ atMs: startedAtMs, bytes: 0 }],
@@ -752,33 +1017,19 @@ export class DvrManager {
         viewerTimeline: [
           {
             offsetSec: 0,
-            viewers: resolved.numViewers ?? 0,
+            viewers: partRes.numViewers,
           },
         ],
-        viewerPeak: resolved.numViewers ?? 0,
-        spikeTracker: createInitialSpikeTracker(resolved.numViewers ?? 0),
+        viewerPeak: partRes.numViewers,
+        spikeTracker: createInitialSpikeTracker(partRes.numViewers),
         stderrTail: '',
         hasAudio: true,
-        relayToken: relayHandle.token,
+        relayToken: partRes.relayToken,
+        proxyRouteLabel: partRes.proxyRouteLabel,
       };
 
       this.sessions.set(username, session);
-
-      proc.stderr?.on('data', (chunk: Buffer) => {
-        const text = chunk.toString('utf8');
-        if (text) {
-          session.stderrTail = (session.stderrTail + text).slice(-4096);
-        }
-      });
-
-      proc.on('error', (err) => {
-        session.stderrTail = (session.stderrTail + `\nProcess error: ${err.message}`).slice(-4096);
-        void this.handleProcessClosed(session, 1);
-      });
-
-      proc.on('close', (code) => {
-        void this.handleProcessClosed(session, code);
-      });
+      this.attachProcessListeners(session, partRes.proc);
 
       await this.emitStatus();
       return { ok: true };
@@ -789,9 +1040,9 @@ export class DvrManager {
 
   addBookmarkToLiveSession(username: string, label?: string): boolean {
     const uname = sanitizeVaultSegment(username);
-    const session = this.sessions.get(uname);
+    const session = this.sessions.get(uname) || this.pendingReconnects.get(uname)?.session;
     if (!session) return false;
-    const offsetSec = Math.max(0, Math.round((Date.now() - session.startedAtMs) / 1000));
+    const offsetSec = this.getSessionElapsedSec(session, Date.now());
     session.markers.push({
       id: `mk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       offsetSec,
@@ -804,6 +1055,28 @@ export class DvrManager {
 
   async stopRecording(username: string, discard = false): Promise<boolean> {
     const uname = sanitizeVaultSegment(username);
+    const pending = this.pendingReconnects.get(uname);
+    if (pending) {
+      this.clearPendingReconnect(uname);
+      const session = pending.session;
+      session.status = 'finalizing';
+      session.stopRequested = true;
+      session.discardOnStop = discard;
+      for (const part of session.tsParts) {
+        this.finalizingPaths.add(path.resolve(part));
+      }
+      await this.emitStatus();
+      try {
+        await this.finalizeStagingFile(session);
+      } finally {
+        for (const part of session.tsParts) {
+          this.finalizingPaths.delete(path.resolve(part));
+        }
+        await this.emitStatus();
+      }
+      return true;
+    }
+
     const session = this.sessions.get(uname);
     if (!session) return false;
     if (session.stopPromise) {
@@ -877,54 +1150,254 @@ export class DvrManager {
 
   private async handleProcessClosed(
     session: ActiveSession,
+    proc: ChildProcess,
     exitCode: number | null
   ): Promise<void> {
-    if (!this.sessions.has(session.username)) return;
+    if (session.proc !== proc || !this.sessions.has(session.username)) return;
     liveHlsRelay.unregister(session.relayToken);
-    const resolvedStaging = path.resolve(session.stagingTsPath);
-    this.finalizingPaths.add(resolvedStaging);
     this.sessions.delete(session.username);
 
-    // Apply exponential cooldown backoff if stream exited early / failed without manual stop
-    const runDurationMs = Date.now() - session.startedAtMs;
-    if (!session.stopRequested && (exitCode !== 0 || runDurationMs < 12_000)) {
-      const prev = this.failureCooldowns.get(session.username);
-      const attempts = (prev?.attempts ?? 0) + 1;
-      const delayMs = Math.min(180_000, 20_000 * Math.pow(2, attempts - 1));
-      this.failureCooldowns.set(session.username, {
-        attempts,
-        untilMs: Date.now() + delayMs,
-      });
-      if (session.stderrTail.trim()) {
-        const lastLine =
-          session.stderrTail
-            .trim()
-            .split(/\r?\n/)
-            .slice(-2)
-            .join(' | ') || `Exit code ${exitCode}`;
-        diagLog.warn('dvr', 'FFmpeg capture stopped unexpectedly', {
-          username: session.username,
-          exitCode,
-          runDurationSec: Math.round(runDurationMs / 1000),
-          stderrTail: session.stderrTail,
-          retryDelaySec: Math.round(delayMs / 1000),
-        });
-        this.onRecordingFinished({
-          username: session.username,
-          error: `Capture stopped (${lastLine}). Retry in ${Math.round(delayMs / 1000)}s.`,
-        });
+    const canWaitForReconnect =
+      !this.deferFinalizationOnQuit &&
+      !session.stopRequested &&
+      !session.discardOnStop &&
+      !session.requeueOnSplit &&
+      this.monitorTimer !== null &&
+      (!this.pausedManually || session.isManual);
+
+    if (canWaitForReconnect) {
+      try {
+        const partStat = fsSync.statSync(session.stagingTsPath);
+        session.completedPartsBytes += partStat.size;
+      } catch {
+        // ignore if empty/unwritten part
       }
+      session.bytesWritten = session.completedPartsBytes;
+      session.status = 'reconnecting';
+      this.failureCooldowns.delete(session.username);
+
+      const retryTimers: NodeJS.Timeout[] = RECONNECT_RETRY_OFFSETS_MS.map((delayMs) =>
+        setTimeout(() => {
+          void this.attemptReconnectSession(session.username);
+        }, delayMs)
+      );
+      const graceTimer = setTimeout(() => {
+        void this.finalizePendingReconnect(session.username, exitCode);
+      }, RECONNECT_WAIT_BEFORE_REMUX_MS);
+
+      this.pendingReconnects.set(session.username, {
+        session,
+        graceTimer,
+        retryTimers,
+        createdAtMs: Date.now(),
+        attemptInFlight: false,
+        settled: false,
+      });
+
+      diagLog.info('dvr', 'Holding recording 30s for network/model reconnect before remuxing', {
+        username: session.username,
+        exitCode,
+        capturedBytes: session.completedPartsBytes,
+        partsSoFar: session.tsParts.length,
+      });
+      await this.emitStatus();
+      return;
+    }
+
+    if (this.deferFinalizationOnQuit) {
+      return;
+    }
+
+    const resolvedParts = session.tsParts.map((p) => path.resolve(p));
+    for (const rp of resolvedParts) {
+      this.finalizingPaths.add(rp);
+    }
+
+    // Apply exponential cooldown backoff if stream exited early / failed without manual stop
+    const runDurationMs = Date.now() - session.partStartedAtMs;
+    if (!session.stopRequested && (exitCode !== 0 || runDurationMs < 12_000)) {
+      this.recordSessionFailureCooldown(session, exitCode, runDurationMs);
     }
 
     const shouldRequeue = Boolean(session.requeueOnSplit);
     try {
       await this.finalizeStagingFile(session);
     } finally {
-      this.finalizingPaths.delete(resolvedStaging);
+      for (const rp of resolvedParts) {
+        this.finalizingPaths.delete(rp);
+      }
       await this.emitStatus();
       if (shouldRequeue) {
         void this.evaluateAutoDvr();
       }
+    }
+  }
+
+  private recordSessionFailureCooldown(
+    session: ActiveSession,
+    exitCode: number | null,
+    runDurationMs: number
+  ): void {
+    const prev = this.failureCooldowns.get(session.username);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    const delayMs = Math.min(180_000, 20_000 * Math.pow(2, attempts - 1));
+    this.failureCooldowns.set(session.username, {
+      attempts,
+      untilMs: Date.now() + delayMs,
+    });
+    if (session.stderrTail.trim()) {
+      const lastLine =
+        session.stderrTail
+          .trim()
+          .split(/\r?\n/)
+          .slice(-2)
+          .join(' | ') || `Exit code ${exitCode}`;
+      diagLog.warn('dvr', 'FFmpeg capture stopped unexpectedly', {
+        username: session.username,
+        exitCode,
+        runDurationSec: Math.round(runDurationMs / 1000),
+        stderrTail: session.stderrTail,
+        retryDelaySec: Math.round(delayMs / 1000),
+      });
+      this.onRecordingFinished({
+        username: session.username,
+        error: `Capture stopped (${lastLine}). Retry in ${Math.round(delayMs / 1000)}s.`,
+      });
+    }
+  }
+
+  private async attemptReconnectSession(username: string): Promise<void> {
+    const pending = this.pendingReconnects.get(username);
+    if (!pending || pending.settled || pending.attemptInFlight) return;
+    const { session } = pending;
+
+    const payload = this.latestPayload;
+    if (payload && !session.isManual) {
+      const dvrCfg = payload.settings.dvr;
+      const tierAuto = payload.tiers.find((t) => t.id === session.tierId)?.autoDvr;
+      const modelCfg = payload.models.find(
+        (m) => sanitizeVaultSegment(m.username) === session.username
+      );
+      if (
+        !dvrCfg.enabled ||
+        this.pausedManually ||
+        !(modelCfg?.autoDvr || tierAuto) ||
+        isModelDvrTemporarilyPaused(modelCfg?.autoDvrPausedUntil)
+      ) {
+        return;
+      }
+    }
+
+    pending.attemptInFlight = true;
+    try {
+      const dvrCfg = payload?.settings.dvr;
+      const vaultRoot = resolveVaultRoot(dvrCfg?.vaultFolder);
+      const dirs = getModelVaultDirs(vaultRoot, username);
+      const slug = new Date()
+        .toISOString()
+        .replace(/[:.]/g, '-')
+        .replace('T', '_')
+        .slice(0, 19);
+      const nextPartPath = resolveUniqueMp4Path(
+        dirs.stagingDir,
+        `${slug}_p${session.tsParts.length + 1}_${Math.random().toString(36).slice(2, 5)}`,
+        '.recording',
+        '.ts'
+      );
+
+      const partRes = await this.spawnFfmpegPart(username, nextPartPath, session.isManual, true);
+      if (!partRes.ok) {
+        return;
+      }
+
+      // If grace expired or user manually stopped while resolve/spawn was in flight, clean up new proc cleanly
+      if (pending.settled || !this.pendingReconnects.has(username)) {
+        liveHlsRelay.unregister(partRes.relayToken);
+        try {
+          partRes.proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        await fs.unlink(nextPartPath).catch(() => {});
+        return;
+      }
+
+      // Probe captured duration of previous part so timeline offsets remain accurate when stitched
+      let prevPartDuration = 0;
+      if (fsSync.existsSync(session.stagingTsPath)) {
+        const prevProbe = await probeMediaFile(this.ffmpegStatus, session.stagingTsPath).catch(
+          () => ({ durationSec: 0 })
+        );
+        prevPartDuration =
+          prevProbe.durationSec > 0
+            ? prevProbe.durationSec
+            : Math.max(0, (pending.createdAtMs - session.partStartedAtMs) / 1000);
+      }
+      session.baseRecordedDurationSec += prevPartDuration;
+
+      this.clearPendingReconnect(username);
+      const reconnectNow = Date.now();
+      session.stagingTsPath = nextPartPath;
+      session.tsParts.push(nextPartPath);
+      session.proc = partRes.proc;
+      session.relayToken = partRes.relayToken;
+      session.qualityLabel = partRes.qualityLabel;
+      session.showType = partRes.roomStatus;
+      session.proxyRouteLabel = partRes.proxyRouteLabel;
+      session.status = 'recording';
+      session.partStartedAtMs = reconnectNow;
+      session.lastBytesGrewAtMs = reconnectNow;
+      session.awaySinceMs = null;
+      session.audioProbed = false;
+      session.stderrTail = '';
+
+      this.failureCooldowns.delete(username);
+      this.sessions.set(username, session);
+      this.attachProcessListeners(session, partRes.proc);
+
+      diagLog.info('dvr', 'Reconnected interrupted stream and appending to same recording', {
+        username,
+        partNumber: session.tsParts.length,
+        priorDurationSec: Math.round(session.baseRecordedDurationSec),
+      });
+      await this.emitStatus();
+    } catch {
+      // swallow transient reconnect errors so remaining retries or 30s finalize proceed
+    } finally {
+      pending.attemptInFlight = false;
+    }
+  }
+
+  private async finalizePendingReconnect(
+    username: string,
+    exitCode: number | null
+  ): Promise<void> {
+    const pending = this.clearPendingReconnect(username);
+    if (!pending) return;
+    const { session } = pending;
+    session.status = 'finalizing';
+
+    if (this.deferFinalizationOnQuit) {
+      return;
+    }
+
+    const resolvedParts = session.tsParts.map((p) => path.resolve(p));
+    for (const rp of resolvedParts) {
+      this.finalizingPaths.add(rp);
+    }
+
+    const runDurationMs = Math.max(0, pending.createdAtMs - session.partStartedAtMs);
+    if (!session.stopRequested && (exitCode !== 0 || runDurationMs < 12_000)) {
+      this.recordSessionFailureCooldown(session, exitCode, runDurationMs);
+    }
+
+    try {
+      await this.finalizeStagingFile(session);
+    } finally {
+      for (const rp of resolvedParts) {
+        this.finalizingPaths.delete(rp);
+      }
+      await this.emitStatus();
     }
   }
 
@@ -939,7 +1412,7 @@ export class DvrManager {
   private async finalizeTsFileWithProgress(opts: {
     taskId: string;
     username: string;
-    stagingTsPath: string;
+    stagingTsParts: string[];
     targetMp4Path: string;
     durationHintSec: number;
     sourceSizeBytes: number;
@@ -976,7 +1449,7 @@ export class DvrManager {
     try {
       const remuxRes = await remuxTsToMp4(
         this.ffmpegStatus,
-        opts.stagingTsPath,
+        opts.stagingTsParts.length === 1 ? opts.stagingTsParts[0] : opts.stagingTsParts,
         opts.targetMp4Path,
         (prog) => {
           task.phase = prog.phase;
@@ -997,6 +1470,7 @@ export class DvrManager {
           username: opts.username,
           error: remuxRes.error,
           sourceSizeBytes: opts.sourceSizeBytes,
+          partCount: opts.stagingTsParts.length,
         });
         return { ok: false, error: remuxRes.error };
       }
@@ -1005,7 +1479,9 @@ export class DvrManager {
       task.progressPct = 96;
       await this.emitStatus();
 
-      await fs.unlink(opts.stagingTsPath).catch(() => {});
+      for (const part of opts.stagingTsParts) {
+        await fs.unlink(part).catch(() => {});
+      }
       const item = await this.indexFinalizedMp4({
         username: opts.username,
         mp4Path: opts.targetMp4Path,
@@ -1034,23 +1510,42 @@ export class DvrManager {
   }
 
   private async runFinalizeStagingFile(session: ActiveSession): Promise<void> {
-    const { stagingTsPath, username } = session;
-    if (!fsSync.existsSync(stagingTsPath)) return;
+    const { username } = session;
+    const validParts: Array<{ path: string; sizeBytes: number }> = [];
+    let totalBytes = 0;
 
-    const st = await fs.stat(stagingTsPath).catch(() => null);
-    if (!st || st.size < 8192 || session.discardOnStop) {
-      await fs.unlink(stagingTsPath).catch(() => {});
+    for (const part of session.tsParts) {
+      if (!fsSync.existsSync(part)) continue;
+      const st = await fs.stat(part).catch(() => null);
+      if (st && st.size >= 4096) {
+        validParts.push({ path: part, sizeBytes: st.size });
+        totalBytes += st.size;
+      } else {
+        await fs.unlink(part).catch(() => {});
+      }
+    }
+
+    if (validParts.length === 0 || totalBytes < 8192 || session.discardOnStop) {
+      for (const p of validParts) {
+        await fs.unlink(p.path).catch(() => {});
+      }
       return;
     }
 
     const dvrCfg = this.latestPayload?.settings.dvr;
     const minDur = session.isManual ? 4 : (dvrCfg?.minValidDurationSec ?? 30);
-    const tsProbe = await probeMediaFile(this.ffmpegStatus, stagingTsPath);
+    let probedDurationSec = 0;
+    for (const p of validParts) {
+      const partProbe = await probeMediaFile(this.ffmpegStatus, p.path);
+      probedDurationSec += partProbe.durationSec;
+    }
     const elapsedWall = (Date.now() - session.startedAtMs) / 1000;
-    const effectiveDur = tsProbe.durationSec > 0 ? tsProbe.durationSec : elapsedWall;
+    const effectiveDur = probedDurationSec > 0 ? probedDurationSec : elapsedWall;
 
     if (effectiveDur < minDur) {
-      await fs.unlink(stagingTsPath).catch(() => {});
+      for (const p of validParts) {
+        await fs.unlink(p.path).catch(() => {});
+      }
       diagLog.info('dvr', 'Discarded brief recording under min duration threshold', {
         username,
         durationSec: Math.round(effectiveDur),
@@ -1074,10 +1569,10 @@ export class DvrManager {
     const res = await this.finalizeTsFileWithProgress({
       taskId: `fin_${username}_${Date.now()}`,
       username,
-      stagingTsPath,
+      stagingTsParts: validParts.map((p) => p.path),
       targetMp4Path,
       durationHintSec: effectiveDur,
-      sourceSizeBytes: st.size,
+      sourceSizeBytes: totalBytes,
       startedAtIso: session.startedAtIso,
       isRecovered: false,
       markers: session.markers,
@@ -1203,10 +1698,9 @@ export class DvrManager {
       return 0;
     }
 
-    const activePaths = new Set([
-      ...Array.from(this.sessions.values()).map((s) => path.resolve(s.stagingTsPath)),
-      ...Array.from(this.finalizingPaths),
-    ]);
+    const activePaths = this.getActiveStagingPaths();
+    const pendingManifests: Array<{ manifestPath: string; manifest: DvrPendingRemuxManifest }> = [];
+    const manifestHandledTsPaths = new Set<string>();
     const pendingFiles: Array<{ username: string; tsPath: string }> = [];
 
     for (const entry of userFolders) {
@@ -1221,23 +1715,127 @@ export class DvrManager {
         continue;
       }
       for (const f of files) {
+        if (f.isFile() && f.name.endsWith('.pending-remux.json')) {
+          const manifestPath = path.resolve(path.join(stagingDir, f.name));
+          try {
+            const raw = await fs.readFile(manifestPath, 'utf8');
+            const parsed = JSON.parse(raw) as DvrPendingRemuxManifest;
+            if (parsed && Array.isArray(parsed.stagingTsParts) && parsed.stagingTsParts.length > 0) {
+              pendingManifests.push({ manifestPath, manifest: parsed });
+              for (const partPath of parsed.stagingTsParts) {
+                manifestHandledTsPaths.add(path.resolve(partPath));
+              }
+            } else {
+              await fs.unlink(manifestPath).catch(() => {});
+            }
+          } catch {
+            // ignore unreadable manifest
+          }
+        }
+      }
+      for (const f of files) {
         if (!f.isFile() || !f.name.endsWith('.ts')) continue;
         const full = path.resolve(path.join(stagingDir, f.name));
-        if (!activePaths.has(full)) {
+        if (!activePaths.has(full) && !manifestHandledTsPaths.has(full)) {
           pendingFiles.push({ username: entry.name, tsPath: full });
         }
       }
     }
 
-    if (pendingFiles.length === 0) return 0;
+    const totalWork = pendingManifests.length + pendingFiles.length;
+    if (totalWork === 0) return 0;
 
-    this.recoveryInProgress = pendingFiles.length;
+    this.recoveryInProgress = totalWork;
     this.onRecoveryNotice(
-      `Recovering ${pendingFiles.length} interrupted recording(s) to MP4 after unexpected shutdown...`
+      pendingManifests.length > 0
+        ? `Finishing ${pendingManifests.length} saved DVR remux job(s)${
+            pendingFiles.length > 0 ? ` + ${pendingFiles.length} interrupted recording(s)` : ''
+          }...`
+        : `Recovering ${pendingFiles.length} interrupted recording(s) to MP4 after unexpected shutdown...`
     );
     await this.emitStatus();
 
     let recoveredCount = 0;
+
+    // 1) Deferred clean-quit recordings with full audience timeline & spike metadata preserved
+    for (const { manifestPath, manifest } of pendingManifests) {
+      const validParts: Array<{ path: string; sizeBytes: number }> = [];
+      let totalBytes = 0;
+      for (const p of manifest.stagingTsParts) {
+        const resolvedP = path.resolve(p);
+        if (this.finalizingPaths.has(resolvedP)) continue;
+        const st = await fs.stat(resolvedP).catch(() => null);
+        if (st && st.size >= 4096) {
+          validParts.push({ path: resolvedP, sizeBytes: st.size });
+          totalBytes += st.size;
+        } else {
+          await fs.unlink(resolvedP).catch(() => {});
+        }
+      }
+
+      try {
+        if (validParts.length === 0 || totalBytes < 8192) {
+          await fs.unlink(manifestPath).catch(() => {});
+          continue;
+        }
+
+        const targetVaultRoot = manifest.vaultRoot || vaultRoot;
+        const dirs = getModelVaultDirs(targetVaultRoot, manifest.username);
+        await fs.mkdir(dirs.recordingsDir, { recursive: true });
+        const startedDate = Number.isFinite(Date.parse(manifest.startedAtIso))
+          ? new Date(manifest.startedAtIso)
+          : new Date();
+        const destMp4 = resolveUniqueMp4Path(
+          dirs.recordingsDir,
+          formatLocalRecordingBaseName(startedDate)
+        );
+        let probedDur = 0;
+        for (const vp of validParts) {
+          const pr = await probeMediaFile(this.ffmpegStatus, vp.path);
+          probedDur += pr.durationSec;
+        }
+        const effectiveDur = probedDur > 0 ? probedDur : manifest.durationHintSec || 0;
+        const res = await this.finalizeTsFileWithProgress({
+          taskId: `deferred_${manifest.username}_${Date.now()}`,
+          username: manifest.username,
+          stagingTsParts: validParts.map((vp) => vp.path),
+          targetMp4Path: destMp4,
+          durationHintSec: effectiveDur,
+          sourceSizeBytes: totalBytes,
+          startedAtIso: manifest.startedAtIso,
+          isRecovered: false,
+          markers: Array.isArray(manifest.markers) ? manifest.markers : [],
+          viewerPeak: manifest.viewerPeak,
+          viewerTimeline: Array.isArray(manifest.viewerTimeline)
+            ? manifest.viewerTimeline
+            : undefined,
+          sourceShowType: manifest.showType,
+          generateStoryboard:
+            manifest.generateStoryboard ?? snapSettings?.generateDvrStoryboards ?? true,
+          vaultRoot: targetVaultRoot,
+        });
+        if (res.ok && res.item) {
+          recoveredCount += 1;
+          await fs.unlink(manifestPath).catch(() => {});
+          this.onRecordingFinished({
+            username: manifest.username,
+            item: res.item,
+            recovered: false,
+          });
+        } else {
+          await fs.rename(manifestPath, `${manifestPath}.corrupt`).catch(async () => {
+            await fs.unlink(manifestPath).catch(() => {});
+          });
+        }
+      } catch {
+        // leave manifest untouched on unexpected error
+      } finally {
+        this.recoveryInProgress = Math.max(0, this.recoveryInProgress - 1);
+        await this.emitStatus();
+      }
+    }
+
+    // 2) Legacy orphaned crash leftovers without a sidecar manifest
     for (const item of pendingFiles) {
       try {
         if (this.finalizingPaths.has(item.tsPath)) {
@@ -1256,7 +1854,7 @@ export class DvrManager {
         const recRes = await this.finalizeTsFileWithProgress({
           taskId: `rec_${item.username}_${Date.now()}`,
           username: item.username,
-          stagingTsPath: item.tsPath,
+          stagingTsParts: [item.tsPath],
           targetMp4Path: destMp4,
           durationHintSec: recProbe.durationSec,
           sourceSizeBytes: st.size,
@@ -1289,44 +1887,121 @@ export class DvrManager {
 
     if (recoveredCount > 0) {
       this.onRecoveryNotice(
-        `Recovered ${recoveredCount} interrupted recording(s) to standard MP4 in Vault.`
+        `Saved ${recoveredCount} recording(s) to MP4 in Vault with metadata preserved.`
       );
     }
     return recoveredCount;
   }
 
-  async stopAllAndFinalize(timeoutMs = 15_000): Promise<void> {
+  /**
+   * Gracefully stops active FFmpeg processes on intentional quit, persists complete session metadata
+   * (including viewerTimeline audience counts & spike markers) to *.pending-remux.json sidecars,
+   * and defers heavy MP4 remux + storyboard generation until next WatchPulse startup.
+   */
+  async stopAllAndFinalize(timeoutMs = 5_500): Promise<void> {
+    this.deferFinalizationOnQuit = true;
     this.stopTimers();
+
+    const pendingSessions: ActiveSession[] = [];
+    for (const [u, pending] of this.pendingReconnects.entries()) {
+      this.clearPendingReconnect(u);
+      pendingSessions.push(pending.session);
+    }
+
     const activeList = Array.from(this.sessions.entries());
-    if (activeList.length === 0) return;
+    const allToSave: ActiveSession[] = [...activeList.map(([, s]) => s), ...pendingSessions];
+    if (allToSave.length === 0) return;
 
-    const finalizeAll = Promise.all(
-      activeList.map(async ([u, s]) => {
-        await this.stopRecording(u, false).catch(() => {});
-        await this.finalizeStagingFile(s).catch(() => {});
-      })
-    );
+    if (activeList.length > 0) {
+      const stopAllProcs = Promise.all(
+        activeList.map(async ([u]) => {
+          await this.stopRecording(u, false).catch(() => {});
+        })
+      );
 
-    let timedOut = false;
-    await Promise.race([
-      finalizeAll,
-      new Promise<void>((resolve) =>
-        setTimeout(() => {
-          timedOut = true;
-          resolve();
-        }, timeoutMs)
-      ),
-    ]);
+      let timedOut = false;
+      await Promise.race([
+        stopAllProcs,
+        new Promise<void>((resolve) =>
+          setTimeout(() => {
+            timedOut = true;
+            resolve();
+          }, timeoutMs)
+        ),
+      ]);
 
-    if (timedOut) {
-      for (const [, session] of activeList) {
-        try {
-          if (session.proc.exitCode === null && session.proc.signalCode === null) {
-            session.proc.kill('SIGKILL');
+      if (timedOut) {
+        for (const [, session] of activeList) {
+          try {
+            if (session.proc.exitCode === null && session.proc.signalCode === null) {
+              session.proc.kill('SIGKILL');
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
         }
+      }
+    }
+
+    const vaultRoot = resolveVaultRoot(this.latestPayload?.settings.dvr.vaultFolder);
+    const generateStoryboard =
+      this.latestPayload?.settings.snapshots.generateDvrStoryboards ?? true;
+
+    for (const session of allToSave) {
+      if (session.discardOnStop) continue;
+      const existingParts: string[] = [];
+      let totalBytes = 0;
+      for (const p of session.tsParts) {
+        const st = await fs.stat(p).catch(() => null);
+        if (st && st.size >= 4096) {
+          existingParts.push(path.resolve(p));
+          totalBytes += st.size;
+        }
+      }
+      if (existingParts.length === 0 || totalBytes < 8192) continue;
+
+      const dirs = getModelVaultDirs(vaultRoot, session.username);
+      await fs.mkdir(dirs.stagingDir, { recursive: true });
+      const manifestName = `${Date.now()}_${session.username}_${Math.random()
+        .toString(36)
+        .slice(2, 6)}.pending-remux.json`;
+      const manifestPath = path.join(dirs.stagingDir, manifestName);
+      const tmpPath = `${manifestPath}.tmp`;
+      const manifest: DvrPendingRemuxManifest = {
+        version: 1,
+        username: session.username,
+        stagingTsParts: existingParts,
+        targetMp4Path: session.targetMp4Path,
+        startedAtIso: session.startedAtIso,
+        durationHintSec: Math.max(1, Math.round((Date.now() - session.startedAtMs) / 1000)),
+        sourceSizeBytes: totalBytes,
+        qualityLabel: session.qualityLabel,
+        isManual: session.isManual,
+        showType: session.showType,
+        generateStoryboard,
+        vaultRoot,
+        markers: session.markers,
+        viewerPeak: session.viewerPeak,
+        viewerTimeline: session.viewerTimeline,
+        endedAtIso: new Date().toISOString(),
+      };
+      try {
+        await fs.writeFile(tmpPath, JSON.stringify(manifest, null, 2), 'utf8');
+        await fs.rename(tmpPath, manifestPath);
+        diagLog.info('dvr', 'Saved deferred remux manifest with full metadata on quit', {
+          username: session.username,
+          parts: existingParts.length,
+          bytes: totalBytes,
+          markersCount: session.markers.length,
+          timelinePoints: session.viewerTimeline.length,
+          viewerPeak: session.viewerPeak,
+        });
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        diagLog.error('dvr', 'Failed to write deferred remux manifest on quit', {
+          username: session.username,
+          error: err instanceof Error ? err.message : 'Write failed',
+        });
       }
     }
   }

@@ -2,7 +2,14 @@ export type ActivitySyncSourceId =
   | 'chaturfier'
   | 'webcamstats'
   | 'statbate'
-  | 'cbexplorer';
+  | 'cbexplorer'
+  | 'cbhours';
+
+export interface ParsedCbHoursStats {
+  lastSeenAt?: string;
+  hours30d?: number;
+  sessions?: NormalizedStreamSession[];
+}
 
 export interface NormalizedStreamSession {
   startTime: string;
@@ -394,6 +401,54 @@ export function parseStatbateRoomHtml(
   }
 }
 
+/**
+ * Opportunistic parser for CBHours profile pages (`https://www.cbhours.com/user/{username}.html`).
+ * Extracts embedded stream logs, 30-day online totals, or last-online ISO/UTC timestamps when
+ * accessible without Cloudflare blocking.
+ */
+export function parseCbHoursHtml(
+  html: string,
+  nowMs = Date.now()
+): ParsedCbHoursStats {
+  if (!html || typeof html !== 'string') return {};
+  const cleanHtml = decodeHtmlEntities(html);
+  const out: ParsedCbHoursStats = {};
+
+  // 1. Parse ISO timestamps / datetime attributes if present
+  const isoMatches = cleanHtml.match(/\b20\d{2}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?\b/g);
+  if (isoMatches) {
+    let latestMs = 0;
+    for (const rawTs of isoMatches) {
+      const base = rawTs.includes('T') ? rawTs : rawTs.replace(' ', 'T');
+      const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(base) ? base : `${base}Z`;
+      const ms = Date.parse(normalized);
+      if (isReasonableTimestampMs(ms, nowMs) && ms > latestMs) {
+        latestMs = ms;
+      }
+    }
+    if (latestMs > 0) {
+      out.lastSeenAt = new Date(Math.min(latestMs, nowMs)).toISOString();
+    }
+  }
+
+  // 2. Parse total online hours / minutes if exposed in page stats summary
+  const hrsMatch =
+    /(?:30\s*days?|monthly|total\s*hours?)[^0-9]{0,28}(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)/i.exec(
+      cleanHtml
+    ) ||
+    /(\d+(?:\.\d+)?)\s*hours?\s*(?:in\s*(?:the\s*)?(?:last|past)\s*30\s*days|this\s*month)/i.exec(
+      cleanHtml
+    );
+  if (hrsMatch?.[1]) {
+    const val = Number.parseFloat(hrsMatch[1]);
+    if (Number.isFinite(val) && val >= 0 && val <= 720) {
+      out.hours30d = Number(val.toFixed(1));
+    }
+  }
+
+  return out;
+}
+
 export function mergeMultiSourceTelemetry(input: {
   username: string;
   fetchedAt?: string;
@@ -405,13 +460,15 @@ export function mergeMultiSourceTelemetry(input: {
   cbexplorer?: { sessions: NormalizedStreamSession[]; latestEndAt?: string };
   webcamstats?: ParsedWebCamStats;
   statbate?: ParsedStatbateRoom;
+  cbhours?: ParsedCbHoursStats;
 }): MultiSourceModelTelemetry {
   const nowMs = input.nowMs ?? Date.now();
   const fetchedAt = input.fetchedAt ?? new Date(nowMs).toISOString();
 
   const chSessions = input.chaturfier?.sessions ?? [];
   const cbSessions = input.cbexplorer?.sessions ?? [];
-  const mergedSessions = [...chSessions, ...cbSessions];
+  const cbhSessions = input.cbhours?.sessions ?? [];
+  const mergedSessions = [...chSessions, ...cbSessions, ...cbhSessions];
 
   const candidateTimestamps = [
     input.chaturfier?.latestEndAt,
@@ -419,6 +476,7 @@ export function mergeMultiSourceTelemetry(input: {
     input.statbate?.lastSeenAt,
     input.statbate?.online ? fetchedAt : undefined,
     input.webcamstats?.lastSeenAt,
+    input.cbhours?.lastSeenAt,
   ];
   let latestMs = 0;
   for (const ts of candidateTimestamps) {
@@ -474,6 +532,13 @@ export function mergeMultiSourceTelemetry(input: {
   if (input.sourcesSucceeded.includes('cbexplorer')) {
     parts.push(`CBExplorer (${cbSessions.length} segs)`);
   }
+  if (input.sourcesSucceeded.includes('cbhours')) {
+    parts.push(
+      typeof input.cbhours?.hours30d === 'number'
+        ? `CBHours (${input.cbhours.hours30d}h/30d)`
+        : 'CBHours'
+    );
+  }
 
   const summary =
     parts.length > 0
@@ -490,7 +555,10 @@ export function mergeMultiSourceTelemetry(input: {
     utcHeatmapCounts: input.webcamstats?.utcHeatmapCounts,
     calendarDailyMinutes: input.webcamstats?.calendarDailyMinutes,
     latestSeenAt: latestMs > 0 ? new Date(latestMs).toISOString() : undefined,
-    reported30dHours: wcsHours30d ?? (chHours30d > 0 ? Number(chHours30d.toFixed(1)) : undefined),
+    reported30dHours:
+      wcsHours30d ??
+      input.cbhours?.hours30d ??
+      (chHours30d > 0 ? Number(chHours30d.toFixed(1)) : undefined),
     usualHours: input.statbate?.usualHours,
     daysPerWeek: input.statbate?.daysPerWeek,
     crossVerification: {

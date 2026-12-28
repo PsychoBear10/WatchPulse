@@ -323,7 +323,8 @@ export interface HlsSelectionResult {
 
 export async function selectHlsStreamArgs(
   masterUrl: string,
-  qualityCap: DvrQualityCap
+  qualityCap: DvrQualityCap,
+  fetcher?: (input: string, init?: RequestInit) => Promise<Response>
 ): Promise<HlsSelectionResult> {
   const capHeight =
     qualityCap === '480p'
@@ -337,7 +338,8 @@ export async function selectHlsStreamArgs(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await net.fetch(masterUrl, {
+    const fetchImpl = fetcher ?? (net.fetch as unknown as (input: string, init?: RequestInit) => Promise<Response>);
+    const res = await fetchImpl(masterUrl, {
       headers: {
         'User-Agent': STREAM_BROWSER_UA,
         Referer: 'https://chaturbate.com/',
@@ -522,7 +524,7 @@ async function probeTsSyncOffsets(
 
 export async function remuxTsToMp4(
   ffmpegStatus: FfmpegStatus,
-  tsPath: string,
+  tsInput: string | string[],
   mp4Path: string,
   onProgress?: (info: {
     phase: 'remuxing' | 'transcoding';
@@ -534,9 +536,30 @@ export async function remuxTsToMp4(
     return { ok: false, error: 'FFmpeg unavailable.' };
   }
 
+  const tsParts = (Array.isArray(tsInput) ? tsInput : [tsInput]).filter(Boolean);
+  if (tsParts.length === 0) {
+    return { ok: false, error: 'No staging .ts parts provided.' };
+  }
+
   await fs.mkdir(path.dirname(mp4Path), { recursive: true });
 
-  const syncMeta = await probeTsSyncOffsets(ffmpegStatus, tsPath);
+  let concatFilePath: string | null = null;
+  let inputArgs: string[];
+  if (tsParts.length === 1) {
+    inputArgs = ['-i', tsParts[0]];
+  } else {
+    concatFilePath = path.join(
+      path.dirname(tsParts[0]),
+      `.concat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.txt`
+    );
+    const listBody = tsParts
+      .map((p) => `file '${path.resolve(p).replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+      .join('\n');
+    await fs.writeFile(concatFilePath, `${listBody}\n`, 'utf8');
+    inputArgs = ['-f', 'concat', '-safe', '0', '-i', concatFilePath];
+  }
+
+  const syncMeta = await probeTsSyncOffsets(ffmpegStatus, tsParts[0]);
 
   let lastTimeSec = 0;
   let lastSpeed = '';
@@ -549,28 +572,137 @@ export async function remuxTsToMp4(
         }
       : undefined;
 
-  // Attempt 1 (When Audio exists): Lossless video (-c:v copy, near-zero CPU) + exact
-  // keyframe-overlap trim & clock-locked AAC audio resampling to eliminate A/V drift & lag.
-  if (syncMeta.hasAudio) {
-    const syncAudioArgs = [
+  try {
+    // Attempt 1 (When Audio exists): Lossless video (-c:v copy, near-zero CPU) + exact
+    // keyframe-overlap trim & clock-locked AAC audio resampling to eliminate A/V drift & lag.
+    if (syncMeta.hasAudio) {
+      const syncAudioArgs = [
+        '-y',
+        '-err_detect',
+        'ignore_err',
+        '-fflags',
+        '+discardcorrupt',
+        ...inputArgs,
+        ...(syncMeta.commonSeekSec > 0 ? ['-ss', syncMeta.commonSeekSec.toFixed(3)] : []),
+        '-map',
+        '0:v:0?',
+        '-map',
+        '0:a:0?',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '160k',
+        '-af',
+        'aresample=async=1:first_pts=0',
+        '-avoid_negative_ts',
+        'make_zero',
+        '-movflags',
+        '+faststart',
+        ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
+        mp4Path,
+      ];
+      const rSync = await runFfmpegCommand(
+        ffmpegStatus.ffmpegPath,
+        syncAudioArgs,
+        600_000,
+        makeProgressHandler('remuxing')
+      );
+      if (rSync.ok && fsSync.existsSync(mp4Path)) {
+        const st = await fs.stat(mp4Path);
+        if (st.size > 1024) return { ok: true };
+      }
+    }
+
+    // Attempt 2: Lossless remux with AAC ADTS bitstream filter
+    const fastArgs = [
       '-y',
       '-err_detect',
       'ignore_err',
       '-fflags',
       '+discardcorrupt',
-      '-i',
-      tsPath,
-      ...(syncMeta.commonSeekSec > 0 ? ['-ss', syncMeta.commonSeekSec.toFixed(3)] : []),
+      ...inputArgs,
+      '-map',
+      '0:v:0?',
+      '-map',
+      '0:a:0?',
+      '-c',
+      'copy',
+      '-bsf:a',
+      'aac_adtstoasc',
+      '-avoid_negative_ts',
+      'make_zero',
+      '-movflags',
+      '+faststart',
+      ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
+      mp4Path,
+    ];
+    const r1 = await runFfmpegCommand(
+      ffmpegStatus.ffmpegPath,
+      fastArgs,
+      300_000,
+      makeProgressHandler('remuxing')
+    );
+    if (r1.ok && fsSync.existsSync(mp4Path)) {
+      const st = await fs.stat(mp4Path);
+      if (st.size > 1024) return { ok: true };
+    }
+
+    // Attempt 3: Plain lossless remux without bsf (handles non-ADTS streams)
+    const plainCopyArgs = [
+      '-y',
+      '-err_detect',
+      'ignore_err',
+      '-fflags',
+      '+discardcorrupt',
+      ...inputArgs,
+      '-map',
+      '0:v:0?',
+      '-map',
+      '0:a:0?',
+      '-c',
+      'copy',
+      '-avoid_negative_ts',
+      'make_zero',
+      '-movflags',
+      '+faststart',
+      ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
+      mp4Path,
+    ];
+    const r2 = await runFfmpegCommand(
+      ffmpegStatus.ffmpegPath,
+      plainCopyArgs,
+      300_000,
+      makeProgressHandler('remuxing')
+    );
+    if (r2.ok && fsSync.existsSync(mp4Path)) {
+      const st = await fs.stat(mp4Path);
+      if (st.size > 1024) return { ok: true };
+    }
+
+    // Attempt 4: Clean H.264/AAC transcode fallback with explicit async A/V clock alignment
+    lastTimeSec = 0;
+    lastSpeed = '';
+    const transcodeArgs = [
+      '-y',
+      '-err_detect',
+      'ignore_err',
+      ...inputArgs,
       '-map',
       '0:v:0?',
       '-map',
       '0:a:0?',
       '-c:v',
-      'copy',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '21',
       '-c:a',
       'aac',
       '-b:a',
-      '160k',
+      '128k',
       '-af',
       'aresample=async=1:first_pts=0',
       '-avoid_negative_ts',
@@ -580,131 +712,24 @@ export async function remuxTsToMp4(
       ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
       mp4Path,
     ];
-    const rSync = await runFfmpegCommand(
+    const r3 = await runFfmpegCommand(
       ffmpegStatus.ffmpegPath,
-      syncAudioArgs,
-      600_000,
-      makeProgressHandler('remuxing')
+      transcodeArgs,
+      900_000,
+      makeProgressHandler('transcoding')
     );
-    if (rSync.ok && fsSync.existsSync(mp4Path)) {
+    if (r3.ok && fsSync.existsSync(mp4Path)) {
       const st = await fs.stat(mp4Path);
       if (st.size > 1024) return { ok: true };
     }
-  }
 
-  // Attempt 2: Lossless remux with AAC ADTS bitstream filter
-  const fastArgs = [
-    '-y',
-    '-err_detect',
-    'ignore_err',
-    '-fflags',
-    '+discardcorrupt',
-    '-i',
-    tsPath,
-    '-map',
-    '0:v:0?',
-    '-map',
-    '0:a:0?',
-    '-c',
-    'copy',
-    '-bsf:a',
-    'aac_adtstoasc',
-    '-avoid_negative_ts',
-    'make_zero',
-    '-movflags',
-    '+faststart',
-    ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
-    mp4Path,
-  ];
-  const r1 = await runFfmpegCommand(
-    ffmpegStatus.ffmpegPath,
-    fastArgs,
-    300_000,
-    makeProgressHandler('remuxing')
-  );
-  if (r1.ok && fsSync.existsSync(mp4Path)) {
-    const st = await fs.stat(mp4Path);
-    if (st.size > 1024) return { ok: true };
+    await fs.unlink(mp4Path).catch(() => {});
+    return { ok: false, error: r3.stderr || r2.stderr || r1.stderr || 'Remux failed' };
+  } finally {
+    if (concatFilePath) {
+      await fs.unlink(concatFilePath).catch(() => {});
+    }
   }
-
-  // Attempt 3: Plain lossless remux without bsf (handles non-ADTS streams)
-  const plainCopyArgs = [
-    '-y',
-    '-err_detect',
-    'ignore_err',
-    '-fflags',
-    '+discardcorrupt',
-    '-i',
-    tsPath,
-    '-map',
-    '0:v:0?',
-    '-map',
-    '0:a:0?',
-    '-c',
-    'copy',
-    '-avoid_negative_ts',
-    'make_zero',
-    '-movflags',
-    '+faststart',
-    ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
-    mp4Path,
-  ];
-  const r2 = await runFfmpegCommand(
-    ffmpegStatus.ffmpegPath,
-    plainCopyArgs,
-    300_000,
-    makeProgressHandler('remuxing')
-  );
-  if (r2.ok && fsSync.existsSync(mp4Path)) {
-    const st = await fs.stat(mp4Path);
-    if (st.size > 1024) return { ok: true };
-  }
-
-  // Attempt 4: Clean H.264/AAC transcode fallback with explicit async A/V clock alignment
-  lastTimeSec = 0;
-  lastSpeed = '';
-  const transcodeArgs = [
-    '-y',
-    '-err_detect',
-    'ignore_err',
-    '-i',
-    tsPath,
-    '-map',
-    '0:v:0?',
-    '-map',
-    '0:a:0?',
-    '-c:v',
-    'libx264',
-    '-preset',
-    'veryfast',
-    '-crf',
-    '21',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '128k',
-    '-af',
-    'aresample=async=1:first_pts=0',
-    '-avoid_negative_ts',
-    'make_zero',
-    '-movflags',
-    '+faststart',
-    ...(onProgress ? ['-progress', 'pipe:1', '-nostats'] : []),
-    mp4Path,
-  ];
-  const r3 = await runFfmpegCommand(
-    ffmpegStatus.ffmpegPath,
-    transcodeArgs,
-    900_000,
-    makeProgressHandler('transcoding')
-  );
-  if (r3.ok && fsSync.existsSync(mp4Path)) {
-    const st = await fs.stat(mp4Path);
-    if (st.size > 1024) return { ok: true };
-  }
-
-  await fs.unlink(mp4Path).catch(() => {});
-  return { ok: false, error: r3.stderr || r2.stderr || r1.stderr || 'Remux failed' };
 }
 
 export const HLS_FFMPEG_PERMISSIVE_ARGS = [

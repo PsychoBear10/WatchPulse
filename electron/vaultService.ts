@@ -27,6 +27,7 @@ import {
   deleteModelVaultFolder as deleteModelVaultFolderCore,
   runVaultHygieneSweep as runVaultHygieneSweepCore,
   sortAutoPruneCandidates,
+  VaultQuotaPolicy,
 } from './vaultPruneHelpers';
 import {
   normalizeMegaEmbedUrlMain,
@@ -807,10 +808,11 @@ export { sortAutoPruneCandidates };
 
 export async function pruneOldestUnstarredRecordings(
   vaultRoot: string,
-  bytesNeeded: number
+  bytesNeeded: number,
+  quotaPolicy?: VaultQuotaPolicy
 ): Promise<number> {
   const overview = await listVaultOverview(vaultRoot, new Map());
-  const candidates = sortAutoPruneCandidates(overview.recordings);
+  const candidates = sortAutoPruneCandidates(overview.recordings, quotaPolicy);
 
   let freed = 0;
   for (const item of candidates) {

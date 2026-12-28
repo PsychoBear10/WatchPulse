@@ -60,8 +60,11 @@ const electronAPI = {
     ipcRenderer.invoke('live:fetchJson', { url, authHeader }),
   checkWatchlistModels: (usernames: string[]): Promise<Record<string, LiveRoomInfo>> =>
     ipcRenderer.invoke('live:checkWatchlistModels', usernames),
-  resolveLiveStream: (username: string): Promise<LiveStreamResolveResult> =>
-    ipcRenderer.invoke('live:resolveStream', username),
+  resolveLiveStream: (
+    username: string,
+    options?: { forceProxyId?: string; excludeProxyIds?: string[] }
+  ): Promise<LiveStreamResolveResult> =>
+    ipcRenderer.invoke('live:resolveStream', username, options),
   deleteThumbnail: (mediaUrl: string): Promise<boolean> =>
     ipcRenderer.invoke('media:deleteThumbnail', mediaUrl),
   openPip: (params: PipParams): Promise<PipState> =>
@@ -299,6 +302,46 @@ const electronAPI = {
     ipcRenderer.invoke('import:verifyUsernames', usernames),
   reportPipVideoTime: (timeSec: number): void => {
     ipcRenderer.send('pip:reportVideoTime', timeSec);
+  },
+  getProxyStatus: (): Promise<import('./types').ProxyModuleStatusSnapshot | null> =>
+    ipcRenderer.invoke('proxy:getStatus'),
+  refreshProxyPool: (forceFetch?: boolean): Promise<import('./types').ProxyModuleStatusSnapshot | null> =>
+    ipcRenderer.invoke('proxy:refreshAll', Boolean(forceFetch)),
+  refreshProxyZone: (
+    zoneId: import('./types').ProxyZoneId,
+    forceRotate = true
+  ): Promise<import('./types').ProxyNodeDiagnostic | null> =>
+    ipcRenderer.invoke('proxy:refreshZone', { zoneId, forceRotate }),
+  refreshProxyCustom: (customId: string): Promise<import('./types').ProxyNodeDiagnostic | null> =>
+    ipcRenderer.invoke('proxy:refreshCustom', customId),
+  installSingBoxEngine: (): Promise<import('./types').ProxyModuleStatusSnapshot | null> =>
+    ipcRenderer.invoke('proxy:installEngine'),
+  detectLocalVpnPorts: (): Promise<Array<{ port: number; url: string; hint: string }>> =>
+    ipcRenderer.invoke('proxy:detectLocalPorts'),
+  pickSingBoxBinary: (): Promise<{ canceled: boolean; filePath?: string }> =>
+    ipcRenderer.invoke('dialog:pickSingBoxBinary'),
+  setProxyMonitorActive: (open: boolean): void => {
+    ipcRenderer.send('proxy:setMonitorActive', Boolean(open));
+  },
+  onProxyStatusChanged: (
+    callback: (snapshot: import('./types').ProxyModuleStatusSnapshot) => void
+  ): (() => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      snapshot: import('./types').ProxyModuleStatusSnapshot
+    ) => callback(snapshot);
+    ipcRenderer.on('proxy:statusChanged', handler);
+    return () => ipcRenderer.removeListener('proxy:statusChanged', handler);
+  },
+  onProxyRouteLearned: (
+    callback: (evt: { username: string; proxyRegionId: string }) => void
+  ): (() => void) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      evt: { username: string; proxyRegionId: string }
+    ) => callback(evt);
+    ipcRenderer.on('proxy:routeLearned', handler);
+    return () => ipcRenderer.removeListener('proxy:routeLearned', handler);
   },
 };
 

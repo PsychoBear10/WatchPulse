@@ -9,6 +9,7 @@ import {
   Notification,
   protocol,
   screen,
+  session as electronSession,
   shell,
 } from 'electron';
 import * as crypto from 'node:crypto';
@@ -19,13 +20,18 @@ import * as path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DvrManager } from './dvrManager';
-import { isCloudflareChallengeResponse } from './cbexplorerHelpers';
+import {
+  buildCleanChromiumUserAgent,
+  isCloudflareChallengeResponse,
+} from './cbexplorerHelpers';
 import {
   ActivitySyncSourceId,
   MultiSourceModelTelemetry,
+  ParsedCbHoursStats,
   ParsedStatbateRoom,
   ParsedWebCamStats,
   mergeMultiSourceTelemetry,
+  parseCbHoursHtml,
   parseCbexplorerStreamsJson,
   parseChaturfierOverviewJson,
   parseStatbateRoomHtml,
@@ -40,6 +46,7 @@ import {
 import { isGpuChildProcessCrash } from './gpuRecoveryHelpers';
 import { detectFfmpeg } from './ffmpegUtils';
 import { liveHlsRelay } from './liveHlsRelay';
+import { ProxyModuleManager } from './proxyModule';
 import { SnapshotManager } from './snapshotManager';
 import { JsonStorageService } from './storage';
 import { telemetryManager } from './telemetry';
@@ -346,6 +353,7 @@ let dvrManager: DvrManager | null = null;
 let snapshotManager: SnapshotManager | null = null;
 let vodDownloadManager: VodDownloadManager | null = null;
 let trayManager: TrayManager | null = null;
+let proxyModule: ProxyModuleManager | null = null;
 let currentVaultRoot = '';
 let latestSyncPayload: DvrSyncPayload | null = null;
 let isFinalizingQuit = false;
@@ -1083,8 +1091,7 @@ function getLegacyUserDataDirs(): string[] {
   return [path.join(app.getPath('appData'), 'modelsort-studio')];
 }
 
-const CHATURBATE_BROWSER_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const CHATURBATE_BROWSER_UA = buildCleanChromiumUserAgent(process.versions.chrome);
 
 async function resolveLiveStreamDirect(
   rawUsername: string
@@ -1098,30 +1105,90 @@ async function resolveLiveStreamDirect(
   }
 
   // Primary: Chaturbate clean JSON chatvideocontext API (CTBRec pattern)
+  // Tries direct net.fetch first, falling back seamlessly to persistent Electron cookies
+  // ('persist:live-preview' cf_clearance) if direct IP hits a 403/429 Cloudflare challenge.
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10000);
+  const fetchWithCookieFallback = async (
+    url: string,
+    headers: Record<string, string>
+  ): Promise<{ res: Response; text: string; cf: boolean }> => {
+    if (!isHostInDirectCfCooldown('chaturbate.com')) {
+      const r = await net.fetch(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      const text = await r.text();
+      const isRateLimit = r.status === 429;
+      const cf =
+        isCloudflareChallengeResponse(r.status, r.headers, text) ||
+        r.status === 403 ||
+        isRateLimit;
+      if (!cf) {
+        return { res: r, text, cf: false };
+      }
+      markHostDirectCfCooldown(
+        'chaturbate.com',
+        isRateLimit ? DIRECT_RATELIMIT_COOLDOWN_MS : DIRECT_CF_COOLDOWN_MS
+      );
+    }
+    try {
+      const ses = electronSession.fromPartition('persist:live-preview');
+      const sr = await ses.fetch(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      const sText = await sr.text();
+      const sCf =
+        isCloudflareChallengeResponse(sr.status, sr.headers, sText) ||
+        sr.status === 403 ||
+        sr.status === 429;
+      return { res: sr, text: sText, cf: sCf };
+    } catch {
+      return {
+        res: new Response('', { status: 403 }),
+        text: '',
+        cf: true,
+      };
+    }
+  };
+
   try {
-    const apiRes = await net.fetch(
+    const apiAttempt = await fetchWithCookieFallback(
       `https://chaturbate.com/api/chatvideocontext/${encodeURIComponent(clean)}/`,
       {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json, text/plain, */*',
-          'User-Agent': CHATURBATE_BROWSER_UA,
-          Referer: `https://chaturbate.com/${encodeURIComponent(clean)}/`,
-          'X-Requested-With': 'XMLHttpRequest',
-        },
-        signal: controller.signal,
+        Accept: 'application/json, text/plain, */*',
+        'User-Agent': CHATURBATE_BROWSER_UA,
+        Referer: `https://chaturbate.com/${encodeURIComponent(clean)}/`,
+        'X-Requested-With': 'XMLHttpRequest',
       }
     );
-    if (apiRes.ok) {
-      const ctx = (await apiRes.json()) as {
+    if (apiAttempt.cf) {
+      return {
+        ok: false,
+        cfChallenge: true,
+        error: 'Cloudflare challenge on direct route.',
+      };
+    }
+    if (apiAttempt.res.ok) {
+      let ctx: {
         hls_source?: string;
         room_status?: string;
         num_viewers?: number;
-      };
+      } | null = null;
+      try {
+        ctx = JSON.parse(apiAttempt.text) as {
+          hls_source?: string;
+          room_status?: string;
+          num_viewers?: number;
+        };
+      } catch {
+        ctx = null;
+      }
       const apiHlsUrl =
-        typeof ctx.hls_source === 'string' && isSafeExternalUrl(ctx.hls_source)
+        ctx && typeof ctx.hls_source === 'string' && isSafeExternalUrl(ctx.hls_source)
           ? ctx.hls_source
           : '';
       if (apiHlsUrl) {
@@ -1129,14 +1196,15 @@ async function resolveLiveStreamDirect(
           ok: true,
           hlsUrl: apiHlsUrl,
           roomStatus:
-            typeof ctx.room_status === 'string'
+            typeof ctx?.room_status === 'string'
               ? ctx.room_status.toLowerCase()
               : undefined,
           numViewers:
-            typeof ctx.num_viewers === 'number' ? ctx.num_viewers : undefined,
+            typeof ctx?.num_viewers === 'number' ? ctx.num_viewers : undefined,
         };
       }
       if (
+        ctx &&
         typeof ctx.room_status === 'string' &&
         ['offline', 'private', 'away', 'hidden'].includes(ctx.room_status.toLowerCase())
       ) {
@@ -1144,7 +1212,7 @@ async function resolveLiveStreamDirect(
           ok: false,
           roomStatus: ctx.room_status.toLowerCase(),
           numViewers:
-            typeof ctx.num_viewers === 'number' ? ctx.num_viewers : undefined,
+            typeof ctx?.num_viewers === 'number' ? ctx.num_viewers : undefined,
           error: `Room is ${ctx.room_status.toLowerCase()}.`,
         };
       }
@@ -1152,19 +1220,22 @@ async function resolveLiveStreamDirect(
 
     // Fallback: Embed room dossier extraction with proper browser headers
     const embedUrl = `https://chaturbate.com/embed/${encodeURIComponent(clean)}/?embed_video_only=1&disable_sound=1&hide_logo=1&bgcolor=black`;
-    const res = await net.fetch(embedUrl, {
-      method: 'GET',
-      headers: {
-        Accept: 'text/html,application/xhtml+xml',
-        'User-Agent': CHATURBATE_BROWSER_UA,
-        Referer: 'https://chaturbate.com/',
-      },
-      signal: controller.signal,
+    const embedAttempt = await fetchWithCookieFallback(embedUrl, {
+      Accept: 'text/html,application/xhtml+xml',
+      'User-Agent': CHATURBATE_BROWSER_UA,
+      Referer: 'https://chaturbate.com/',
     });
-    if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status}` };
+    if (embedAttempt.cf) {
+      return {
+        ok: false,
+        cfChallenge: true,
+        error: 'Cloudflare challenge on direct route.',
+      };
     }
-    const html = await res.text();
+    if (!embedAttempt.res.ok) {
+      return { ok: false, error: `HTTP ${embedAttempt.res.status}` };
+    }
+    const html = embedAttempt.text;
     const match = html.match(/window\.initialRoomDossier\s*=\s*"((?:\\.|[^"\\])*)"/);
     if (!match?.[1]) {
       return { ok: false, error: 'Stream metadata unavailable in embed.' };
@@ -1201,22 +1272,52 @@ async function resolveLiveStreamDirect(
   }
 }
 
-let cbexplorerSessionBlocked = false;
+const DIRECT_CF_COOLDOWN_MS = 10 * 60_000;
+const DIRECT_RATELIMIT_COOLDOWN_MS = 3 * 60_000;
+const DIRECT_OFFLINE_EMBED_COOLDOWN_MS = 3 * 60_000;
+const directHostCfCooldownUntil = new Map<string, number>();
+const directOfflineEmbedCooldowns = new Map<string, number>();
+const hostDirectAttemptLocks = new Map<string, Promise<void>>();
+let watchlistEmbedCursor = 0;
 
-async function fetchExternalText(
+function extractUrlHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return rawUrl;
+  }
+}
+
+function isHostInDirectCfCooldown(hostOrUrl: string): boolean {
+  const host = hostOrUrl.includes('://')
+    ? extractUrlHost(hostOrUrl)
+    : hostOrUrl.replace(/^www\./, '');
+  const until = directHostCfCooldownUntil.get(host) ?? 0;
+  if (Date.now() < until) return true;
+  if (until > 0) directHostCfCooldownUntil.delete(host);
+  return false;
+}
+
+function markHostDirectCfCooldown(
+  hostOrUrl: string,
+  durationMs = DIRECT_CF_COOLDOWN_MS
+): void {
+  const host = hostOrUrl.includes('://')
+    ? extractUrlHost(hostOrUrl)
+    : hostOrUrl.replace(/^www\./, '');
+  directHostCfCooldownUntil.set(host, Date.now() + durationMs);
+}
+
+async function fetchWithPersistentSessionCookies(
   url: string,
   headers: Record<string, string>,
   timeoutMs = 10_000
-): Promise<{
-  ok: boolean;
-  status: number;
-  text: string;
-  cfChallenge: boolean;
-}> {
+): Promise<{ ok: boolean; status: number; text: string; cfChallenge: boolean }> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await net.fetch(url, {
+    const ses = electronSession.fromPartition('persist:live-preview');
+    const res = await ses.fetch(url, {
       method: 'GET',
       headers,
       signal: controller.signal,
@@ -1231,16 +1332,147 @@ async function fetchExternalText(
   }
 }
 
+/**
+ * Three-Layer Cloudflare Failsafe text/JSON fetcher:
+ * 1) Direct net.fetch with single-flight per-host probe lock (prevents multi-poll WAF stampedes
+ *    and applies 10m cooldown on CF 403 or 3m backoff on HTTP 429 / 503 rate limits)
+ * 2) Proxy Module CB-Verified VPN Tunnel rescue (alternate exit IP)
+ * 3) Persistent Electron session cookie store fallback (`persist:live-preview`)
+ */
+async function fetchExternalText(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 10_000
+): Promise<{
+  ok: boolean;
+  status: number;
+  text: string;
+  cfChallenge: boolean;
+  viaProxyId?: string;
+}> {
+  const host = extractUrlHost(url);
+  // If another request to this same host is currently testing direct reachability, wait for it
+  // so 5 concurrent callers never stampede Cloudflare at cooldown expiry.
+  const activeLock = hostDirectAttemptLocks.get(host);
+  if (activeLock) {
+    await activeLock.catch(() => {});
+  }
+
+  let lastStatus = 0;
+  let lastText = '';
+  let sawCf = isHostInDirectCfCooldown(host);
+
+  if (!sawCf) {
+    let releaseLock: () => void = () => {};
+    const lockPromise = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    hostDirectAttemptLocks.set(host, lockPromise);
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await net.fetch(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      const text = await res.text();
+      const cfChallenge = isCloudflareChallengeResponse(res.status, res.headers, text);
+      const softRateLimited = res.status === 429 || (res.status === 503 && text.length < 2048);
+      if (!cfChallenge && res.status !== 403 && !softRateLimited) {
+        return { ok: res.ok, status: res.status, text, cfChallenge: false };
+      }
+      sawCf = true;
+      lastStatus = res.status;
+      lastText = text;
+      markHostDirectCfCooldown(
+        host,
+        softRateLimited && !cfChallenge
+          ? DIRECT_RATELIMIT_COOLDOWN_MS
+          : DIRECT_CF_COOLDOWN_MS
+      );
+    } catch {
+      lastStatus = 0;
+    } finally {
+      clearTimeout(timer);
+      if (hostDirectAttemptLocks.get(host) === lockPromise) {
+        hostDirectAttemptLocks.delete(host);
+      }
+      releaseLock();
+    }
+  }
+
+  // Layer 2: Rescue via CB-Verified Proxy Module VPN pool if available
+  if (sawCf && proxyModule?.hasVerifiedSlots()) {
+    const proxied = await proxyModule.fetchViaVerifiedPool(url, headers, timeoutMs);
+    if (
+      !proxied.cfChallenge &&
+      proxied.status !== 403 &&
+      proxied.status !== 429 &&
+      proxied.status > 0
+    ) {
+      return proxied;
+    }
+  }
+
+  // Layer 3: Fallback to persistent Electron session cookies (`persist:live-preview` `cf_clearance`)
+  if (sawCf) {
+    const sesRes = await fetchWithPersistentSessionCookies(url, headers, timeoutMs);
+    if (
+      !sesRes.cfChallenge &&
+      sesRes.status !== 403 &&
+      sesRes.status !== 429 &&
+      sesRes.status > 0
+    ) {
+      return sesRes;
+    }
+    return {
+      ok: false,
+      status: sesRes.status || lastStatus || 403,
+      text: sesRes.text || lastText,
+      cfChallenge: true,
+    };
+  }
+
+  return { ok: false, status: lastStatus, text: lastText, cfChallenge: false };
+}
+
 function sendToMainWindow(channel: string, payload: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, payload);
   }
 }
 
+async function resolveLiveStreamWithProxy(
+  rawUsername: string,
+  attachPlaybackRelay = false,
+  options?: { forceProxyId?: string; excludeProxyIds?: string[] }
+): Promise<LiveStreamResolveResult> {
+  if (!proxyModule) {
+    return resolveLiveStreamDirect(rawUsername);
+  }
+  return proxyModule.resolveStreamWithFallback(rawUsername, resolveLiveStreamDirect, {
+    attachPlaybackRelay,
+    forceProxyId: options?.forceProxyId,
+    excludeProxyIds: options?.excludeProxyIds,
+  });
+}
+
 async function initBackgroundManagers(initialData: AppData): Promise<void> {
   currentVaultRoot = resolveVaultRoot(initialData.settings.dvr?.vaultFolder);
   registerExternalPathsFromAppData(initialData);
   const ffmpeg = await detectFfmpeg(initialData.settings.dvr?.ffmpegPath);
+
+  proxyModule = new ProxyModuleManager({
+    onStatusChanged: (snap) => {
+      sendToMainWindow('proxy:statusChanged', snap);
+    },
+    onModelRouteLearned: (username, proxyRegionId) => {
+      sendToMainWindow('proxy:routeLearned', { username, proxyRegionId });
+    },
+  });
+  proxyModule.updateConfig(initialData.settings.proxyModule, initialData.models);
 
   vodDownloadManager = new VodDownloadManager({
     getVaultRoot: () => currentVaultRoot || getDefaultVaultFolder(),
@@ -1256,7 +1488,8 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
 
   let lastActiveDvrUsernames = new Set<string>();
   dvrManager = new DvrManager({
-    resolveStream: resolveLiveStreamDirect,
+    resolveStream: (uname) => resolveLiveStreamWithProxy(uname, false),
+    getProxyFetcher: (proxyId) => proxyModule?.getFetcherForProxyId(proxyId),
     onStatusChanged: (status) => {
       sendToMainWindow('dvr:statusChanged', status);
       const nextActiveDvr = new Set(
@@ -1285,7 +1518,13 @@ async function initBackgroundManagers(initialData: AppData): Promise<void> {
   snapshotManager = new SnapshotManager({
     getFfmpeg: () =>
       dvrManager?.getFfmpegStatus() ?? { available: false, source: 'none' },
-    resolveStream: resolveLiveStreamDirect,
+    resolveStream: async (uname) => {
+      const res = await resolveLiveStreamWithProxy(uname, true);
+      if (res.ok && res.proxyRelayUrl) {
+        return { ...res, hlsUrl: res.proxyRelayUrl };
+      }
+      return res;
+    },
     onCaptured: (evt) => {
       const decision = shouldCountSnapshotTelemetry({
         source: evt.item?.source,
@@ -1678,42 +1917,24 @@ function registerIpcHandlers(): void {
       }
 
       const started = Date.now();
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 12000);
+      const headers: Record<string, string> = {
+        Accept: 'application/json, text/plain, */*',
+        'User-Agent': CHATURBATE_BROWSER_UA,
+      };
+      if (authHeader) {
+        headers.Authorization = authHeader;
+      }
 
       try {
-        const headers: Record<string, string> = {
-          Accept: 'application/json, text/plain, */*',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 WatchPulse/4.1.2',
-        };
-        if (authHeader) {
-          headers.Authorization = authHeader;
-        }
-
-        const res = await net.fetch(rawUrl, {
-          method: 'GET',
-          headers,
-          signal: controller.signal,
-        });
-
+        const res = await fetchExternalText(rawUrl, headers, 12000);
         const latencyMs = Date.now() - started;
-        const contentType = res.headers.get('content-type') || '';
-        const text = await res.text();
-        const cfChallenge = isCloudflareChallengeResponse(res.status, res.headers, text);
 
         if (!res.ok) {
-          if (cfChallenge || res.status >= 500) {
-            let host = rawUrl;
-            try {
-              host = new URL(rawUrl).host;
-            } catch {
-              // ignore URL parse error
-            }
+          if (res.cfChallenge || res.status >= 500) {
             diagLog.warn('feed', 'Upstream JSON fetch non-OK', {
-              host,
+              host: extractUrlHost(rawUrl),
               status: res.status,
-              cfChallenge,
+              cfChallenge: res.cfChallenge,
               latencyMs,
             });
           }
@@ -1721,22 +1942,22 @@ function registerIpcHandlers(): void {
             ok: false,
             status: res.status,
             latencyMs,
-            contentType,
-            cfChallenge: cfChallenge || undefined,
-            error: cfChallenge
+            contentType: '',
+            cfChallenge: res.cfChallenge || undefined,
+            error: res.cfChallenge
               ? `Cloudflare verification required (HTTP ${res.status})`
-              : `HTTP ${res.status} ${res.statusText}`.trim(),
-            rawSnippet: text.slice(0, 260),
+              : `HTTP ${res.status || 0}`.trim(),
+            rawSnippet: res.text.slice(0, 260),
           };
         }
 
         try {
-          const data = JSON.parse(text);
+          const data = JSON.parse(res.text);
           return {
             ok: true,
             status: res.status,
             latencyMs,
-            contentType,
+            contentType: 'application/json',
             data,
           };
         } catch {
@@ -1744,10 +1965,10 @@ function registerIpcHandlers(): void {
             ok: false,
             status: res.status,
             latencyMs,
-            contentType,
+            contentType: 'application/json',
             error:
               'Endpoint returned non-JSON content (possibly HTML or an access gate).',
-            rawSnippet: text.slice(0, 260),
+            rawSnippet: res.text.slice(0, 260),
           };
         }
       } catch (err) {
@@ -1758,8 +1979,6 @@ function registerIpcHandlers(): void {
           contentType: '',
           error: err instanceof Error ? err.message : 'Network request failed.',
         };
-      } finally {
-        clearTimeout(timeoutId);
       }
     }
   );
@@ -1774,10 +1993,34 @@ function registerIpcHandlers(): void {
         .map((u) => String(u || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, ''))
         .filter(Boolean);
 
-      // Check up to 200 models in fast parallel batches to maintain snappy responsiveness
+      // Pace direct /embed/ checks to round-robin slices of 24 misses per tick (concurrency 2 + jitter)
+      // so Watchlist fallback checks never burst Chaturbate and trigger Cloudflare 403 bans.
       const targetUsernames = cleanUsernames.slice(0, 200);
+      let directCfTripped = isHostInDirectCfCooldown('chaturbate.com');
+      const nowMs = Date.now();
+      for (const [u, until] of directOfflineEmbedCooldowns.entries()) {
+        if (nowMs >= until) directOfflineEmbedCooldowns.delete(u);
+      }
+
+      const eligibleForDirectEmbed = targetUsernames.filter(
+        (u) => (directOfflineEmbedCooldowns.get(u) ?? 0) <= nowMs
+      );
+      const MAX_DIRECT_EMBED_PER_POLL = 24;
+      const directSlice: string[] = [];
+      if (eligibleForDirectEmbed.length <= MAX_DIRECT_EMBED_PER_POLL) {
+        directSlice.push(...eligibleForDirectEmbed);
+      } else {
+        const len = eligibleForDirectEmbed.length;
+        const start = watchlistEmbedCursor % len;
+        for (let k = 0; k < MAX_DIRECT_EMBED_PER_POLL; k += 1) {
+          directSlice.push(eligibleForDirectEmbed[(start + k) % len]);
+        }
+        watchlistEmbedCursor = (start + MAX_DIRECT_EMBED_PER_POLL) % len;
+      }
 
       const checkOne = async (username: string) => {
+        if (directCfTripped) return;
+
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 6000);
         try {
@@ -1786,13 +2029,25 @@ function registerIpcHandlers(): void {
             method: 'GET',
             headers: {
               Accept: 'text/html,application/xhtml+xml',
-              'User-Agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 WatchPulse/3.0',
+              'User-Agent': CHATURBATE_BROWSER_UA,
+              Referer: 'https://chaturbate.com/',
             },
             signal: controller.signal,
           });
-          if (!res.ok) return;
           const html = await res.text();
+          if (
+            isCloudflareChallengeResponse(res.status, res.headers, html) ||
+            res.status === 403 ||
+            res.status === 429
+          ) {
+            directCfTripped = true;
+            markHostDirectCfCooldown(
+              'chaturbate.com',
+              res.status === 429 ? DIRECT_RATELIMIT_COOLDOWN_MS : DIRECT_CF_COOLDOWN_MS
+            );
+            return;
+          }
+          if (!res.ok) return;
           const match = html.match(/window\.initialRoomDossier\s*=\s*"((?:\\.|[^"\\])*)"/);
           if (!match?.[1]) return;
           const rawJsonStr = JSON.parse(`"${match[1]}"`) as string;
@@ -1809,6 +2064,7 @@ function registerIpcHandlers(): void {
             dossier.room_status === 'away' ||
             Boolean(dossier.hls_source)
           ) {
+            directOfflineEmbedCooldowns.delete(username);
             results[username] = {
               username,
               currentShow: (dossier.room_status || 'public').toLowerCase(),
@@ -1820,6 +2076,11 @@ function registerIpcHandlers(): void {
               iframeEmbed: '',
               lastCheckedAt: new Date().toISOString(),
             };
+          } else if (dossier.room_status === 'offline') {
+            directOfflineEmbedCooldowns.set(
+              username,
+              Date.now() + DIRECT_OFFLINE_EMBED_COOLDOWN_MS
+            );
           }
         } catch {
           // ignore individual timeout/fetch error
@@ -1828,10 +2089,34 @@ function registerIpcHandlers(): void {
         }
       };
 
-      const concurrency = 6;
-      for (let i = 0; i < targetUsernames.length; i += concurrency) {
-        const batch = targetUsernames.slice(i, i + concurrency);
-        await Promise.all(batch.map((u) => checkOne(u)));
+      if (!directCfTripped && directSlice.length > 0) {
+        const concurrency = 2;
+        for (let i = 0; i < directSlice.length; i += concurrency) {
+          if (directCfTripped) break;
+          const batch = directSlice.slice(i, i + concurrency);
+          await Promise.all(batch.map((u) => checkOne(u)));
+          if (!directCfTripped && i + concurrency < directSlice.length) {
+            await new Promise((r) => setTimeout(r, 150 + Math.floor(Math.random() * 100)));
+          }
+        }
+      }
+
+      if (proxyModule) {
+        const unresolved = targetUsernames.filter((u) => !results[u]);
+        if (unresolved.length > 0) {
+          try {
+            const proxyLive = await proxyModule.checkLiveStatusesForOptedInModels(unresolved, {
+              includeAllOnCfFailsafe: directCfTripped,
+            });
+            for (const [uname, room] of Object.entries(proxyLive)) {
+              if (room && !results[uname]) {
+                results[uname] = room;
+              }
+            }
+          } catch {
+            // ignore proxy live check errors
+          }
+        }
       }
 
       return results;
@@ -1840,8 +2125,12 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'live:resolveStream',
-    async (_event, rawUsername: string): Promise<LiveStreamResolveResult> => {
-      return resolveLiveStreamDirect(rawUsername);
+    async (
+      _event,
+      rawUsername: string,
+      options?: { forceProxyId?: string; excludeProxyIds?: string[] }
+    ): Promise<LiveStreamResolveResult> => {
+      return resolveLiveStreamWithProxy(rawUsername, true, options);
     }
   );
 
@@ -2031,6 +2320,9 @@ function registerIpcHandlers(): void {
       (payload.models ?? []).map((m) => m.username)
     );
     currentVaultRoot = resolveVaultRoot(payload.settings.dvr?.vaultFolder);
+    if (proxyModule) {
+      proxyModule.updateConfig(payload.settings.proxyModule, payload.models ?? []);
+    }
     if (payload.settings.tray && trayManager) {
       trayManager.updateTraySettings(payload.settings.tray);
     }
@@ -2043,6 +2335,64 @@ function registerIpcHandlers(): void {
       return status;
     }
     return null;
+  });
+
+  ipcMain.handle('proxy:getStatus', async () => {
+    return proxyModule?.getStatusSnapshot() ?? null;
+  });
+
+  ipcMain.handle('proxy:refreshAll', async (_event, forceFetch?: boolean) => {
+    if (!proxyModule) return null;
+    return proxyModule.refreshAll(Boolean(forceFetch));
+  });
+
+  ipcMain.handle(
+    'proxy:refreshZone',
+    async (
+      _event,
+      params: { zoneId?: import('./types').ProxyZoneId; forceRotate?: boolean }
+    ) => {
+      if (!proxyModule || !params?.zoneId) return null;
+      return proxyModule.refreshZoneSlot(params.zoneId, params.forceRotate !== false);
+    }
+  );
+
+  ipcMain.handle('proxy:refreshCustom', async (_event, customId: string) => {
+    if (!proxyModule || !customId) return null;
+    return proxyModule.refreshCustomSlot(customId);
+  });
+
+  ipcMain.handle('proxy:installEngine', async () => {
+    if (!proxyModule) return null;
+    return proxyModule.installSingBoxEngine();
+  });
+
+  ipcMain.handle('proxy:detectLocalPorts', async () => {
+    if (!proxyModule) return [];
+    return proxyModule.detectLocalVpnPorts();
+  });
+
+  ipcMain.handle('dialog:pickSingBoxBinary', async () => {
+    const win = mainWindow ?? BrowserWindow.getFocusedWindow();
+    const opts: Electron.OpenDialogOptions = {
+      title: 'Locate sing-box Executable',
+      properties: ['openFile'],
+      filters:
+        process.platform === 'win32'
+          ? [{ name: 'Executable', extensions: ['exe'] }]
+          : [{ name: 'All Files', extensions: ['*'] }],
+    };
+    const result = win
+      ? await dialog.showOpenDialog(win, opts)
+      : await dialog.showOpenDialog(opts);
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true };
+    }
+    return { canceled: false, filePath: result.filePaths[0] };
+  });
+
+  ipcMain.on('proxy:setMonitorActive', (_event, open: boolean) => {
+    proxyModule?.setSettingsMonitorActive(Boolean(open));
   });
 
   ipcMain.handle('dvr:getStatus', async () => {
@@ -2720,8 +3070,7 @@ function registerIpcHandlers(): void {
       const mode = params?.mode === 'fast' ? 'fast' : 'full';
       const nowMs = Date.now();
       const baseHeaders = {
-        'User-Agent':
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 WatchPulse/4.1.2',
+        'User-Agent': CHATURBATE_BROWSER_UA,
       };
 
       const sourcesChecked: ActivitySyncSourceId[] = [];
@@ -2732,6 +3081,7 @@ function registerIpcHandlers(): void {
       let cbResult: ReturnType<typeof parseCbexplorerStreamsJson> | undefined;
       let wcsResult: ParsedWebCamStats | undefined;
       let sbResult: ParsedStatbateRoom | undefined;
+      let cbhResult: ParsedCbHoursStats | undefined;
 
       const runChaturfier = async () => {
         sourcesChecked.push('chaturfier');
@@ -2802,10 +3152,6 @@ function registerIpcHandlers(): void {
       };
 
       const runCbexplorerOpportunistic = async () => {
-        if (cbexplorerSessionBlocked) {
-          blockedSources.push('cbexplorer');
-          return;
-        }
         sourcesChecked.push('cbexplorer');
         const res = await fetchExternalText(
           `https://cbexplorer.com/api/internal/livestats/streams?modelName=${encodeURIComponent(
@@ -2815,12 +3161,7 @@ function registerIpcHandlers(): void {
           6000
         );
         if (res.cfChallenge || res.status === 403) {
-          cbexplorerSessionBlocked = true;
           blockedSources.push('cbexplorer');
-          diagLog.info(
-            'activity',
-            'CBExplorer returned Cloudflare 403; skipping silently for rest of session'
-          );
           return;
         }
         if (res.ok && res.text) {
@@ -2836,6 +3177,26 @@ function registerIpcHandlers(): void {
         }
       };
 
+      const runCbhoursOpportunistic = async () => {
+        sourcesChecked.push('cbhours');
+        const res = await fetchExternalText(
+          `https://www.cbhours.com/user/${encodeURIComponent(cleanUser)}.html`,
+          { ...baseHeaders, Accept: 'text/html,application/xhtml+xml' },
+          6000
+        );
+        if (res.cfChallenge || res.status === 403) {
+          blockedSources.push('cbhours');
+          return;
+        }
+        if (res.ok && res.text) {
+          const parsed = parseCbHoursHtml(res.text, nowMs);
+          if (parsed.lastSeenAt || parsed.hours30d !== undefined) {
+            cbhResult = parsed;
+            sourcesSucceeded.push('cbhours');
+          }
+        }
+      };
+
       if (!cleanUser) {
         return mergeMultiSourceTelemetry({
           username: cleanUser,
@@ -2847,7 +3208,11 @@ function registerIpcHandlers(): void {
       }
 
       if (mode === 'fast') {
-        await Promise.all([runChaturfier(), runCbexplorerOpportunistic()]);
+        await Promise.all([
+          runChaturfier(),
+          runCbexplorerOpportunistic(),
+          runCbhoursOpportunistic(),
+        ]);
         // Automatically verify via WebCamStats & Statbate when Chaturfier has no recent segments
         if ((chResult?.sessions.length ?? 0) === 0) {
           await Promise.all([runWebCamStats(), runStatbate()]);
@@ -2858,6 +3223,7 @@ function registerIpcHandlers(): void {
           runWebCamStats(),
           runStatbate(),
           runCbexplorerOpportunistic(),
+          runCbhoursOpportunistic(),
         ]);
       }
 
@@ -2871,6 +3237,7 @@ function registerIpcHandlers(): void {
         cbexplorer: cbResult,
         webcamstats: wcsResult,
         statbate: sbResult,
+        cbhours: cbhResult,
       });
       if (mode === 'full' || sourcesSucceeded.length === 0 || blockedSources.length > 0) {
         diagLog.info('activity', 'Multi-source activity sync completed', {
@@ -3019,10 +3386,11 @@ app.on('before-quit', (event) => {
     isFinalizingQuit = true;
     trayManager?.setQuitting(true);
     void Promise.allSettled([
-      needsDvrFinalize && dvrManager ? dvrManager.stopAllAndFinalize(15_000) : Promise.resolve(),
+      needsDvrFinalize && dvrManager ? dvrManager.stopAllAndFinalize(5_500) : Promise.resolve(),
       needsTelemetryFlush ? telemetryManager.flushSessionEnd(2_000) : Promise.resolve(),
     ]).finally(async () => {
       await diagLog.flushNow();
+      proxyModule?.dispose();
       liveHlsRelay.dispose();
       trayManager?.destroy();
       app.quit();
@@ -3031,6 +3399,7 @@ app.on('before-quit', (event) => {
   }
   telemetryManager.stopTimers();
   void diagLog.flushNow();
+  proxyModule?.dispose();
   liveHlsRelay.dispose();
   trayManager?.setQuitting(true);
   trayManager?.destroy();

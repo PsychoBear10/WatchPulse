@@ -117,3 +117,13 @@ export function selectReleaseDownloadAssets(
     portableDownloadUrl,
   };
 }
+
+export function truncateMarkdownOnLineBoundary(raw: string, maxChars = 4000): string {
+  const clean = raw.replace(/\r\n/g, '\n').trim();
+  if (clean.length <= maxChars) return clean;
+  const slice = clean.slice(0, maxChars);
+  const lastNewline = slice.lastIndexOf('\n');
+  const trimmed =
+    lastNewline > maxChars * 0.6 ? slice.slice(0, lastNewline).trimEnd() : slice.trimEnd();
+  return `${trimmed}\n\n...`;
+}

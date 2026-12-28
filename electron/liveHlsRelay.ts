@@ -13,10 +13,19 @@ import {
   rewriteHlsPlaylistForRelay,
 } from './hlsRelayHelpers';
 
+export type RelayFetcher = (input: string, init?: RequestInit) => Promise<Response>;
+
 interface RelaySession {
   token: string;
   allowlist: SlidingUrlAllowlist;
   lastTouchedAt: number;
+  fetcher?: RelayFetcher;
+  idleEvictMs?: number;
+}
+
+export interface RegisterRelayOptions {
+  fetcher?: RelayFetcher;
+  idleEvictMs?: number;
 }
 
 export interface RegisteredRelayHandle {
@@ -35,6 +44,20 @@ export class LiveHlsRelay {
   private port = 0;
   private startPromise: Promise<number> | null = null;
   private readonly sessions = new Map<string, RelaySession>();
+  private reaperTimer: NodeJS.Timeout | null = null;
+
+  private ensureReaper(): void {
+    if (this.reaperTimer) return;
+    this.reaperTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [tok, sess] of this.sessions.entries()) {
+        if (sess.idleEvictMs && now - sess.lastTouchedAt > sess.idleEvictMs) {
+          this.sessions.delete(tok);
+        }
+      }
+    }, 30_000);
+    this.reaperTimer.unref?.();
+  }
 
   async ensureStarted(): Promise<number> {
     if (this.server && this.port > 0) return this.port;
@@ -82,7 +105,8 @@ export class LiveHlsRelay {
           }
 
           const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
-          const upstream = await net.fetch(upstreamUrl, {
+          const fetchImpl = session.fetcher ?? (net.fetch as unknown as RelayFetcher);
+          const upstream = await fetchImpl(upstreamUrl, {
             method,
             headers: reqHeaders,
             redirect: 'follow',
@@ -141,8 +165,22 @@ export class LiveHlsRelay {
           const nodeReadable = Readable.fromWeb(
             upstream.body as unknown as import('node:stream/web').ReadableStream
           );
+          let chunkIdleTimer: NodeJS.Timeout | null = null;
+          const resetChunkIdle = () => {
+            if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+            chunkIdleTimer = setTimeout(() => {
+              ac.abort();
+              try {
+                nodeReadable.destroy(new Error('Upstream relay stream stalled'));
+              } catch {
+                // ignore
+              }
+            }, 18_000);
+          };
+          resetChunkIdle();
+          nodeReadable.on('data', resetChunkIdle);
           pipeline(nodeReadable, res, () => {
-            // Stream closed or aborted cleanly
+            if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
           });
         } catch {
           clearTimeout(timeoutTimer);
@@ -180,8 +218,12 @@ export class LiveHlsRelay {
     return `http://127.0.0.1:${this.port}/stream?token=${encodeURIComponent(token)}&u=${encodeURIComponent(upstreamUrl)}`;
   }
 
-  async registerStream(initialUrls: string[]): Promise<RegisteredRelayHandle> {
+  async registerStream(
+    initialUrls: string[],
+    options?: RegisterRelayOptions
+  ): Promise<RegisteredRelayHandle> {
     await this.ensureStarted();
+    this.ensureReaper();
     const token = crypto.randomBytes(16).toString('hex');
     const allowlist = new SlidingUrlAllowlist(4000);
     for (const raw of initialUrls) {
@@ -193,6 +235,8 @@ export class LiveHlsRelay {
       token,
       allowlist,
       lastTouchedAt: Date.now(),
+      fetcher: options?.fetcher,
+      idleEvictMs: options?.idleEvictMs,
     });
 
     return {
@@ -215,6 +259,10 @@ export class LiveHlsRelay {
   }
 
   dispose(): void {
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = null;
+    }
     this.sessions.clear();
     if (this.server) {
       try {

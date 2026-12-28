@@ -11,6 +11,7 @@ import {
   ModelRecord,
   ModelStrikeEntry,
   PendingTierReview,
+  ProxyZoneId,
   SnapshotSettings,
   StrikePresetSettings,
   ThemeMode,
@@ -21,6 +22,32 @@ import {
   VaultMarkerKind,
   ViewerHourlyBucket,
 } from './types';
+
+const LEGACY_PROXY_BASE_ZONES = new Set(['AS-IN', 'AS-SEA', 'AS-ME', 'AS-CA', 'EU', 'NA', 'SA', 'EA/O']);
+const VALID_PROXY_SLOT_ZONES = new Set([
+  'AS-IN-1', 'AS-IN-2', 'AS-SEA-1', 'AS-SEA-2', 'AS-ME-1', 'AS-ME-2', 'AS-CA-1', 'AS-CA-2',
+  'EU-1', 'EU-2', 'NA-1', 'NA-2', 'SA-1', 'SA-2', 'EA/O-1', 'EA/O-2',
+]);
+
+function normalizeProxySlotLegacy(val: string): string {
+  return LEGACY_PROXY_BASE_ZONES.has(val) ? `${val}-1` : val;
+}
+
+function normalizeDisabledProxyZones(rawList: unknown): ProxyZoneId[] {
+  if (!Array.isArray(rawList)) return [];
+  const out = new Set<ProxyZoneId>();
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const z = item.trim();
+    if (VALID_PROXY_SLOT_ZONES.has(z)) {
+      out.add(z as ProxyZoneId);
+    } else if (LEGACY_PROXY_BASE_ZONES.has(z)) {
+      out.add(`${z}-1` as ProxyZoneId);
+      out.add(`${z}-2` as ProxyZoneId);
+    }
+  }
+  return Array.from(out);
+}
 
 export const DATA_FILE_NAME = 'watchpulse-data.json';
 export const BACKUP_FILE_NAME = 'watchpulse-data.bak.json';
@@ -122,6 +149,7 @@ export const DEFAULT_DVR_SETTINGS: DvrSettings = {
   minValidDurationSec: 30,
   reconnectGraceSec: 90,
   recordPublicOnly: true,
+  defaultMinProtectedRecordings: 0,
   ffmpegPath: '',
   backupReminderEnabled: true,
   backupWarningPct: 10,
@@ -642,8 +670,12 @@ function sanitizeModelRecord(
     ...(Array.isArray(m.activityVerifiedSources) && m.activityVerifiedSources.length > 0
       ? {
           activityVerifiedSources: m.activityVerifiedSources.filter(
-            (s): s is 'chaturfier' | 'webcamstats' | 'statbate' | 'cbexplorer' =>
-              s === 'chaturfier' || s === 'webcamstats' || s === 'statbate' || s === 'cbexplorer'
+            (s): s is 'chaturfier' | 'webcamstats' | 'statbate' | 'cbexplorer' | 'cbhours' =>
+              s === 'chaturfier' ||
+              s === 'webcamstats' ||
+              s === 'statbate' ||
+              s === 'cbexplorer' ||
+              s === 'cbhours'
           ),
         }
       : {}),
@@ -652,11 +684,36 @@ function sanitizeModelRecord(
       : {}),
     manualActivityStats,
     autoDvr: Boolean(m.autoDvr),
+    ...(typeof m.autoDvrPausedUntil === 'string' &&
+    Number.isFinite(Date.parse(m.autoDvrPausedUntil)) &&
+    Date.parse(m.autoDvrPausedUntil) > Date.now()
+      ? { autoDvrPausedUntil: m.autoDvrPausedUntil }
+      : {}),
     ...(m.dvrQualityCap === 'source' ||
     m.dvrQualityCap === '1080p' ||
     m.dvrQualityCap === '720p' ||
     m.dvrQualityCap === '480p'
       ? { dvrQualityCap: m.dvrQualityCap }
+      : {}),
+    ...(typeof m.minProtectedRecordings === 'number' &&
+    Number.isFinite(m.minProtectedRecordings) &&
+    m.minProtectedRecordings >= 0
+      ? { minProtectedRecordings: Math.min(500, Math.round(m.minProtectedRecordings)) }
+      : {}),
+    ...(m.geoProxyFallback ? { geoProxyFallback: true } : {}),
+    ...(typeof m.preferredProxyRegion === 'string' &&
+    m.preferredProxyRegion.trim() &&
+    m.preferredProxyRegion.trim().toLowerCase() !== 'auto'
+      ? {
+          preferredProxyRegion: normalizeProxySlotLegacy(m.preferredProxyRegion.trim().slice(0, 48)),
+        }
+      : {}),
+    ...(typeof m.lastWorkingProxyRegion === 'string' && m.lastWorkingProxyRegion.trim()
+      ? {
+          lastWorkingProxyRegion: normalizeProxySlotLegacy(
+            m.lastWorkingProxyRegion.trim().slice(0, 48)
+          ),
+        }
       : {}),
     thumbnailPinned: Boolean(m.thumbnailPinned),
     ...(strikeScore !== 0 ? { strikeScore } : {}),
@@ -1131,6 +1188,12 @@ export function sanitizeAppData(raw: unknown): AppData {
           typeof dvrRaw.recordPublicOnly === 'boolean'
             ? dvrRaw.recordPublicOnly
             : DEFAULT_DVR_SETTINGS.recordPublicOnly,
+        defaultMinProtectedRecordings:
+          typeof dvrRaw.defaultMinProtectedRecordings === 'number' &&
+          Number.isFinite(dvrRaw.defaultMinProtectedRecordings) &&
+          dvrRaw.defaultMinProtectedRecordings >= 0
+            ? Math.min(500, Math.round(dvrRaw.defaultMinProtectedRecordings))
+            : DEFAULT_DVR_SETTINGS.defaultMinProtectedRecordings,
         ffmpegPath:
           typeof dvrRaw.ffmpegPath === 'string' ? dvrRaw.ffmpegPath.trim() : '',
         backupReminderEnabled:
@@ -1206,6 +1269,54 @@ export function sanitizeAppData(raw: unknown): AppData {
       return {
         positive: sanitizeStrikePresetList(spRaw.positive, DEFAULT_STRIKE_PRESETS.positive),
         negative: sanitizeStrikePresetList(spRaw.negative, DEFAULT_STRIKE_PRESETS.negative),
+      };
+    })(),
+    proxyModule: (() => {
+      const pmRaw = isRecord(settingsRaw.proxyModule) ? settingsRaw.proxyModule : {};
+      const freeCap: 'source' | '1080p' | '720p' | '480p' =
+        pmRaw.freeProxyQualityCap === 'source' ||
+        pmRaw.freeProxyQualityCap === '1080p' ||
+        pmRaw.freeProxyQualityCap === '720p' ||
+        pmRaw.freeProxyQualityCap === '480p'
+          ? pmRaw.freeProxyQualityCap
+          : '480p';
+      const customProxies = Array.isArray(pmRaw.customProxies)
+        ? pmRaw.customProxies
+            .filter(isRecord)
+            .map((c, idx) => ({
+              id:
+                typeof c.id === 'string' && c.id.trim()
+                  ? c.id.trim().slice(0, 64)
+                  : `cpx_${idx}`,
+              url: typeof c.url === 'string' ? c.url.trim().slice(0, 1200) : '',
+              ...(typeof c.label === 'string' && c.label.trim()
+                ? { label: c.label.trim().slice(0, 64) }
+                : {}),
+              enabled: typeof c.enabled === 'boolean' ? c.enabled : true,
+            }))
+            .filter((c) => c.url.length > 0)
+        : [];
+      const disabledZones = normalizeDisabledProxyZones(pmRaw.disabledZones);
+      return {
+        enabled: typeof pmRaw.enabled === 'boolean' ? pmRaw.enabled : false,
+        autoFreePoolEnabled:
+          typeof pmRaw.autoFreePoolEnabled === 'boolean' ? pmRaw.autoFreePoolEnabled : true,
+        psiphonEnabled:
+          typeof pmRaw.psiphonEnabled === 'boolean' ? pmRaw.psiphonEnabled : true,
+        freeProxyQualityCap: freeCap,
+        customProxies,
+        disabledZones,
+        ...(typeof pmRaw.singBoxPath === 'string' && pmRaw.singBoxPath.trim()
+          ? { singBoxPath: pmRaw.singBoxPath.trim().slice(0, 400) }
+          : {}),
+        ...(Array.isArray(pmRaw.customSubscriptions)
+          ? {
+              customSubscriptions: pmRaw.customSubscriptions
+                .filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u.trim()))
+                .map((u) => u.trim().slice(0, 400))
+                .slice(0, 12),
+            }
+          : {}),
       };
     })(),
   };

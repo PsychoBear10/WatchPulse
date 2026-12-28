@@ -3,7 +3,58 @@ import * as path from 'node:path';
 import { isSystemOrHiddenVaultDir, sanitizeVaultSegment } from './snapshotRetention';
 import { HygieneSweepResult, VaultRecordingItem } from './types';
 
-export function sortAutoPruneCandidates(items: VaultRecordingItem[]): VaultRecordingItem[] {
+export interface VaultQuotaPolicy {
+  defaultMinProtectedRecordings?: number;
+  perModelQuota?: Record<string, number>;
+}
+
+export function getProtectedRecordingIds(
+  items: VaultRecordingItem[],
+  quotaPolicy?: VaultQuotaPolicy
+): Set<string> {
+  const protectedIds = new Set<string>();
+  const defaultQuota = Math.max(0, Math.round(quotaPolicy?.defaultMinProtectedRecordings ?? 0));
+  const perModel = quotaPolicy?.perModelQuota ?? {};
+
+  const byModel = new Map<string, VaultRecordingItem[]>();
+  for (const item of items) {
+    if (item.isStarred) continue;
+    const uname = sanitizeVaultSegment(item.username);
+    const list = byModel.get(uname);
+    if (list) list.push(item);
+    else byModel.set(uname, [item]);
+  }
+
+  for (const [uname, modelItems] of byModel.entries()) {
+    const rawQuota = perModel[uname];
+    const quota = Math.max(
+      0,
+      Math.round(
+        typeof rawQuota === 'number' && Number.isFinite(rawQuota) ? rawQuota : defaultQuota
+      )
+    );
+    if (quota <= 0) continue;
+
+    // Shield the newest N unstarred recordings per model (full recordings first, then newest clips if fewer than N full recordings).
+    const newestFirst = [...modelItems].sort((a, b) => {
+      if (Boolean(a.isClip) !== Boolean(b.isClip)) {
+        return a.isClip ? 1 : -1;
+      }
+      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+    });
+    for (let i = 0; i < Math.min(quota, newestFirst.length); i++) {
+      protectedIds.add(newestFirst[i].id);
+    }
+  }
+
+  return protectedIds;
+}
+
+export function sortAutoPruneCandidates(
+  items: VaultRecordingItem[],
+  quotaPolicy?: VaultQuotaPolicy
+): VaultRecordingItem[] {
+  const protectedIds = getProtectedRecordingIds(items, quotaPolicy);
   const priorityBucket = (item: VaultRecordingItem): number => {
     if (!item.isClip && item.backedUpToCloud) return 0; // 1. Backed-up full recordings first
     if (!item.isClip) return 1;                          // 2. Unbacked full recordings
@@ -11,7 +62,7 @@ export function sortAutoPruneCandidates(items: VaultRecordingItem[]): VaultRecor
     return 3;                                            // 4. Unbacked highlight clips last
   };
   return [...items]
-    .filter((r) => !r.isStarred)
+    .filter((r) => !r.isStarred && !protectedIds.has(r.id))
     .sort((a, b) => {
       const bucketDiff = priorityBucket(a) - priorityBucket(b);
       if (bucketDiff !== 0) return bucketDiff;

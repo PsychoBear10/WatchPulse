@@ -4,6 +4,7 @@ import {
   Download,
   Film,
   FolderOpen,
+  Globe,
   MonitorPlay,
   Moon,
   Pause,
@@ -28,6 +29,7 @@ import {
 import { computeTopNavModelMetrics } from '../utils/activityStats';
 import { WatchPulseLogo } from './common/WatchPulseLogo';
 import { SlidingPillTrack } from './common/SlidingPillTrack';
+import { formatDvrPauseRemaining, DVR_PAUSE_PRESETS } from '../utils/dvrPause';
 
 interface TopNavProps {
   activeView: ActiveView;
@@ -63,6 +65,7 @@ export const TopNav: React.FC<TopNavProps> = ({
     activeVodDownloads,
     stopRecording,
     toggleDvrPaused,
+    pauseModelAutoDvr,
     cancelBackgroundVodDownload,
     updateInfo,
   } = useAppStore();
@@ -70,6 +73,9 @@ export const TopNav: React.FC<TopNavProps> = ({
   const [appVersion, setAppVersion] = useState(FALLBACK_APP_VERSION);
   const dvrPopoverContainerRef = useRef<HTMLDivElement | null>(null);
   const finalizingTasks = dvrStatus?.finalizingTasks ?? [];
+  const pausedModelRows = data.models
+    .map((m) => ({ m, remaining: formatDvrPauseRemaining(m.autoDvrPausedUntil) }))
+    .filter((x) => Boolean(x.remaining));
   const activeMonitorCount =
     (dvrStatus?.active.length ?? 0) +
     activeVodDownloads.length +
@@ -464,8 +470,22 @@ export const TopNav: React.FC<TopNavProps> = ({
                         className="flex items-center justify-between gap-2 p-2 rounded-xl bg-white/[0.04] border border-white/10"
                       >
                         <div className="min-w-0">
-                          <div className="text-xs font-semibold text-white truncate">
-                            @{rec.username}
+                          <div className="text-xs font-semibold text-white truncate flex items-center gap-1.5">
+                            <span className="truncate">@{rec.username}</span>
+                            {rec.proxyRouteLabel && (
+                              <span
+                                title={`DVR Routed via Proxy Module: ${rec.proxyRouteLabel}`}
+                                className="shrink-0 inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-orange-950/90 border border-orange-400/55 text-[9px] font-semibold text-orange-200"
+                              >
+                                <Globe className="w-2.5 h-2.5 text-orange-300" />
+                                <span className="max-w-[90px] truncate">{rec.proxyRouteLabel}</span>
+                              </span>
+                            )}
+                            {rec.status === 'reconnecting' && (
+                              <span className="shrink-0 px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/40 text-[9px] font-bold uppercase tracking-wider text-amber-200 animate-pulse">
+                                Reconnecting
+                              </span>
+                            )}
                           </div>
                           <div className="text-[10px] font-mono text-slate-400">
                             {Math.floor(rec.durationSec / 60)}m {rec.durationSec % 60}s ·{' '}
@@ -477,14 +497,44 @@ export const TopNav: React.FC<TopNavProps> = ({
                             · {rec.qualityLabel}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => void stopRecording(rec.username)}
-                          title="Stop & finalize MP4"
-                          className="p-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-200"
-                        >
-                          <Square className="w-3 h-3 fill-rose-300" />
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {(() => {
+                            const matchedModel = data.models.find(
+                              (m) => m.username.toLowerCase() === rec.username.toLowerCase()
+                            );
+                            if (!matchedModel) return null;
+                            return (
+                              <select
+                                value=""
+                                onChange={(e) => {
+                                  const ms = Number(e.target.value);
+                                  if (Number.isFinite(ms) && ms > 0) {
+                                    pauseModelAutoDvr(matchedModel.id, ms);
+                                  }
+                                }}
+                                title="Pause Auto-DVR for this model & save current recording"
+                                className="px-1.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-400/35 text-[10px] font-mono text-amber-200 cursor-pointer"
+                              >
+                                <option value="" disabled className="bg-[#161822]">
+                                  Pause ⏱
+                                </option>
+                                {DVR_PAUSE_PRESETS.map((p) => (
+                                  <option key={p.label} value={p.durationMs} className="bg-[#161822] text-slate-100">
+                                    {p.label}
+                                  </option>
+                                ))}
+                              </select>
+                            );
+                          })()}
+                          <button
+                            type="button"
+                            onClick={() => void stopRecording(rec.username)}
+                            title="Stop & finalize MP4"
+                            className="p-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-200"
+                          >
+                            <Square className="w-3 h-3 fill-rose-300" />
+                          </button>
+                        </div>
                       </div>
                     ))}
 
@@ -585,6 +635,31 @@ export const TopNav: React.FC<TopNavProps> = ({
                         </div>
                       );
                     })}
+
+                    {pausedModelRows.length > 0 && (
+                      <div className="pt-1.5 border-t border-white/10 space-y-1">
+                        <div className="text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                          Timed DVR Pauses ({pausedModelRows.length})
+                        </div>
+                        {pausedModelRows.map(({ m, remaining }) => (
+                          <div
+                            key={m.id}
+                            className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-amber-500/10 border border-amber-400/25 text-[11px]"
+                          >
+                            <span className="text-amber-100 truncate">
+                              @{m.username} · <span className="font-mono">{remaining}</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => pauseModelAutoDvr(m.id, null)}
+                              className="px-1.5 py-0.5 rounded bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-200 text-[10px] font-semibold shrink-0"
+                            >
+                              Resume
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

@@ -174,6 +174,7 @@ import {
   isAllowedGitHubWatchPulseUrl,
   parseVersionTuple,
   selectReleaseDownloadAssets,
+  truncateMarkdownOnLineBoundary,
 } from '../electron/updateHelpers';
 import {
   computeRollingBurnRateMbPerMin,
@@ -186,9 +187,42 @@ import {
 } from '../electron/ffmpegProgressHelpers';
 import {
   deleteModelVaultFolder,
+  getProtectedRecordingIds,
   runVaultHygieneSweep,
   sortAutoPruneCandidates,
 } from '../electron/vaultPruneHelpers';
+import {
+  PROXY_BASE_ZONES,
+  PROXY_ZONES,
+  classifyCountryToBaseZone,
+  classifyCountryToProxyZone,
+  detectGeoBlockSignal,
+  getBaseZoneId,
+  getSiblingSlotId,
+  normalizeDisabledProxyZones,
+  normalizeLegacyProxyZoneId,
+  normalizeProxyUrl,
+  parseGeonodeProxyJson,
+  parseMonosansProxyJson,
+  parseProxyScrapeV4Json,
+  rankProxyCandidatesForZone,
+  rankUnifiedPoolForFailover,
+} from '../electron/proxyModuleHelpers';
+import {
+  buildSingBoxMultiRouteConfig,
+  decodeFlagEmojiToCountry,
+  getPsiphonRegionsForSlot,
+  inferCountryCodeFromNodeName,
+  parseSingBoxSubscriptionJson,
+  parseVpnNodeUri,
+  parseVpnSubscriptionText,
+  parseWireGuardConfToSingBoxOutbound,
+  rankVpnCandidatesForZone,
+  selectHiddifyCoreWindowsAsset,
+  selectSingBoxWindowsAsset,
+  ZONE_PSIPHON_REGIONS,
+  buildPsiphonOutbound,
+} from '../electron/singBoxConfigHelpers';
 import {
   buildCleanChromiumUserAgent,
   isCbexplorerHost,
@@ -197,6 +231,7 @@ import {
 } from '../electron/cbexplorerHelpers';
 import {
   mergeMultiSourceTelemetry,
+  parseCbHoursHtml,
   parseCbexplorerStreamsJson,
   parseChaturfierOverviewJson,
   parseStatbateRoomHtml,
@@ -216,6 +251,11 @@ import {
   shouldCountSnapshotTelemetry,
   shouldSendTelemetryPing,
 } from '../electron/telemetryHelpers';
+import {
+  DVR_PAUSE_PRESETS,
+  formatDvrPauseRemaining,
+  isModelDvrPaused,
+} from '../src/utils/dvrPause';
 
 test('sanitizeUsername extracts clean handle from URLs, handles, and extensions', () => {
   assert.equal(sanitizeUsername('https://chaturbate.com/seduza_hyun/'), 'seduza_hyun');
@@ -5133,4 +5173,338 @@ test('v5.0.9a: plateau-safe 3h/day ranking fairness, newcomer early velocity, gl
   assert.equal(movedStep.deltasById.get('m_sniper'), -1);
   assert.equal(movedStep.deltasById.get('m_marathon'), -1);
   assert.equal(movedStep.deltasById.has('m_titan'), false);
+});
+
+test('v5.1.2: release note markdown line-boundary truncation, CBHours 5th verifier & Vault quota protection', () => {
+  assert.equal(formatWatchPulseVersionBadge('5.1.2'), 'v5.1.2');
+  assert.equal(compareVersions('5.1.2', '5.1.1'), 1);
+
+  // Markdown truncation keeps clean line boundaries when exceeding 4000/custom limit
+  const longMd = `${'# Header\n\n* First bullet item\n* Second bullet item\n* Third bullet item\n* Fourth bullet item'}`;
+  const truncated = truncateMarkdownOnLineBoundary(longMd, 58);
+  assert.ok(truncated.endsWith('\n\n...'));
+  assert.ok(!truncated.includes('Third bullet'));
+
+  // CBHours HTML parser & 5-source telemetry merge
+  const cbHoursSample = `
+    <html><body>
+      <div>Last Seen: 2026-12-26 14:30 UTC</div>
+      <div>Hours last 30 days: 64.5 hrs</div>
+    </body></html>
+  `;
+  const parsedCbHours = parseCbHoursHtml(cbHoursSample, Date.parse('2026-12-26T16:00:00Z'));
+  assert.ok(parsedCbHours);
+  assert.equal(parsedCbHours.hours30d, 64.5);
+  assert.equal(parsedCbHours.lastSeenAt, '2026-12-26T14:30:00.000Z');
+
+  const merged5 = mergeMultiSourceTelemetry({
+    username: 'model_a',
+    nowMs: Date.parse('2026-12-26T16:00:00Z'),
+    sourcesChecked: ['chaturfier', 'webcamstats', 'statbate', 'cbexplorer', 'cbhours'],
+    sourcesSucceeded: ['cbhours'],
+    blockedSources: [],
+    cbhours: parsedCbHours,
+  });
+  assert.ok(merged5.sourcesSucceeded.includes('cbhours'));
+  assert.equal(merged5.reported30dHours, 64.5);
+  assert.equal(merged5.latestSeenAt, '2026-12-26T14:30:00.000Z');
+  assert.ok(merged5.crossVerification.summary.includes('CBHours (64.5h/30d)'));
+
+  // Vault auto-purge quota: shields newest N unstarred recordings per model, starred excluded from quota count
+  const makeRec = (
+    id: string,
+    username: string,
+    createdAt: string,
+    opts?: { isStarred?: boolean; isClip?: boolean; backedUpToCloud?: boolean }
+  ) => ({
+    id,
+    username,
+    fileName: `${id}.mp4`,
+    filePath: `C:/Vault/${username}/${id}.mp4`,
+    mediaUrl: `local-media://vault?path=${id}`,
+    createdAt,
+    durationSec: 600,
+    sizeBytes: 100_000_000,
+    isClip: Boolean(opts?.isClip),
+    isRecovered: false,
+    isStarred: Boolean(opts?.isStarred),
+    backedUpToCloud: Boolean(opts?.backedUpToCloud),
+    markers: [],
+  });
+
+  const recs = [
+    // Model A (inherits global quota = 2): 1 starred newest + 3 unstarred full
+    makeRec('a_star', 'model_a', '2026-12-26T20:00:00Z', { isStarred: true }),
+    makeRec('a_new1', 'model_a', '2026-12-26T18:00:00Z'),
+    makeRec('a_new2', 'model_a', '2026-12-25T18:00:00Z'),
+    makeRec('a_old3', 'model_a', '2026-12-24T18:00:00Z'),
+    // Model B (per-model override = 0): 1 unstarred full -> prunable even though global is 2
+    makeRec('b_only', 'model_b', '2026-12-26T19:00:00Z'),
+    // Model C (per-model override = 3): 2 full + 1 clip -> all 3 unstarred protected
+    makeRec('c_full1', 'model_c', '2026-12-20T18:00:00Z'),
+    makeRec('c_full2', 'model_c', '2026-12-19T18:00:00Z'),
+    makeRec('c_clip1', 'model_c', '2026-12-18T18:00:00Z', { isClip: true }),
+  ];
+
+  const policy = {
+    defaultMinProtectedRecordings: 2,
+    perModelQuota: {
+      model_b: 0,
+      model_c: 3,
+    },
+  };
+
+  const shielded = getProtectedRecordingIds(recs, policy);
+  assert.equal(shielded.has('a_star'), false); // Starred excluded from quota slots (already permanently safe)
+  assert.equal(shielded.has('a_new1'), true);
+  assert.equal(shielded.has('a_new2'), true);
+  assert.equal(shielded.has('a_old3'), false);
+  assert.equal(shielded.has('b_only'), false);
+  assert.equal(shielded.has('c_full1'), true);
+  assert.equal(shielded.has('c_full2'), true);
+  assert.equal(shielded.has('c_clip1'), true);
+
+  const pruneCandidates = sortAutoPruneCandidates(recs, policy).map((r) => r.id);
+  assert.deepEqual(pruneCandidates, ['a_old3', 'b_only']);
+});
+
+test('v5.1.3/v5.1.4: Proxy Module 8-region / 16-slot pool, sibling exclusion, open-source feeds, legacy migration & unified failover', () => {
+  assert.equal(formatWatchPulseVersionBadge('5.1.4'), 'v5.1.4');
+  assert.equal(compareVersions('5.1.4', '5.1.3'), 1);
+
+  // Verify 8 geographic base zones paired into 16 independent slots (-1 / -2)
+  assert.equal(PROXY_BASE_ZONES.length, 8);
+  assert.equal(PROXY_ZONES.length, 16);
+  assert.equal(classifyCountryToBaseZone('IN'), 'AS-IN');
+  assert.equal(classifyCountryToProxyZone('IN'), 'AS-IN-1');
+  assert.equal(classifyCountryToProxyZone('SG'), 'AS-SEA-1');
+  assert.equal(classifyCountryToProxyZone('AE'), 'AS-ME-1');
+  assert.equal(classifyCountryToProxyZone('KZ'), 'AS-CA-1');
+  assert.equal(classifyCountryToProxyZone('NL'), 'EU-1');
+  assert.equal(classifyCountryToProxyZone('US'), 'NA-1');
+  assert.equal(classifyCountryToProxyZone('BR'), 'SA-1');
+  assert.equal(classifyCountryToProxyZone('JP'), 'EA/O-1');
+  assert.equal(classifyCountryToProxyZone('AU'), 'EA/O-1');
+  assert.equal(getBaseZoneId('EU-2'), 'EU');
+  assert.equal(getSiblingSlotId('EU-1'), 'EU-2');
+  assert.equal(getSiblingSlotId('EU-2'), 'EU-1');
+  assert.equal(normalizeLegacyProxyZoneId('EU'), 'EU-1');
+  assert.equal(normalizeLegacyProxyZoneId('EU-2'), 'EU-2');
+  assert.deepEqual(normalizeDisabledProxyZones(['EU', 'NA-2']), ['EU-1', 'EU-2', 'NA-2']);
+
+  // URL normalization allows local VPN ports (127.0.0.1) and blocks wildcard bind (0.0.0.0)
+  const okSock = normalizeProxyUrl('socks5://198.51.100.12:1080');
+  assert.equal(okSock.ok, true);
+  const okLocalVpn = normalizeProxyUrl('http://127.0.0.1:10809');
+  assert.equal(okLocalVpn.ok, true);
+  const badWildcard = normalizeProxyUrl('http://0.0.0.0:8080');
+  assert.equal(badWildcard.ok, false);
+
+  // Open-source JSON parsers
+  const p1 = parseProxyScrapeV4Json({
+    proxies: [
+      { ip: '198.51.100.1', port: 1080, protocol: 'socks5', alive: true, ip_data: { countryCode: 'DE' }, timeout: 220, uptime: 95 },
+      { ip: '198.51.100.2', port: 8080, protocol: 'http', alive: false, country: 'US' },
+    ],
+  });
+  assert.equal(p1.length, 1);
+  assert.equal(p1[0].zoneId, 'EU-1');
+
+  const p2 = parseGeonodeProxyJson({
+    data: [{ ip: '203.0.113.10', port: '8080', country: 'SG', protocols: ['http'], latency: 90, upTime: 99 }],
+  });
+  assert.equal(p2.length, 1);
+  assert.equal(p2[0].zoneId, 'AS-SEA-1');
+
+  const p3 = parseMonosansProxyJson([
+    { host: '192.0.2.50', port: 1080, protocol: 'socks5', geolocation: { country: { iso_code: 'JP' } }, timeout: 1.5 },
+  ]);
+  assert.equal(p3.length, 1);
+  assert.equal(p3[0].zoneId, 'EA/O-1');
+
+  // Zone ranking respects quarantine, sibling exclusions & uptime
+  const rankedEu = rankProxyCandidatesForZone(
+    [
+      ...p1,
+      {
+        proxyUrl: 'http://198.51.100.9:3128',
+        protocol: 'http',
+        countryCode: 'NL',
+        zoneId: 'EU-1',
+        uptimePct: 40,
+        timeoutMs: 900,
+        sourceName: 'monosans',
+      },
+    ],
+    'EU-2',
+    new Set(['socks5://198.51.100.1:1080'])
+  );
+  assert.equal(rankedEu.length, 1);
+  assert.equal(rankedEu[0].countryCode, 'NL');
+
+  // Unified Pool Failover ranks CB-Verified custom + 16-slot zone nodes together by lowest ping (with sticky preference)
+  const diag = [
+    { id: 'NA-1', kind: 'zone' as const, zoneId: 'NA-1' as const, zoneLabel: 'North America (1)', proxyUrl: 'socks5://1.1.1.1:1080', protocol: 'socks5' as const, pingMs: 280, eligibility: 'cb_verified' as const },
+    { id: 'EU-1', kind: 'zone' as const, zoneId: 'EU-1' as const, zoneLabel: 'Europe (1)', proxyUrl: 'http://2.2.2.2:8080', protocol: 'http' as const, pingMs: 140, eligibility: 'cf_blocked' as const },
+    { id: 'AS-SEA-1', kind: 'zone' as const, zoneId: 'AS-SEA-1' as const, zoneLabel: 'SEA (1)', proxyUrl: 'socks5://3.3.3.3:1080', protocol: 'socks5' as const, pingMs: 65, eligibility: 'cb_verified' as const },
+    { id: 'cpx_1', kind: 'custom' as const, zoneLabel: 'Custom NL', proxyUrl: 'socks5://4.4.4.4:1080', protocol: 'socks5' as const, pingMs: 120, eligibility: 'cb_verified' as const },
+  ];
+  assert.deepEqual(
+    rankUnifiedPoolForFailover(diag).map((d) => d.id),
+    ['AS-SEA-1', 'cpx_1', 'NA-1']
+  );
+  assert.deepEqual(
+    rankUnifiedPoolForFailover(diag, 'cpx_1').map((d) => d.id),
+    ['cpx_1', 'AS-SEA-1', 'NA-1']
+  );
+  assert.deepEqual(
+    rankUnifiedPoolForFailover(diag, 'cpx_1', new Set(['cpx_1'])).map((d) => d.id),
+    ['AS-SEA-1', 'NA-1']
+  );
+
+  // Geo-block HTML & status detection
+  assert.equal(detectGeoBlockSignal(403, 'public'), true);
+  assert.equal(detectGeoBlockSignal(200, 'offline', 'Room is currently offline'), false);
+  assert.equal(detectGeoBlockSignal(200, '', 'Sorry, this room is not available in your country.'), true);
+
+  // sing-box Open-Source VPN Engine Helpers: flags, URIs, WireGuard, subscriptions & multi-route config
+  assert.equal(decodeFlagEmojiToCountry('🇩🇪 Frankfurt'), 'DE');
+  assert.equal(decodeFlagEmojiToCountry('🇸🇬 SG-Node'), 'SG');
+  assert.equal(inferCountryCodeFromNodeName('🇯🇵 Tokyo VLESS'), 'JP');
+  assert.equal(inferCountryCodeFromNodeName('Brazil-SP-01'), 'BR');
+
+  const vlessReality = parseVpnNodeUri(
+    'vless://11111111-1111-1111-1111-111111111111@198.51.100.20:443?security=reality&sni=www.microsoft.com&fp=chrome&pbk=abc123pbk&sid=01ab&flow=xtls-rprx-vision#%F0%9F%87%A9%F0%9F%87%AA%20Frankfurt%20Reality'
+  );
+  assert.ok(vlessReality);
+  assert.equal(vlessReality.protocol, 'vless');
+  assert.equal(vlessReality.zoneId, 'EU-1');
+  assert.ok(vlessReality.transportLabel.includes('Reality'));
+
+  const wgNode = parseWireGuardConfToSingBoxOutbound(
+    `[Interface]\nPrivateKey = privkey123=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = pubkey456=\nEndpoint = 203.0.113.45:51820\n`,
+    'SG WireGuard'
+  );
+  assert.ok(wgNode);
+  assert.equal(wgNode.protocol, 'wireguard');
+  assert.equal(wgNode.zoneId, 'AS-SEA-1');
+  assert.equal(wgNode.outbound.server_port, 51820);
+
+  const subJsonNodes = parseSingBoxSubscriptionJson({
+    outbounds: [
+      { type: 'direct', tag: 'direct' },
+      { type: 'trojan', tag: '🇺🇸 US Trojan TLS', server: '198.51.100.30', server_port: 443, password: 'pw', tls: { enabled: true } },
+    ],
+  });
+  assert.equal(subJsonNodes.length, 1);
+  assert.equal(subJsonNodes[0].zoneId, 'NA-1');
+
+  const base64Sub = Buffer.from(
+    'ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@198.51.100.40:8388#Singapore-SS\nhy2://authpw@198.51.100.41:443?sni=example.com#Tokyo-Hy2\n',
+    'utf8'
+  ).toString('base64');
+  const parsedSubNodes = parseVpnSubscriptionText(base64Sub, 'barryfar');
+  assert.equal(parsedSubNodes.length, 2);
+  assert.equal(rankVpnCandidatesForZone(parsedSubNodes, 'EA/O-2')[0].protocol, 'hysteria2');
+  // Sibling server key exclusion keeps Slot (1) and Slot (2) on different exit nodes
+  assert.equal(
+    rankVpnCandidatesForZone(parsedSubNodes, 'EA/O-2', new Set(), new Set(['198.51.100.41:443'])).length,
+    0
+  );
+
+  const multiCfg = buildSingBoxMultiRouteConfig([
+    { inboundTag: 'zone_EU-1', listenPort: 28109, outbound: vlessReality.outbound },
+    { inboundTag: 'zone_AS-SEA-1', listenPort: 28103, outbound: wgNode.outbound },
+  ]) as { endpoints?: unknown[]; inbounds: unknown[]; outbounds: unknown[]; route: { rules: unknown[] } };
+  assert.equal(multiCfg.inbounds.length, 2);
+  assert.equal(multiCfg.route.rules.length, 2);
+  assert.equal(multiCfg.endpoints?.length, 1); // sing-box 1.11+ places WireGuard in root endpoints[]
+  assert.equal(multiCfg.outbounds.length, 2); // 1 vless outbound + direct
+
+  // Built-in Psiphon outbound + Slot (1)/(2) region de-duplication + Hiddify Core Windows asset selection
+  assert.ok(ZONE_PSIPHON_REGIONS.EU.includes('RO'));
+  assert.equal(ZONE_PSIPHON_REGIONS.EU.includes('DE'), false); // DE triggers Chaturbate age-gate
+  const euSlot2Regions = getPsiphonRegionsForSlot('EU-2', new Set(['RO']));
+  assert.equal(euSlot2Regions.includes('RO'), false);
+  assert.ok(euSlot2Regions.includes('AT'));
+  const psiOut = buildPsiphonOutbound('SG', 'C:/Users/demo/AppData/Roaming/watchpulse/singbox/psiphon_SG');
+  assert.equal(psiOut.type, 'psiphon');
+  assert.equal(psiOut.egress_region, 'SG');
+
+  const hiddifyAsset = selectHiddifyCoreWindowsAsset([
+    { name: 'hiddify-core-linux-amd64.tar.gz', browser_download_url: 'https://github.com/hiddify/hiddify-core/releases/download/v3.0.0/hiddify-core-linux-amd64.tar.gz' },
+    { name: 'hiddify-lib-windows-amd64.tar.gz', browser_download_url: 'https://github.com/hiddify/hiddify-core/releases/download/v3.0.0/hiddify-lib-windows-amd64.tar.gz' },
+    { name: 'hiddify-core-windows-amd64.zip', browser_download_url: 'https://github.com/hiddify/hiddify-core/releases/download/v3.0.0/hiddify-core-windows-amd64.zip' },
+  ]);
+  assert.equal(hiddifyAsset?.name, 'hiddify-core-windows-amd64.zip');
+  assert.equal(hiddifyAsset?.archiveType, 'zip');
+
+  const sbAsset = selectSingBoxWindowsAsset([
+    { name: 'sing-box-1.11.4-linux-amd64.tar.gz', browser_download_url: 'https://github.com/SagerNet/sing-box/releases/download/v1.11.4/a.tar.gz' },
+    { name: 'sing-box-1.11.4-windows-amd64.zip', browser_download_url: 'https://github.com/SagerNet/sing-box/releases/download/v1.11.4/sing-box-1.11.4-windows-amd64.zip' },
+  ]);
+  assert.ok(sbAsset?.name.endsWith('windows-amd64.zip'));
+});
+
+test('v5.1.5: per-model timed DVR pause presets, expiry formatting, sanitizer preservation & semver comparison', () => {
+  assert.equal(formatWatchPulseVersionBadge('5.1.5'), 'v5.1.5');
+  assert.equal(compareVersions('5.1.5', '5.1.4'), 1);
+
+  assert.ok(DVR_PAUSE_PRESETS.some((p) => p.label === '30m' && p.durationMs === 30 * 60_000));
+  assert.ok(DVR_PAUSE_PRESETS.some((p) => p.label === '1h' && p.durationMs === 60 * 60_000));
+
+  const now = Date.UTC(2026, 11, 28, 12, 0, 0);
+  const future30m = new Date(now + 30 * 60_000).toISOString();
+  const future90m = new Date(now + 90 * 60_000).toISOString();
+  const expired = new Date(now - 60_000).toISOString();
+
+  assert.equal(isModelDvrPaused(future30m, now), true);
+  assert.equal(formatDvrPauseRemaining(future30m, now), '30m left');
+  assert.equal(formatDvrPauseRemaining(future90m, now), '1h 30m left');
+  assert.equal(isModelDvrPaused(expired, now), false);
+  assert.equal(formatDvrPauseRemaining(expired, now), '');
+  assert.equal(isModelDvrPaused(undefined, now), false);
+
+  const farFuture = new Date(Date.now() + 2 * 60 * 60_000).toISOString();
+  const pastExpired = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+  const sanitized = sanitizeAppData({
+    models: [
+      { id: 'm1', username: 'paused_model', tierId: 'inbox', autoDvr: true, autoDvrPausedUntil: farFuture },
+      { id: 'm2', username: 'expired_model', tierId: 'inbox', autoDvr: true, autoDvrPausedUntil: pastExpired },
+    ],
+  });
+  const m1 = sanitized.models.find((m) => m.username === 'paused_model');
+  const m2 = sanitized.models.find((m) => m.username === 'expired_model');
+  assert.equal(m1?.autoDvrPausedUntil, farFuture);
+  assert.equal(m2?.autoDvrPausedUntil, undefined);
+});
+
+test('v5.1.6: VPN source win-rate scoring, dynamic Chromium UA alignment & semver', () => {
+  assert.equal(formatWatchPulseVersionBadge('5.1.6'), 'v5.1.6');
+  assert.equal(formatWatchPulseVersionBadge('5.1.6-b'), 'v5.1.6b');
+  assert.equal(formatWatchPulseVersionBadge('5.2.1'), 'v5.2.1');
+  assert.equal(compareVersions('5.1.6', '5.1.5'), 1);
+  assert.equal(compareVersions('5.1.6-b', '5.1.5'), 1);
+  assert.equal(compareVersions('5.1.6-a', '5.1.6-b'), 1);
+  assert.equal(compareVersions('5.2.1', '5.1.6-b'), 1);
+
+  // Source scoring boosts winning repositories above repeated losers while keeping protocol tie-breaking
+  const pool = parseVpnSubscriptionText(
+    [
+      'vless://11111111-1111-1111-1111-111111111111@198.51.100.51:443?security=tls#US-WeakSource',
+      'vless://22222222-2222-2222-2222-222222222222@198.51.100.52:443?security=tls#US-StrongSource',
+    ].join('\n'),
+    'loser_repo'
+  );
+  pool[1].sourceName = 'winner_repo';
+  const rankedWithScores = rankVpnCandidatesForZone(pool, 'NA-1', undefined, undefined, {
+    loser_repo: -10,
+    winner_repo: 6,
+  });
+  assert.equal(rankedWithScores[0].sourceName, 'winner_repo');
+
+  // Dynamic Chromium UA matches passed Chromium version without WatchPulse tokens
+  const ua = buildCleanChromiumUserAgent('132.0.6834.210');
+  assert.ok(ua.includes('Chrome/132.0.6834.210'));
+  assert.equal(/WatchPulse/i.test(ua), false);
 });

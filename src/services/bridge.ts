@@ -77,6 +77,7 @@ export const DEFAULT_DVR_SETTINGS: DvrSettings = {
   minValidDurationSec: 30,
   reconnectGraceSec: 90,
   recordPublicOnly: true,
+  defaultMinProtectedRecordings: 0,
   ffmpegPath: '',
   backupReminderEnabled: true,
   backupWarningPct: 10,
@@ -93,6 +94,15 @@ export const DEFAULT_SNAPSHOT_SETTINGS: SnapshotSettings = {
   maxSnapshotsPerModel: 60,
   autoSelectPrimaryThumbnail: true,
   generateDvrStoryboards: true,
+};
+
+export const DEFAULT_PROXY_MODULE_SETTINGS: import('../types/models').ProxyModuleSettings = {
+  enabled: false,
+  autoFreePoolEnabled: true,
+  psiphonEnabled: true,
+  freeProxyQualityCap: '480p',
+  customProxies: [],
+  disabledZones: [],
 };
 
 export function createDefaultAppData(): AppData {
@@ -413,9 +423,12 @@ export const desktopBridge = {
     return {};
   },
 
-  async resolveLiveStream(username: string): Promise<LiveStreamResolveResult> {
+  async resolveLiveStream(
+    username: string,
+    options?: { forceProxyId?: string; excludeProxyIds?: string[] }
+  ): Promise<LiveStreamResolveResult> {
     if (window.electronAPI) {
-      return window.electronAPI.resolveLiveStream(username);
+      return window.electronAPI.resolveLiveStream(username, options);
     }
     return {
       ok: false,
@@ -1047,5 +1060,87 @@ export const desktopBridge = {
     } catch {
       // ignore
     }
+  },
+
+  async getProxyStatus(): Promise<import('../types/models').ProxyModuleStatusSnapshot | null> {
+    if (window.electronAPI?.getProxyStatus) {
+      return window.electronAPI.getProxyStatus();
+    }
+    return null;
+  },
+
+  async refreshProxyPool(
+    forceFetch = false
+  ): Promise<import('../types/models').ProxyModuleStatusSnapshot | null> {
+    if (window.electronAPI?.refreshProxyPool) {
+      return window.electronAPI.refreshProxyPool(forceFetch);
+    }
+    return null;
+  },
+
+  async refreshProxyZone(
+    zoneId: import('../types/models').ProxyZoneId,
+    forceRotate = true
+  ): Promise<import('../types/models').ProxyNodeDiagnostic | null> {
+    if (window.electronAPI?.refreshProxyZone) {
+      return window.electronAPI.refreshProxyZone(zoneId, forceRotate);
+    }
+    return null;
+  },
+
+  async refreshProxyCustom(
+    customId: string
+  ): Promise<import('../types/models').ProxyNodeDiagnostic | null> {
+    if (window.electronAPI?.refreshProxyCustom) {
+      return window.electronAPI.refreshProxyCustom(customId);
+    }
+    return null;
+  },
+
+  async installSingBoxEngine(): Promise<import('../types/models').ProxyModuleStatusSnapshot | null> {
+    if (window.electronAPI?.installSingBoxEngine) {
+      return window.electronAPI.installSingBoxEngine();
+    }
+    return null;
+  },
+
+  async detectLocalVpnPorts(): Promise<Array<{ port: number; url: string; hint: string }>> {
+    if (window.electronAPI?.detectLocalVpnPorts) {
+      return window.electronAPI.detectLocalVpnPorts();
+    }
+    return [];
+  },
+
+  async pickSingBoxBinary(): Promise<{ canceled: boolean; filePath?: string }> {
+    if (window.electronAPI?.pickSingBoxBinary) {
+      return window.electronAPI.pickSingBoxBinary();
+    }
+    return { canceled: true };
+  },
+
+  setProxyMonitorActive(open: boolean): void {
+    try {
+      window.electronAPI?.setProxyMonitorActive?.(open);
+    } catch {
+      // ignore
+    }
+  },
+
+  onProxyStatusChanged(
+    callback: (snapshot: import('../types/models').ProxyModuleStatusSnapshot) => void
+  ): (() => void) {
+    if (window.electronAPI?.onProxyStatusChanged) {
+      return window.electronAPI.onProxyStatusChanged(callback);
+    }
+    return () => {};
+  },
+
+  onProxyRouteLearned(
+    callback: (evt: { username: string; proxyRegionId: string }) => void
+  ): (() => void) {
+    if (window.electronAPI?.onProxyRouteLearned) {
+      return window.electronAPI.onProxyRouteLearned(callback);
+    }
+    return () => {};
   },
 };

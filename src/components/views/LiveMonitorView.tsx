@@ -9,6 +9,7 @@ import {
   Clock,
   EyeOff,
   FileText,
+  Globe,
   LayoutGrid,
   Lock,
   Maximize2,
@@ -57,6 +58,7 @@ import { readPersistedViewState, usePersistedState, writePersistedViewState } fr
 import { LiveStreamPlayer } from '../common/LiveStreamPlayer';
 import { ModelAvatar } from '../common/ModelAvatar';
 import { SlidingPillTrack } from '../common/SlidingPillTrack';
+import { DVR_PAUSE_PRESETS, formatDvrPauseRemaining } from '../../utils/dvrPause';
 import { useFlipGrid } from '../../hooks/useFlipGrid';
 import { useNewlyLiveIds } from '../../hooks/useNewlyLiveIds';
 import {
@@ -196,10 +198,16 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
     addLiveBookmark,
     captureStreamSnapshot,
     toggleModelAutoDvr,
+    pauseModelAutoDvr,
+    toggleModelGeoProxy,
+    setModelProxyRoute,
+    proxyStatus,
   } = useAppStore();
 
   const hoverTimerRef = useRef<number | null>(null);
   const [stageShutterNonce, setStageShutterNonce] = useState(0);
+  const [proxySwitchNonce, setProxySwitchNonce] = useState(0);
+  const [stageActiveProxyId, setStageActiveProxyId] = useState<string | undefined>(undefined);
   const newlyLiveIds = useNewlyLiveIds(data.models, liveRoomsByUsername);
 
   const [railOpen, setRailOpen] = usePersistedState('live.railOpen', true);
@@ -1516,38 +1524,194 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                         const activeTierObj = tierMap.get(activeModel.tierId);
                         const tierAutoDvr = Boolean(activeTierObj?.autoDvr);
                         const effectiveDvr = Boolean(activeModel.autoDvr || tierAutoDvr);
+                        const stagePauseLabel = formatDvrPauseRemaining(
+                          activeModel.autoDvrPausedUntil
+                        );
+                        const stagePaused = Boolean(stagePauseLabel);
                         return (
-                          <button
-                            type="button"
-                            onClick={() => toggleModelAutoDvr(activeModel.id)}
-                            title={
-                              activeModel.autoDvr
-                                ? 'Auto-DVR ON for this model (click to turn off)'
-                                : tierAutoDvr
-                                  ? `Auto-DVR active via Tier "${activeTierObj?.name}" (click to pin model-level Auto-DVR)`
-                                  : 'Toggle Auto-DVR (automatically record whenever Public Live, even off-screen)'
-                            }
-                            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
-                              effectiveDvr
-                                ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
-                                : 'bg-white/[0.06] border-white/15 text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            <Radio
-                              className={`w-3 h-3 ${
-                                effectiveDvr ? 'text-rose-400 animate-pulse' : ''
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (stagePaused) {
+                                  pauseModelAutoDvr(activeModel.id, null);
+                                } else {
+                                  toggleModelAutoDvr(activeModel.id);
+                                }
+                              }}
+                              title={
+                                stagePaused
+                                  ? `Auto-DVR Paused (${stagePauseLabel}) — click to Resume`
+                                  : activeModel.autoDvr
+                                    ? 'Auto-DVR ON for this model (click to turn off)'
+                                    : tierAutoDvr
+                                      ? `Auto-DVR active via Tier "${activeTierObj?.name}" (click to pin model-level Auto-DVR)`
+                                      : 'Toggle Auto-DVR (automatically record whenever Public Live, even off-screen)'
+                              }
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-medium border transition-colors ${
+                                stagePaused
+                                  ? 'bg-amber-500/20 border-amber-400/55 text-amber-200'
+                                  : effectiveDvr
+                                    ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                                    : 'bg-white/[0.06] border-white/15 text-slate-400 hover:text-white'
                               }`}
-                            />
-                            <span>
-                              {activeModel.autoDvr
-                                ? 'DVR ON'
-                                : tierAutoDvr
-                                  ? 'Tier DVR'
-                                  : 'DVR'}
-                            </span>
-                          </button>
+                            >
+                              <Radio
+                                className={`w-3 h-3 ${
+                                  stagePaused
+                                    ? 'text-amber-300'
+                                    : effectiveDvr
+                                      ? 'text-rose-400 animate-pulse'
+                                      : ''
+                                }`}
+                              />
+                              <span>
+                                {stagePaused
+                                  ? `Paused (${stagePauseLabel})`
+                                  : activeModel.autoDvr
+                                    ? 'DVR ON'
+                                    : tierAutoDvr
+                                      ? 'Tier DVR'
+                                      : 'DVR'}
+                              </span>
+                            </button>
+                            {effectiveDvr && !stagePaused && (
+                              <select
+                                value=""
+                                onChange={(e) => {
+                                  const ms = Number(e.target.value);
+                                  if (Number.isFinite(ms) && ms > 0) {
+                                    pauseModelAutoDvr(activeModel.id, ms);
+                                  }
+                                }}
+                                title="Pause Auto-DVR for a set duration"
+                                className="px-1.5 py-1 rounded-xl text-[11px] font-mono bg-white/[0.06] hover:bg-amber-500/20 border border-white/15 text-amber-200 cursor-pointer"
+                              >
+                                <option value="" disabled className="bg-[#161822]">
+                                  ⏱
+                                </option>
+                                {DVR_PAUSE_PRESETS.map((p) => (
+                                  <option key={p.label} value={p.durationMs} className="bg-[#161822] text-slate-100">
+                                    Pause {p.label}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+                          </div>
                         );
                       })()}
+
+                      <button
+                        type="button"
+                        onClick={() => toggleModelGeoProxy(activeModel.id)}
+                        title={
+                          activeModel.geoProxyFallback
+                            ? `Proxy Module Active${
+                                activeModel.preferredProxyRegion || activeModel.lastWorkingProxyRegion
+                                  ? ` (${activeModel.preferredProxyRegion || activeModel.lastWorkingProxyRegion})`
+                                  : ''
+                              } — click to disable geo-block proxy fallback`
+                            : 'Enable Proxy Module Geo-Block Fallback for this model'
+                        }
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border transition-colors ${
+                          activeModel.geoProxyFallback
+                            ? 'bg-orange-950/90 border-orange-400/60 text-orange-200'
+                            : 'bg-white/[0.06] border-white/15 text-slate-400 hover:text-orange-200'
+                        }`}
+                      >
+                        <Globe
+                          className={`w-3 h-3 ${
+                            activeModel.geoProxyFallback ? 'text-orange-300' : ''
+                          }`}
+                        />
+                        <span>{activeModel.geoProxyFallback ? 'Proxy' : 'Geo'}</span>
+                      </button>
+
+                      {activeModel.geoProxyFallback && (
+                        <div className="inline-flex items-center gap-1 rounded-full bg-orange-950/75 border border-orange-400/45 px-1.5 py-0.5">
+                          <select
+                            value={activeModel.preferredProxyRegion || ''}
+                            onChange={(e) => {
+                              const nextVal = e.target.value || undefined;
+                              setModelProxyRoute(activeModel.id, nextVal);
+                              setProxySwitchNonce((n) => n + 1);
+                              notify(
+                                nextVal
+                                  ? `Switched @${activeModel.username} proxy route to ${nextVal}`
+                                  : `Reset @${activeModel.username} proxy route to Auto (Lowest Ping)`,
+                                'info'
+                              );
+                            }}
+                            title="Switch preferred CB-Verified proxy route (auto-fails over if chosen proxy stalls)"
+                            className="bg-transparent text-[11px] font-mono text-orange-100 focus:outline-none max-w-[125px] cursor-pointer"
+                          >
+                            <option value="" className="bg-[#161822] text-slate-100">
+                              Auto ({stageActiveProxyId || activeModel.lastWorkingProxyRegion || 'Fastest'})
+                            </option>
+                            {[
+                              ...(proxyStatus?.customSlots ?? []).filter((s) => s.proxyUrl),
+                              ...(proxyStatus?.zoneSlots ?? []),
+                            ]
+                              .filter(
+                                (s) =>
+                                  s.eligibility === 'cb_verified' ||
+                                  s.id === activeModel.preferredProxyRegion ||
+                                  s.zoneId === activeModel.preferredProxyRegion
+                              )
+                              .map((slot) => (
+                                <option
+                                  key={slot.id}
+                                  value={slot.id}
+                                  className="bg-[#161822] text-slate-100"
+                                >
+                                  {slot.kind === 'custom'
+                                    ? `${slot.zoneLabel}${slot.pingMs ? ` · ${slot.pingMs}ms` : ''}`
+                                    : `${slot.zoneId}${slot.countryCode ? ` (${slot.countryCode})` : ''}${
+                                        slot.pingMs ? ` · ${slot.pingMs}ms` : ''
+                                      }`}
+                                </option>
+                              ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const verifiedRoutes = [
+                                ...(proxyStatus?.customSlots ?? []).filter(
+                                  (s) => s.eligibility === 'cb_verified' && Boolean(s.proxyUrl)
+                                ),
+                                ...(proxyStatus?.zoneSlots ?? []).filter(
+                                  (s) => s.eligibility === 'cb_verified' && Boolean(s.proxyUrl)
+                                ),
+                              ];
+                              const currentId =
+                                stageActiveProxyId ||
+                                activeModel.preferredProxyRegion ||
+                                activeModel.lastWorkingProxyRegion;
+                              if (verifiedRoutes.length > 1) {
+                                const curIdx = verifiedRoutes.findIndex((r) => r.id === currentId);
+                                const nextRoute = verifiedRoutes[(curIdx + 1) % verifiedRoutes.length];
+                                setModelProxyRoute(activeModel.id, nextRoute.id);
+                                notify(
+                                  `Switching @${activeModel.username} proxy to ${nextRoute.id}${
+                                    nextRoute.countryCode ? ` (${nextRoute.countryCode})` : ''
+                                  }`,
+                                  'info'
+                                );
+                              } else {
+                                notify(
+                                  `Rotating @${activeModel.username} to next available route...`,
+                                  'info'
+                                );
+                              }
+                              setProxySwitchNonce((n) => n + 1);
+                            }}
+                            title="Switch to next verified proxy route"
+                            className="p-0.5 rounded-full text-orange-300 hover:text-white hover:bg-orange-500/30 transition-colors"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
                     </>
                   )}
 
@@ -2471,7 +2635,13 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             : 'border-white/10 opacity-80'
                         } ${isFixedScrollTile ? 'aspect-video min-h-[240px]' : 'h-full min-h-0'}`}
                       >
-                        <div className="px-2 sm:px-3 py-1.5 bg-white/[0.03] backdrop-blur-md border-b border-white/[0.08] flex items-center justify-between gap-1.5 sm:gap-2 shrink-0">
+                        <div
+                          className={`px-2 sm:px-3 py-1.5 border-b border-white/[0.08] flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 ${
+                            wallModels.length > 4
+                              ? 'bg-[#0D1018]/90'
+                              : 'bg-white/[0.03] backdrop-blur-md'
+                          }`}
+                        >
                           <div className="flex items-center gap-1 sm:gap-1.5 min-w-0 flex-1">
                             <span
                               className="w-2 h-2 rounded-full shrink-0"
@@ -2490,6 +2660,18 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                             <span className="text-xs font-semibold text-white truncate min-w-0 flex-1">
                               {model.displayName || model.username}
                             </span>
+                            {model.geoProxyFallback && (
+                              <span
+                                title={
+                                  model.lastWorkingProxyRegion
+                                    ? `Proxy Module Enabled (${model.lastWorkingProxyRegion})`
+                                    : 'Proxy Module Geo-Block Fallback Enabled'
+                                }
+                                className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-orange-950/90 text-orange-200 border border-orange-400/60 shrink-0"
+                              >
+                                <Globe className="w-2.5 h-2.5 text-orange-300" />
+                              </span>
+                            )}
                             {tileLive && tileLive.numUsers > 0 && (
                               <span
                                 className={`watch-wall-tile-viewers text-[10px] text-emerald-300/90 shrink-0 ${
@@ -2592,6 +2774,7 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                               embedTemplate={data.settings.urlTemplates.livePreview}
                               reloadToken={reloadToken}
                               liveRoom={tileLive}
+                              preferredProxyId={model.preferredProxyRegion}
                               compact
                               showPipOverlay={false}
                             />
@@ -2665,6 +2848,9 @@ export const LiveMonitorView: React.FC<LiveMonitorViewProps> = ({
                 reloadToken={reloadToken}
                 liveRoom={activeLiveInfo}
                 showPipOverlay={false}
+                preferredProxyId={activeModel.preferredProxyRegion}
+                proxySwitchNonce={proxySwitchNonce}
+                onProxyRouteActive={(pid) => setStageActiveProxyId(pid)}
                 onToggleMute={toggleActiveMuted}
               />
               {stageShutterNonce > 0 && (

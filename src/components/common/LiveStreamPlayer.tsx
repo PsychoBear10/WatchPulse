@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { Camera, Lock, MonitorPlay, PictureInPicture2, RefreshCw, Tv } from 'lucide-react';
+import { Camera, Globe, Lock, MonitorPlay, PictureInPicture2, RefreshCw, Tv } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { LiveRoomInfo, LiveStreamResolveResult } from '../../types/models';
 import { buildLivePreviewUrl } from '../../utils/sanitizer';
@@ -24,8 +24,11 @@ interface LiveStreamPlayerProps {
   compact?: boolean;
   showPipOverlay?: boolean;
   showUnifiedHud?: boolean;
+  preferredProxyId?: string;
+  proxySwitchNonce?: number;
   onToggleMute?: () => void;
   onRequestReload?: () => void;
+  onProxyRouteActive?: (proxyId?: string, label?: string) => void;
   className?: string;
 }
 
@@ -36,6 +39,31 @@ const STREAM_RESOLVE_CACHE = new Map<
 const CACHE_TTL_MS = 20_000;
 const MAX_CACHE_ENTRIES = 100;
 const SWEEP_INTERVAL_MS = 30_000;
+
+// Queue compact Wall stream resolutions so opening Wall doesn't burst 24 requests at once (triggers CF 403)
+const MAX_COMPACT_RESOLVE_CONCURRENCY = 3;
+let compactResolvesInFlight = 0;
+const compactResolveQueue: Array<() => void> = [];
+
+function runWithCompactResolveGate<T>(fn: () => Promise<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const start = () => {
+      compactResolvesInFlight += 1;
+      fn()
+        .then(resolve, reject)
+        .finally(() => {
+          compactResolvesInFlight = Math.max(0, compactResolvesInFlight - 1);
+          const next = compactResolveQueue.shift();
+          if (next) next();
+        });
+    };
+    if (compactResolvesInFlight < MAX_COMPACT_RESOLVE_CONCURRENCY) {
+      start();
+    } else {
+      compactResolveQueue.push(start);
+    }
+  });
+}
 
 function sweepExpiredEntries() {
   const now = Date.now();
@@ -155,19 +183,30 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
   compact = false,
   showPipOverlay = true,
   showUnifiedHud = !compact,
+  preferredProxyId,
+  proxySwitchNonce = 0,
   onToggleMute,
   onRequestReload,
+  onProxyRouteActive,
   className = '',
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const lastReloadRef = useRef(reloadToken);
+  const lastProxyPrefRef = useRef<string | undefined>(preferredProxyId);
+  const lastProxySwitchNonceRef = useRef(proxySwitchNonce);
+  const activeProxyIdRef = useRef<string | undefined>(undefined);
+  const excludedProxyIdsRef = useRef<string[]>([]);
   const lastUsernameRef = useRef(username.trim().toLowerCase());
   const lastVideoOnlyRef = useRef(videoOnly);
   const mutedRef = useRef(muted);
   const activePlayingUserRef = useRef<string | null>(null);
   const hasActiveHlsRef = useRef(false);
+  const takeoverRetryRef = useRef<{ sessionKey: string; attempts: number }>({
+    sessionKey: '',
+    attempts: 0,
+  });
   const snapTimerRef = useRef<number | null>(null);
   const hudHideTimerRef = useRef<number | null>(null);
 
@@ -180,6 +219,7 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
 
   const [resolving, setResolving] = useState(videoOnly);
   const [hlsUrl, setHlsUrl] = useState<string | null>(null);
+  const [proxyRouteLabel, setProxyRouteLabel] = useState<string | null>(null);
   const [roomStatus, setRoomStatus] = useState<string | undefined>(
     liveRoom?.currentShow
   );
@@ -412,7 +452,42 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
     [bumpHud]
   );
 
+  const handleSwitchToNextProxy = useCallback(() => {
+    const cleanKey = username.trim().toLowerCase();
+    const curProxyId = activeProxyIdRef.current;
+    if (curProxyId && !excludedProxyIdsRef.current.includes(curProxyId)) {
+      excludedProxyIdsRef.current = [...excludedProxyIdsRef.current, curProxyId].slice(-5);
+    }
+    STREAM_RESOLVE_CACHE.delete(cleanKey);
+    setResolving(true);
+    setFallbackToWebview(false);
+    void desktopBridge
+      .resolveLiveStream(cleanKey, {
+        excludeProxyIds: excludedProxyIdsRef.current,
+      })
+      .then((res) => {
+        setCachedStreamResolve(cleanKey, res);
+        setResolving(false);
+        setRoomStatus(res.roomStatus);
+        activeProxyIdRef.current = res.proxyId;
+        onProxyRouteActive?.(res.proxyId, res.proxyRouteLabel);
+        if (res.ok && (res.proxyRelayUrl || res.hlsUrl)) {
+          setHlsUrl(res.proxyRelayUrl || res.hlsUrl || null);
+          setProxyRouteLabel(res.proxyRouteLabel ?? null);
+          setFallbackToWebview(false);
+        } else {
+          setHlsUrl(null);
+          setProxyRouteLabel(null);
+          setFallbackToWebview(
+            !compact && !['private', 'away', 'hidden', 'offline'].includes(res.roomStatus || '')
+          );
+        }
+      });
+    bumpHud();
+  }, [bumpHud, onProxyRouteActive, username]);
+
   const handleReload = useCallback(() => {
+    excludedProxyIdsRef.current = [];
     if (onRequestReload) {
       onRequestReload();
     } else {
@@ -482,23 +557,40 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
   // Resolve HLS stream URL when Video Only mode is enabled (guarded against live-feed poll churn)
   useEffect(() => {
     const cleanKey = username.trim().toLowerCase();
+    const prefChanged = lastProxyPrefRef.current !== preferredProxyId;
+    const switchTriggered = lastProxySwitchNonceRef.current !== proxySwitchNonce;
     const forceRefresh =
       lastReloadRef.current !== effectiveReloadToken ||
       lastUsernameRef.current !== cleanKey ||
-      lastVideoOnlyRef.current !== videoOnly;
+      lastVideoOnlyRef.current !== videoOnly ||
+      prefChanged ||
+      switchTriggered;
+
+    if (lastUsernameRef.current !== cleanKey || prefChanged) {
+      excludedProxyIdsRef.current = [];
+    }
 
     lastReloadRef.current = effectiveReloadToken;
     lastUsernameRef.current = cleanKey;
     lastVideoOnlyRef.current = videoOnly;
+    lastProxyPrefRef.current = preferredProxyId;
+    lastProxySwitchNonceRef.current = proxySwitchNonce;
+
+    if (prefChanged || switchTriggered) {
+      STREAM_RESOLVE_CACHE.delete(cleanKey);
+    }
 
     if (!videoOnly) {
       hasActiveHlsRef.current = false;
       activePlayingUserRef.current = null;
+      activeProxyIdRef.current = undefined;
       setResolving(false);
       setHlsUrl(null);
+      setProxyRouteLabel(null);
+      onProxyRouteActive?.(undefined, undefined);
       setQualityOptions([]);
       setStreamStats(null);
-      setFallbackToWebview(true);
+      setFallbackToWebview(!compact);
       return;
     }
 
@@ -526,13 +618,17 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
       const res = cached.result;
       setResolving(false);
       setRoomStatus(res.roomStatus ?? liveRoom?.currentShow);
-      if (res.ok && res.hlsUrl) {
-        setHlsUrl(res.hlsUrl);
+      activeProxyIdRef.current = res.proxyId;
+      onProxyRouteActive?.(res.proxyId, res.proxyRouteLabel);
+      if (res.ok && (res.proxyRelayUrl || res.hlsUrl)) {
+        setHlsUrl(res.proxyRelayUrl || res.hlsUrl || null);
+        setProxyRouteLabel(res.proxyRouteLabel ?? null);
         setFallbackToWebview(false);
       } else {
         setHlsUrl(null);
+        setProxyRouteLabel(null);
         setFallbackToWebview(
-          !['private', 'away', 'hidden', 'offline'].includes(res.roomStatus || '')
+          !compact && !['private', 'away', 'hidden', 'offline'].includes(res.roomStatus || '')
         );
       }
       return;
@@ -541,27 +637,53 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
     setResolving(true);
     setFallbackToWebview(false);
 
-    void desktopBridge.resolveLiveStream(cleanKey).then((res) => {
+    const resolveOpts =
+      preferredProxyId || excludedProxyIdsRef.current.length > 0
+        ? {
+            forceProxyId:
+              preferredProxyId && preferredProxyId !== 'auto' ? preferredProxyId : undefined,
+            excludeProxyIds:
+              excludedProxyIdsRef.current.length > 0 ? excludedProxyIdsRef.current : undefined,
+          }
+        : undefined;
+
+    const invokeResolve = () => desktopBridge.resolveLiveStream(cleanKey, resolveOpts);
+    const resolvePromise = compact ? runWithCompactResolveGate(invokeResolve) : invokeResolve();
+    void resolvePromise.then((res) => {
       if (cancelled) return;
       setCachedStreamResolve(cleanKey, res);
       setResolving(false);
       setRoomStatus(res.roomStatus ?? liveRoom?.currentShow);
-      if (res.ok && res.hlsUrl) {
-        setHlsUrl(res.hlsUrl);
+      activeProxyIdRef.current = res.proxyId;
+      onProxyRouteActive?.(res.proxyId, res.proxyRouteLabel);
+      if (res.ok && (res.proxyRelayUrl || res.hlsUrl)) {
+        setHlsUrl(res.proxyRelayUrl || res.hlsUrl || null);
+        setProxyRouteLabel(res.proxyRouteLabel ?? null);
         setFallbackToWebview(false);
       } else {
         setHlsUrl(null);
+        setProxyRouteLabel(null);
         const isExplicitNonPublic =
           res.roomStatus &&
           ['private', 'away', 'hidden', 'offline'].includes(res.roomStatus);
-        setFallbackToWebview(!isExplicitNonPublic);
+        // Never spawn heavy interactive Chromium webviews on compact Wall tiles
+        setFallbackToWebview(!compact && !isExplicitNonPublic);
       }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [effectiveReloadToken, liveRoom?.currentShow, username, videoOnly]);
+  }, [
+    compact,
+    effectiveReloadToken,
+    liveRoom?.currentShow,
+    onProxyRouteActive,
+    preferredProxyId,
+    proxySwitchNonce,
+    username,
+    videoOnly,
+  ]);
 
   // Mount hls.js onto <video> once hlsUrl resolves
   useEffect(() => {
@@ -584,12 +706,24 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
     hasActiveHlsRef.current = true;
 
     if (Hls.isSupported()) {
-      const hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: true,
-        backBufferLength: 15,
-        maxBufferLength: 12,
-      });
+      const hls = new Hls(
+        compact
+          ? {
+              enableWorker: false,
+              lowLatencyMode: false,
+              maxBufferLength: 6,
+              maxMaxBufferLength: 10,
+              backBufferLength: 6,
+              capLevelToPlayerSize: true,
+              startLevel: 0,
+            }
+          : {
+              enableWorker: true,
+              lowLatencyMode: true,
+              backBufferLength: 15,
+              maxBufferLength: 12,
+            }
+      );
       hlsRef.current = hls;
       hls.loadSource(hlsUrl);
       hls.attachMedia(video);
@@ -604,6 +738,20 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
               label: h > 0 ? `${h}p` : `L${idx + 1}`,
             });
           });
+          // Cap compact Wall HLS bitrate automatically (<= 480p / 360p) while keeping Stage uncapped
+          if (compact && data.levels.length > 1) {
+            let bestCapIdx = 0;
+            let bestCapHeight = 0;
+            data.levels.forEach((lv, idx) => {
+              const h = lv.height || 0;
+              if (h > 0 && h <= 480 && h >= bestCapHeight) {
+                bestCapHeight = h;
+                bestCapIdx = idx;
+              }
+            });
+            hls.autoLevelCapping = bestCapIdx;
+            hls.loadLevel = bestCapIdx;
+          }
         }
         setQualityOptions(levels.length > 1 ? levels : []);
         setActiveQualityIndex(-1);
@@ -619,7 +767,19 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
         hasActiveHlsRef.current = false;
         hls.destroy();
         hlsRef.current = null;
-        setFallbackToWebview(true);
+        // If playing over a proxy and it dropped/failed, automatically cascade to next verified proxy
+        const curProxyId = activeProxyIdRef.current;
+        if (
+          curProxyId &&
+          !excludedProxyIdsRef.current.includes(curProxyId) &&
+          excludedProxyIdsRef.current.length < 3
+        ) {
+          handleSwitchToNextProxy();
+          return;
+        }
+        if (!compact) {
+          setFallbackToWebview(true);
+        }
       });
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.muted = mutedRef.current;
@@ -627,7 +787,9 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
       void video.play().catch(() => {});
     } else {
       hasActiveHlsRef.current = false;
-      setFallbackToWebview(true);
+      if (!compact) {
+        setFallbackToWebview(true);
+      }
     }
 
     return () => {
@@ -637,7 +799,64 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
         hlsRef.current = null;
       }
     };
-  }, [fallbackToWebview, hlsUrl, username, videoOnly]);
+  }, [compact, fallbackToWebview, hlsUrl, username, videoOnly]);
+
+  // 5-second Zero-Disturbance Stream Takeover Watchdog:
+  // If native WatchPulse player hasn't taken over cleanly (or stalled with 0 decoded frames)
+  // within 5s, quietly probe/nudge once without disturbing healthy playback.
+  useEffect(() => {
+    if (!videoOnly) return;
+    const cleanKey = username.trim().toLowerCase();
+    const sessionKey = `${cleanKey}:${reloadToken}`;
+    if (takeoverRetryRef.current.sessionKey !== sessionKey) {
+      takeoverRetryRef.current = { sessionKey, attempts: 0 };
+    }
+    if (takeoverRetryRef.current.attempts >= 1) return;
+
+    const timer = window.setTimeout(() => {
+      if (takeoverRetryRef.current.sessionKey !== sessionKey) return;
+      if (takeoverRetryRef.current.attempts >= 1) return;
+
+      const normalized = String(roomStatus || '').trim().toLowerCase();
+      if (['private', 'away', 'hidden', 'offline'].includes(normalized)) {
+        return;
+      }
+
+      const vid = videoRef.current;
+      // Never touch a stream that is already decoding live frames smoothly
+      if (
+        !fallbackToWebview &&
+        hlsUrl &&
+        vid &&
+        vid.videoWidth > 0 &&
+        vid.readyState >= 2
+      ) {
+        return;
+      }
+
+      takeoverRetryRef.current.attempts = 1;
+      if (fallbackToWebview) {
+        // Quietly attempt native HLS takeover in background without flashing WebView
+        void desktopBridge.resolveLiveStream(cleanKey).then((res) => {
+          if (takeoverRetryRef.current.sessionKey !== sessionKey) return;
+          if (res.ok && (res.proxyRelayUrl || res.hlsUrl)) {
+            setCachedStreamResolve(cleanKey, res);
+            setRoomStatus(res.roomStatus ?? roomStatus);
+            setHlsUrl(res.proxyRelayUrl || res.hlsUrl || null);
+            setProxyRouteLabel(res.proxyRouteLabel ?? null);
+            setFallbackToWebview(false);
+          }
+        });
+      } else {
+        // Native HLS claimed takeover (or resolver still hung) with 0 decoded frames after 5s
+        setInternalReloadNonce((n) => n + 1);
+      }
+    }, 5000);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [fallbackToWebview, hlsUrl, reloadToken, roomStatus, username, videoOnly]);
 
   // Lightweight live stats & live-edge lag monitor for Stage HUD
   useEffect(() => {
@@ -695,7 +914,29 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
           />
         )}
 
-        {showUnifiedHud && !compact ? (
+        {proxyRouteLabel && !fallbackToWebview && (
+        <div
+          title={`Proxy Route Active: ${proxyRouteLabel}`}
+          className="absolute top-2.5 left-2.5 z-20 inline-flex items-center gap-1 p-1 rounded-full bg-amber-950/75 text-amber-300 border border-amber-400/50 backdrop-blur-sm shadow-md"
+        >
+          <Globe className="w-3 h-3 text-amber-300 shrink-0" />
+          {!compact && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleSwitchToNextProxy();
+              }}
+              title={`Route: ${proxyRouteLabel} — click to switch to next CB-Verified proxy`}
+              className="hidden group-hover:inline-flex items-center p-0.5 text-amber-200 hover:text-white cursor-pointer"
+            >
+              <RefreshCw className="w-2.5 h-2.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {showUnifiedHud && !compact ? (
           <WatchPulsePlayerHud
             mode="webview"
             visible={hudVisible}
@@ -806,6 +1047,28 @@ export const LiveStreamPlayer: React.FC<LiveStreamPlayerProps> = ({
           aria-hidden="true"
           className="animate-shutter-flash absolute inset-0 pointer-events-none z-20"
         />
+      )}
+
+      {proxyRouteLabel && !fallbackToWebview && (
+        <div
+          title={`Proxy Route Active: ${proxyRouteLabel}`}
+          className="absolute top-2.5 left-2.5 z-20 inline-flex items-center gap-1 p-1 rounded-full bg-amber-950/75 text-amber-300 border border-amber-400/50 backdrop-blur-sm shadow-md"
+        >
+          <Globe className="w-3 h-3 text-amber-300 shrink-0" />
+          {!compact && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleSwitchToNextProxy();
+              }}
+              title={`Route: ${proxyRouteLabel} — click to switch to next CB-Verified proxy`}
+              className="hidden group-hover:inline-flex items-center p-0.5 text-amber-200 hover:text-white cursor-pointer"
+            >
+              <RefreshCw className="w-2.5 h-2.5" />
+            </button>
+          )}
+        </div>
       )}
 
       {showUnifiedHud && !compact ? (

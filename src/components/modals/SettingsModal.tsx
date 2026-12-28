@@ -11,6 +11,7 @@ import {
   FileText,
   Film,
   FolderOpen,
+  Globe,
   HardDrive,
   Link2,
   Minus,
@@ -51,6 +52,8 @@ import {
   sanitizeBackgroundPreset,
   sanitizeThemePalette,
 } from '../../utils/themePalettes';
+import { MarkdownLite } from '../common/MarkdownLite';
+import { ProxyModuleTab } from '../settings/ProxyModuleTab';
 import { SlidingPillTrack } from '../common/SlidingPillTrack';
 import { buildFeedPageUrl, extractRoomsFromPayload } from '../../utils/liveFeed';
 import {
@@ -67,7 +70,7 @@ import {
 import { ModalShell } from '../common/ModalShell';
 import { TierPlaylistManagerPanel } from '../common/TierPlaylistManagerPanel';
 
-export type SettingsTab = 'general' | 'playlists' | 'live' | 'advanced';
+export type SettingsTab = 'general' | 'playlists' | 'live' | 'proxy' | 'advanced';
 
 interface SettingsModalProps {
   open: boolean;
@@ -458,6 +461,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {tabButton('general', 'General', <Sliders className="w-3.5 h-3.5" />)}
           {tabButton('playlists', 'Playlists, Strikes & Review', <SlidersHorizontal className="w-3.5 h-3.5" />)}
           {tabButton('live', 'Live, DVR & Snapshots', <Radio className="w-3.5 h-3.5" />)}
+          {tabButton('proxy', 'Proxy Module', <Globe className="w-3.5 h-3.5" />)}
           {tabButton('advanced', 'Advanced', <Wrench className="w-3.5 h-3.5" />)}
         </SlidingPillTrack>
 
@@ -1332,9 +1336,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <div className="font-semibold">{updateInfo.releaseTitle}</div>
                     )}
                     {updateInfo.releaseNotes && (
-                      <div className="text-emerald-200/80 whitespace-pre-line line-clamp-4 font-sans">
-                        {updateInfo.releaseNotes}
-                      </div>
+                      <MarkdownLite
+                        compact
+                        text={updateInfo.releaseNotes}
+                        className="line-clamp-4 overflow-hidden text-emerald-100/90"
+                      />
                     )}
                   </div>
                 )}
@@ -1696,7 +1702,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         )}
 
-        {/* Tab 4: Advanced Technical Settings */}
+        {tab === 'proxy' && (
+          <ProxyModuleTab
+            open={open && tab === 'proxy'}
+            proxyModule={data.settings.proxyModule}
+            onUpdateProxyModule={(next) => updateSettings({ proxyModule: next })}
+          />
+        )}
+
+        {/* Tab 5: Advanced Technical Settings */}
         {tab === 'advanced' && (
           <div key="settings-advanced" className="space-y-4 animate-panel-enter">
             {/* Windows System Tray & Startup Behaviour */}
@@ -1951,6 +1965,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <option value="stop">Stop &amp; Alert (Never Auto-Delete)</option>
                     <option value="prune_oldest">Auto-Prune Oldest Unstarred Files</option>
                   </select>
+                </div>
+
+                <div>
+                  <label
+                    className="block text-[11px] text-slate-400 mb-1"
+                    title="Auto-purge shields the newest N unstarred recordings per model (starred excluded). Can also be overridden per model in Vault."
+                  >
+                    Protected Recordings / Model (Excl. Starred)
+                  </label>
+                  <DraftNumberInput
+                    min={0}
+                    max={500}
+                    fallback={0}
+                    value={dvrCfg.defaultMinProtectedRecordings ?? 0}
+                    onCommit={(val) => updateDvr({ defaultMinProtectedRecordings: val })}
+                    className="studio-input text-xs"
+                  />
                 </div>
 
                 {dvrCfg.backupReminderEnabled !== false && (

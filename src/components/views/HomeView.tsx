@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Clock,
   FolderArchive,
+  Globe,
   Lock,
   MonitorPlay,
   Plus,
@@ -40,6 +41,10 @@ import {
 } from '../../utils/review';
 import { collectTagCounts, matchesModelQuery, modelHasTag } from '../../utils/tagSearch';
 import { useChunkedRenderLimit, usePersistedState } from '../../utils/viewState';
+import {
+  formatDvrPauseRemaining,
+  DVR_PAUSE_PRESETS,
+} from '../../utils/dvrPause';
 import {
   StoryboardHoverOverlay,
   buildVaultScrubByUserMap,
@@ -82,6 +87,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
     notify,
     moveModelToTier,
     toggleModelAutoDvr,
+    pauseModelAutoDvr,
   } = useAppStore();
 
   const [search, setSearch] = usePersistedState('home.search', '');
@@ -785,6 +791,18 @@ export const HomeView: React.FC<HomeViewProps> = ({
                               <Lock className="w-2.5 h-2.5" />
                             </span>
                           )}
+                          {model.geoProxyFallback && (
+                            <span
+                              title={
+                                model.lastWorkingProxyRegion
+                                  ? `Proxy Module Enabled (Last Route: ${model.lastWorkingProxyRegion})`
+                                  : 'Proxy Module Geo-Block Fallback Enabled'
+                              }
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-orange-950/90 text-orange-200 border border-orange-400/60 backdrop-blur-md"
+                            >
+                              <Globe className="w-2.5 h-2.5 text-orange-300" />
+                            </span>
+                          )}
                           {usual.isUsuallyLiveNow && (
                             <span
                               title={usual.label}
@@ -936,50 +954,89 @@ export const HomeView: React.FC<HomeViewProps> = ({
                             </button>
                             {desktopBridge.isElectron() && (() => {
                               const globalDvrOn = Boolean(data.settings.dvr?.enabled);
+                              const modelPausedRem = formatDvrPauseRemaining(model.autoDvrPausedUntil);
+                              const isModelPaused = Boolean(modelPausedRem);
                               const dvrBlocked = !globalDvrOn || Boolean(dvrStatus?.pausedByGuardrail);
                               return (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    if (!model.autoDvr && tier.autoDvr) {
-                                      notify(
-                                        `@${model.username} already inherits Auto-DVR from Tier "${tier.name}". Turn off Tier Auto-DVR in Tiers or move tiers to exclude her.`,
-                                        'info'
-                                      );
-                                      return;
+                                <div className="relative group/dvr flex items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (isModelPaused) {
+                                        pauseModelAutoDvr(model.id, null);
+                                        return;
+                                      }
+                                      if (!model.autoDvr && tier.autoDvr) {
+                                        notify(
+                                          `@${model.username} already inherits Auto-DVR from Tier "${tier.name}". Hover or pick a Pause timer to pause temporarily.`,
+                                          'info'
+                                        );
+                                        return;
+                                      }
+                                      const nextEnabled = !model.autoDvr;
+                                      toggleModelAutoDvr(model.id);
+                                      if (nextEnabled && !globalDvrOn) {
+                                        notify(
+                                          `Armed model Auto-DVR for @${model.username}, but Global Auto-DVR is currently OFF in Settings -> DVR & Vault.`,
+                                          'warning'
+                                        );
+                                      }
+                                    }}
+                                    title={
+                                      isModelPaused
+                                        ? `DVR Paused (${modelPausedRem}) — click to Resume immediately`
+                                        : !globalDvrOn && isAutoDvr
+                                          ? 'Auto-DVR Armed (Global Auto-DVR is OFF in Settings)'
+                                          : dvrStatus?.pausedByGuardrail && isAutoDvr
+                                            ? `Auto-DVR Armed (${dvrStatus.pausedByGuardrail})`
+                                            : model.autoDvr
+                                              ? 'Auto-DVR Enabled (click to turn off)'
+                                              : isAutoDvr
+                                                ? `Auto-DVR Active via Tier "${tier.name}"`
+                                                : 'Enable Auto-DVR for this model'
                                     }
-                                    const nextEnabled = !model.autoDvr;
-                                    toggleModelAutoDvr(model.id);
-                                    if (nextEnabled && !globalDvrOn) {
-                                      notify(
-                                        `Armed model Auto-DVR for @${model.username}, but Global Auto-DVR is currently OFF in Settings -> DVR & Vault.`,
-                                        'warning'
-                                      );
-                                    }
-                                  }}
-                                  title={
-                                    !globalDvrOn && isAutoDvr
-                                      ? 'Auto-DVR Armed (Global Auto-DVR is OFF in Settings)'
-                                      : dvrStatus?.pausedByGuardrail && isAutoDvr
-                                        ? `Auto-DVR Armed (${dvrStatus.pausedByGuardrail})`
-                                        : model.autoDvr
-                                          ? 'Auto-DVR Enabled (click to turn off)'
-                                          : isAutoDvr
-                                            ? `Auto-DVR Active via Tier "${tier.name}"`
-                                            : 'Enable Auto-DVR for this model'
-                                  }
-                                  className={`p-1.5 rounded-lg border transition-all ${
-                                    isAutoDvr && dvrBlocked
-                                      ? 'bg-amber-500/20 border-amber-400/45 text-amber-300'
-                                      : model.autoDvr
-                                        ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
-                                        : isAutoDvr
-                                          ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300'
-                                          : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/10 text-slate-400 hover:text-white'
-                                  }`}
-                                >
-                                  <Video className="w-3.5 h-3.5" />
-                                </button>
+                                    className={`inline-flex items-center gap-1 p-1.5 rounded-lg border transition-all ${
+                                      isModelPaused
+                                        ? 'bg-amber-500/20 border-amber-400/55 text-amber-200 px-2'
+                                        : isAutoDvr && dvrBlocked
+                                          ? 'bg-amber-500/20 border-amber-400/45 text-amber-300'
+                                          : model.autoDvr
+                                            ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-300'
+                                            : isAutoDvr
+                                              ? 'bg-cyan-500/15 border-cyan-400/40 text-cyan-300'
+                                              : 'bg-white/[0.06] hover:bg-white/[0.12] border-white/10 text-slate-400 hover:text-white'
+                                    }`}
+                                  >
+                                    <Video className="w-3.5 h-3.5" />
+                                    {isModelPaused && (
+                                      <span className="text-[10px] font-mono font-semibold whitespace-nowrap">
+                                        {modelPausedRem}
+                                      </span>
+                                    )}
+                                  </button>
+                                  {isAutoDvr && !isModelPaused && (
+                                    <select
+                                      value=""
+                                      onChange={(e) => {
+                                        const ms = Number(e.target.value);
+                                        if (Number.isFinite(ms) && ms > 0) {
+                                          pauseModelAutoDvr(model.id, ms);
+                                        }
+                                      }}
+                                      title="Pause DVR for this model for a set duration"
+                                      className="w-5 h-7 rounded-lg bg-white/[0.06] hover:bg-amber-500/20 border border-white/10 text-[10px] text-amber-200 cursor-pointer text-center"
+                                    >
+                                      <option value="" disabled className="bg-[#161822]">
+                                        ⏱
+                                      </option>
+                                      {DVR_PAUSE_PRESETS.map((p) => (
+                                        <option key={p.label} value={p.durationMs} className="bg-[#161822] text-slate-100">
+                                          Pause {p.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  )}
+                                </div>
                               );
                             })()}
                           </div>

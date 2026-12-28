@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { desktopBridge } from '../../services/bridge';
 import { GitHubUpdateCheckResult } from '../../types/models';
+import { MarkdownLite } from '../common/MarkdownLite';
 import { ModalShell } from '../common/ModalShell';
 
 interface ReleaseNotesModalProps {
@@ -149,9 +150,7 @@ export const ReleaseNotesModal: React.FC<ReleaseNotesModalProps> = ({
             </h4>
           </div>
           {updateInfo?.releaseNotes ? (
-            <div className="text-xs text-slate-300 whitespace-pre-wrap leading-relaxed font-sans">
-              {updateInfo.releaseNotes}
-            </div>
+            <MarkdownLite text={updateInfo.releaseNotes} />
           ) : (
             <p className="text-xs text-slate-400">
               No detailed changelog markdown was published on GitHub for this release tag. Use Open GitHub Releases below to inspect assets and commits.

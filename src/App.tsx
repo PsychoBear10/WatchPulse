@@ -303,51 +303,6 @@ const StudioShell: React.FC = () => {
             />
           </div>
         )}
-        {(activeView === 'live' || Boolean(backgroundStageModel)) && (
-          <div
-            aria-hidden={activeView !== 'live'}
-            className={
-              activeView === 'live'
-                ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
-                : 'fixed inset-0 opacity-0 pointer-events-none -z-10 flex flex-col overflow-hidden'
-            }
-          >
-            <LiveMonitorView
-              selectedModelId={activeLiveModelId}
-              onSelectModel={setActiveLiveModelId}
-              backgroundStageEnabled={backgroundStageEnabled}
-              onSetBackgroundStage={setBackgroundStageEnabled}
-              forceStageNonce={returnStageNonce}
-              onConsumeForceStage={() => setReturnStageNonce(0)}
-              onEditModel={(model) => setEditingModelId(model.id)}
-              onOpenTierManager={() => setTierManagerOpen(true)}
-              onOpenImport={() => setImportOpen(true)}
-              onOpenScheduleMatrix={() => setScheduleMatrixOpen(true)}
-              onJumpToResortDue={() => {
-                navigateView('sorter', () => updateSettings({ deckSourceFilter: '__due__' }));
-              }}
-              returnLabel={
-                returnViewFromLive === 'home'
-                  ? 'Back to Home'
-                  : returnViewFromLive === 'sorter'
-                    ? 'Back to Triage'
-                    : returnViewFromLive === 'kanban'
-                      ? 'Back to Board'
-                      : returnViewFromLive === 'grid'
-                        ? 'Back to Grid'
-                        : null
-              }
-              onReturnBack={
-                returnViewFromLive
-                  ? () => {
-                      const dest = returnViewFromLive;
-                      navigateView(dest, () => setReturnViewFromLive(null));
-                    }
-                  : undefined
-              }
-            />
-          </div>
-        )}
         {activeView === 'home' && (
           <div key="view-home" className="flex-1 flex flex-col min-h-0 overflow-hidden">
             <HomeView
@@ -377,6 +332,62 @@ const StudioShell: React.FC = () => {
           </div>
         )}
         </AppErrorBoundary>
+
+        {/* Dedicated persistent boundary so switching tabs never unmounts active Background Stage */}
+        {(activeView === 'live' || Boolean(backgroundStageModel)) && (
+          <AppErrorBoundary
+            key="view-boundary-live-stage"
+            scope="Live Monitor Stage"
+            onReset={() => {
+              setBackgroundStageEnabled(false);
+              setActiveView('home');
+            }}
+          >
+            <div
+              aria-hidden={activeView !== 'live'}
+              className={
+                activeView === 'live'
+                  ? 'flex-1 flex flex-col min-h-0 overflow-hidden'
+                  : 'fixed inset-0 opacity-[0.001] pointer-events-none -z-10 flex flex-col overflow-hidden'
+              }
+            >
+              <LiveMonitorView
+                selectedModelId={activeLiveModelId}
+                onSelectModel={setActiveLiveModelId}
+                backgroundStageEnabled={backgroundStageEnabled}
+                onSetBackgroundStage={setBackgroundStageEnabled}
+                forceStageNonce={returnStageNonce}
+                onConsumeForceStage={() => setReturnStageNonce(0)}
+                onEditModel={(model) => setEditingModelId(model.id)}
+                onOpenTierManager={() => setTierManagerOpen(true)}
+                onOpenImport={() => setImportOpen(true)}
+                onOpenScheduleMatrix={() => setScheduleMatrixOpen(true)}
+                onJumpToResortDue={() => {
+                  navigateView('sorter', () => updateSettings({ deckSourceFilter: '__due__' }));
+                }}
+                returnLabel={
+                  returnViewFromLive === 'home'
+                    ? 'Back to Home'
+                    : returnViewFromLive === 'sorter'
+                      ? 'Back to Triage'
+                      : returnViewFromLive === 'kanban'
+                        ? 'Back to Board'
+                        : returnViewFromLive === 'grid'
+                          ? 'Back to Grid'
+                          : null
+                }
+                onReturnBack={
+                  returnViewFromLive
+                    ? () => {
+                        const dest = returnViewFromLive;
+                        navigateView(dest, () => setReturnViewFromLive(null));
+                      }
+                    : undefined
+                }
+              />
+            </div>
+          </AppErrorBoundary>
+        )}
       </main>
 
       {/* Modals */}

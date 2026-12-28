@@ -87,6 +87,7 @@ const SOURCE_ORDER: Array<{ id: ActivitySyncSourceId; label: string }> = [
   { id: 'webcamstats', label: 'WebCamStats' },
   { id: 'statbate', label: 'Statbate' },
   { id: 'cbexplorer', label: 'CBExplorer' },
+  { id: 'cbhours', label: 'CBHours' },
 ];
 
 function formatCompactBytes(bytes: number): string {
@@ -729,7 +730,7 @@ export function computeCaseFileAnalytics(params: {
   if (model.activitySyncedAt) {
     intelFlags.push({
       severity: activeSourceCount >= 2 ? 'verified' : 'info',
-      code: `TELEMETRY VERIFIED · ${activeSourceCount}/4 SOURCES`,
+      code: `TELEMETRY VERIFIED · ${activeSourceCount}/${verifiedSources.length} SOURCES`,
       message:
         model.activitySyncSummary?.trim() ||
         `Verified via ${verifiedSources.filter((s) => s.active).map((s) => s.label).join(', ') || 'Local Tracker'}.`,

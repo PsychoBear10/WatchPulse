@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import {
   DEFAULT_DVR_SETTINGS,
+  DEFAULT_PROXY_MODULE_SETTINGS,
   DEFAULT_SNAPSHOT_SETTINGS,
   DEFAULT_TRAY_SETTINGS,
   createDefaultAppData,
@@ -28,6 +29,7 @@ import {
   LiveRoomInfo,
   ModelRecord,
   MultiSourceModelTelemetry,
+  ProxyModuleStatusSnapshot,
   ReviewVerdictAction,
   SnapshotCapturedEvent,
   StrikeSource,
@@ -243,9 +245,13 @@ interface AppContextValue {
 
   // v4.0 DVR, Vault & Smart Snapshot controls
   dvrStatus: DvrStatusSnapshot | null;
+  proxyStatus: ProxyModuleStatusSnapshot | null;
   activeRecordingsByUsername: Record<string, ActiveRecordingStatus>;
   activeVodDownloads: ActiveExternalVodDownload[];
   toggleModelAutoDvr: (modelId: string) => void;
+  pauseModelAutoDvr: (modelId: string, durationMs: number | null) => void;
+  toggleModelGeoProxy: (modelId: string) => void;
+  setModelProxyRoute: (modelId: string, preferredProxyRegion?: string) => void;
   toggleTierAutoDvr: (tierId: string) => void;
   setModelPrimaryThumbnail: (modelId: string, mediaUrl: string, pin?: boolean) => void;
   unpinModelPrimaryThumbnail: (modelId: string) => void;
@@ -377,6 +383,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     totalFeedRooms: 0,
   });
   const [dvrStatus, setDvrStatus] = useState<DvrStatusSnapshot | null>(null);
+  const [proxyStatus, setProxyStatus] = useState<ProxyModuleStatusSnapshot | null>(null);
   const [activeVodDownloads, setActiveVodDownloads] = useState<
     ActiveExternalVodDownload[]
   >([]);
@@ -421,6 +428,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   const pollSeqRef = useRef(0);
   const initialPollDoneRef = useRef(false);
   const liveRoomsRef = useRef<Record<string, LiveRoomInfo>>({});
+  const liveMissStreakRef = useRef<Map<string, number>>(new Map());
   const liveViewerSpikesRef = useRef<
     Map<string, { baseline: number; lastSpikeMs: number }>
   >(new Map());
@@ -2060,7 +2068,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           loading: false,
           lastPolledAt: nowIso,
           error: fetchError,
-          totalMatched: 0,
+          totalMatched: Object.keys(liveRoomsRef.current).length,
           totalFeedRooms: 0,
           lastStatus,
         });
@@ -2068,6 +2076,52 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           notify(`Live feed check: ${fetchError}`, 'warning');
         }
         return;
+      }
+
+      // Layer 1 Cloudflare / Sudden-Drop Shield:
+      // 1) If upstream failed or returned an anomalous empty HTTP 200 payload while models were live,
+      //    preserve previous live rooms cleanly instead of wiping Grid/Wall.
+      // 2) Require 2 consecutive missed polls before flipping a previously live room offline.
+      const prevLiveEntries = Object.entries(liveRoomsRef.current);
+      const suspiciousEmptyFeed =
+        !fetchError && totalFeedRooms === 0 && prevLiveEntries.length >= 2;
+      if (fetchError || suspiciousEmptyFeed) {
+        for (const [uname, prevRoom] of prevLiveEntries) {
+          if (trackedUsernames.has(uname) && !matchedMap[uname]) {
+            matchedMap[uname] = prevRoom;
+          }
+        }
+        desktopBridge.writeDiagnosticLog({
+          level: 'WARN',
+          source: 'feed',
+          event: suspiciousEmptyFeed
+            ? 'Preserved direct live rooms on anomalous empty feed payload'
+            : 'Preserved direct live rooms during upstream feed error',
+          details: {
+            error: fetchError || 'empty roomlist',
+            lastStatus,
+            preservedTotal: Object.keys(matchedMap).length,
+          },
+        });
+      } else {
+        for (const uname of Object.keys(matchedMap)) {
+          liveMissStreakRef.current.set(uname, 0);
+        }
+        for (const [uname, prevRoom] of prevLiveEntries) {
+          if (!trackedUsernames.has(uname)) {
+            liveMissStreakRef.current.delete(uname);
+            continue;
+          }
+          if (!matchedMap[uname]) {
+            const misses = (liveMissStreakRef.current.get(uname) ?? 0) + 1;
+            if (misses < 2) {
+              liveMissStreakRef.current.set(uname, misses);
+              matchedMap[uname] = prevRoom;
+            } else {
+              liveMissStreakRef.current.delete(uname);
+            }
+          }
+        }
       }
 
       // Filter matchedMap against latest active models to protect against deleted models during async polling
@@ -2526,7 +2580,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         username: m.username,
         tierId: m.tierId,
         autoDvr: m.autoDvr,
+        autoDvrPausedUntil: m.autoDvrPausedUntil,
         dvrQualityCap: m.dvrQualityCap,
+        minProtectedRecordings: m.minProtectedRecordings,
+        geoProxyFallback: m.geoProxyFallback,
+        preferredProxyRegion: m.preferredProxyRegion,
+        lastWorkingProxyRegion: m.lastWorkingProxyRegion,
         thumbnailPinned: m.thumbnailPinned,
         thumbnail: m.thumbnail,
       })),
@@ -2540,6 +2599,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         dvr: data.settings.dvr ?? DEFAULT_DVR_SETTINGS,
         snapshots: data.settings.snapshots ?? DEFAULT_SNAPSHOT_SETTINGS,
         tray: data.settings.tray ?? DEFAULT_TRAY_SETTINGS,
+        proxyModule: data.settings.proxyModule ?? DEFAULT_PROXY_MODULE_SETTINGS,
       },
       liveRooms: liveRoomsByUsername,
     };
@@ -2547,7 +2607,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     void desktopBridge.syncDvrState(payload).then((status) => {
       if (status && seq === dvrSyncSeqRef.current) setDvrStatus(status);
     });
-  }, [data.models, data.settings.dvr, data.settings.snapshots, data.settings.tray, data.tiers, isLoaded, liveRoomsByUsername]);
+  }, [
+    data.models,
+    data.settings.dvr,
+    data.settings.proxyModule,
+    data.settings.snapshots,
+    data.settings.tray,
+    data.tiers,
+    isLoaded,
+    liveRoomsByUsername,
+  ]);
 
   // Listen to Electron DVR/Snapshot/Recovery events
   useEffect(() => {
@@ -2555,12 +2624,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     void desktopBridge.getDvrStatus().then((status) => {
       if (status) setDvrStatus(status);
     });
+    void desktopBridge.getProxyStatus().then((snap) => {
+      if (snap) setProxyStatus(snap);
+    });
     void desktopBridge.getExternalVodDownloads().then((list) => {
       if (Array.isArray(list)) setActiveVodDownloads(list);
     });
 
     const unsubStatus = desktopBridge.onDvrStatusChanged((status) => {
       setDvrStatus(status);
+    });
+    const unsubProxyStatus = desktopBridge.onProxyStatusChanged((snap) => {
+      setProxyStatus(snap);
     });
     const unsubVodDownloads = desktopBridge.onExternalVodDownloadsChanged((list) => {
       if (Array.isArray(list)) setActiveVodDownloads(list);
@@ -2613,13 +2688,30 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       setUpdateInfo(info);
     });
 
+    const unsubProxyRoute = desktopBridge.onProxyRouteLearned(({ username, proxyRegionId }) => {
+      const targetKey = sanitizeUsername(username);
+      setData((prev) => {
+        let changed = false;
+        const models = prev.models.map((m) => {
+          if (sanitizeUsername(m.username) === targetKey && m.lastWorkingProxyRegion !== proxyRegionId) {
+            changed = true;
+            return { ...m, lastWorkingProxyRegion: proxyRegionId };
+          }
+          return m;
+        });
+        return changed ? { ...prev, models } : prev;
+      });
+    });
+
     return () => {
       unsubStatus();
+      unsubProxyStatus();
       unsubVodDownloads();
       unsubFinished();
       unsubSnap();
       unsubRecovery();
       unsubUpdates();
+      unsubProxyRoute();
     };
   }, [commitData, notify]);
 
@@ -2667,7 +2759,85 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         ...prev,
         models: prev.models.map((m) =>
           m.id === modelId
-            ? { ...m, autoDvr: !m.autoDvr, updatedAt: new Date().toISOString() }
+            ? {
+                ...m,
+                autoDvr: !m.autoDvr,
+                autoDvrPausedUntil: undefined,
+                updatedAt: new Date().toISOString(),
+              }
+            : m
+        ),
+      }));
+    },
+    [commitData]
+  );
+
+  const pauseModelAutoDvr = useCallback(
+    (modelId: string, durationMs: number | null) => {
+      let targetName = '';
+      let nextIso: string | undefined;
+      if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0) {
+        nextIso = new Date(Date.now() + durationMs).toISOString();
+      }
+      commitData((prev) => ({
+        ...prev,
+        models: prev.models.map((m) => {
+          if (m.id !== modelId) return m;
+          targetName = m.displayName || m.username;
+          return {
+            ...m,
+            autoDvrPausedUntil: nextIso,
+            updatedAt: new Date().toISOString(),
+          };
+        }),
+      }));
+      if (targetName) {
+        if (nextIso && durationMs) {
+          const mins = Math.round(durationMs / 60_000);
+          const durLabel = mins >= 60 ? `${Math.round(mins / 60)}h` : `${mins}m`;
+          notify(`Paused DVR for @${targetName} for ${durLabel}.`, 'info');
+        } else {
+          notify(`Resumed Auto-DVR for @${targetName}.`, 'success');
+        }
+      }
+    },
+    [commitData, notify]
+  );
+
+  const toggleModelGeoProxy = useCallback(
+    (modelId: string) => {
+      commitData((prev) => ({
+        ...prev,
+        models: prev.models.map((m) =>
+          m.id === modelId
+            ? {
+                ...m,
+                geoProxyFallback: !m.geoProxyFallback,
+                updatedAt: new Date().toISOString(),
+              }
+            : m
+        ),
+      }));
+    },
+    [commitData]
+  );
+
+  const setModelProxyRoute = useCallback(
+    (modelId: string, preferredProxyRegion?: string) => {
+      const cleanRoute =
+        preferredProxyRegion && preferredProxyRegion.trim().toLowerCase() !== 'auto'
+          ? preferredProxyRegion.trim()
+          : undefined;
+      commitData((prev) => ({
+        ...prev,
+        models: prev.models.map((m) =>
+          m.id === modelId
+            ? {
+                ...m,
+                geoProxyFallback: true,
+                preferredProxyRegion: cleanRoute,
+                updatedAt: new Date().toISOString(),
+              }
             : m
         ),
       }));
@@ -3138,9 +3308,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       restoreBackupData,
       loadDemoModels,
       dvrStatus,
+      proxyStatus,
       activeRecordingsByUsername,
       activeVodDownloads,
       toggleModelAutoDvr,
+      pauseModelAutoDvr,
+      toggleModelGeoProxy,
+      setModelProxyRoute,
       toggleTierAutoDvr,
       setModelPrimaryThumbnail,
       unpinModelPrimaryThumbnail,
@@ -3208,9 +3382,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       restoreBackupData,
       loadDemoModels,
       dvrStatus,
+      proxyStatus,
       activeRecordingsByUsername,
       activeVodDownloads,
       toggleModelAutoDvr,
+      pauseModelAutoDvr,
+      toggleModelGeoProxy,
+      setModelProxyRoute,
       toggleTierAutoDvr,
       setModelPrimaryThumbnail,
       unpinModelPrimaryThumbnail,

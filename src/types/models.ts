@@ -153,7 +153,12 @@ export interface ModelRecord {
   activitySyncSummary?: string;
   manualActivityStats?: ManualActivityStats;
   autoDvr?: boolean;
+  autoDvrPausedUntil?: string;
   dvrQualityCap?: DvrQualityCap;
+  minProtectedRecordings?: number;
+  geoProxyFallback?: boolean;
+  preferredProxyRegion?: string;
+  lastWorkingProxyRegion?: string;
   thumbnailPinned?: boolean;
   strikeScore?: number;
   strikeHistory?: ModelStrikeEntry[];
@@ -199,6 +204,114 @@ export type DvrQualityCap = 'source' | '1080p' | '720p' | '480p';
 export type DvrDiskCapPolicy = 'stop' | 'prune_oldest';
 export type SnapshotScope = 'all' | 'tiers' | 'off';
 
+export type ProxyBaseZoneId =
+  | 'AS-IN'
+  | 'AS-SEA'
+  | 'AS-ME'
+  | 'AS-CA'
+  | 'EU'
+  | 'NA'
+  | 'SA'
+  | 'EA/O';
+
+export type ProxyZoneId =
+  | 'AS-IN-1'
+  | 'AS-IN-2'
+  | 'AS-SEA-1'
+  | 'AS-SEA-2'
+  | 'AS-ME-1'
+  | 'AS-ME-2'
+  | 'AS-CA-1'
+  | 'AS-CA-2'
+  | 'EU-1'
+  | 'EU-2'
+  | 'NA-1'
+  | 'NA-2'
+  | 'SA-1'
+  | 'SA-2'
+  | 'EA/O-1'
+  | 'EA/O-2';
+
+export type ProxyEligibilityStatus =
+  | 'cb_verified'
+  | 'cf_blocked'
+  | 'age_gated'
+  | 'offline'
+  | 'probing'
+  | 'untested';
+
+export interface CustomProxyEntry {
+  id: string;
+  url: string;
+  label?: string;
+  enabled: boolean;
+}
+
+export interface ProxyNodeDiagnostic {
+  id: string;
+  kind: 'zone' | 'custom';
+  zoneId?: ProxyZoneId;
+  zoneLabel: string;
+  proxyUrl: string;
+  protocol:
+    | 'http'
+    | 'https'
+    | 'socks4'
+    | 'socks5'
+    | 'vless'
+    | 'trojan'
+    | 'shadowsocks'
+    | 'vmess'
+    | 'hysteria2'
+    | 'wireguard'
+    | 'psiphon';
+  transportLabel?: string;
+  countryCode?: string;
+  city?: string;
+  sourceName?: string;
+  pingMs: number | null;
+  stabilityScore?: number;
+  eligibility: ProxyEligibilityStatus;
+  lastCheckedAt?: string;
+  lastError?: string;
+  candidatesAvailable?: number;
+  autoDisabled?: boolean;
+  autoDisabledReason?: string;
+}
+
+export interface ProxyModuleSettings {
+  enabled: boolean;
+  autoFreePoolEnabled: boolean;
+  freeProxyQualityCap: DvrQualityCap;
+  customProxies: CustomProxyEntry[];
+  disabledZones?: ProxyZoneId[];
+  singBoxPath?: string;
+  customSubscriptions?: string[];
+  psiphonEnabled?: boolean;
+}
+
+export type SingBoxEngineState =
+  | 'not_installed'
+  | 'downloading'
+  | 'ready'
+  | 'running'
+  | 'error';
+
+export interface ProxyModuleStatusSnapshot {
+  enabled: boolean;
+  autoFreePoolEnabled: boolean;
+  scanning: boolean;
+  lastPoolFetchAt?: string;
+  engineState: SingBoxEngineState;
+  engineVersion?: string;
+  enginePath?: string;
+  engineError?: string;
+  supportsPsiphon?: boolean;
+  vpnNodesAvailable?: number;
+  zoneSlots: ProxyNodeDiagnostic[];
+  customSlots: ProxyNodeDiagnostic[];
+}
+
 export interface TraySettings {
   minimizeToTray: boolean;
   closeToTray: boolean;
@@ -218,6 +331,7 @@ export interface DvrSettings {
   minValidDurationSec: number;
   reconnectGraceSec: number;
   recordPublicOnly: boolean;
+  defaultMinProtectedRecordings?: number;
   ffmpegPath?: string;
   backupReminderEnabled?: boolean;
   backupWarningPct?: number;
@@ -265,6 +379,7 @@ export interface AppSettings {
   dvr?: DvrSettings;
   snapshots?: SnapshotSettings;
   strikePresets?: StrikePresetSettings;
+  proxyModule?: ProxyModuleSettings;
 }
 
 export interface AppData {
@@ -322,6 +437,7 @@ export interface ImportVerificationResult {
   status: ImportVerifyStatus;
   roomStatus?: string;
   numViewers?: number;
+  cfChallenge?: boolean;
   error?: string;
 }
 
@@ -373,8 +489,13 @@ export interface LiveFetchResult {
 export interface LiveStreamResolveResult {
   ok: boolean;
   hlsUrl?: string;
+  proxyRelayUrl?: string;
+  proxyRouteLabel?: string;
+  proxyId?: string;
+  proxyIsFreePool?: boolean;
   roomStatus?: string;
   numViewers?: number;
+  cfChallenge?: boolean;
   error?: string;
 }
 
@@ -496,7 +617,8 @@ export interface ActiveRecordingStatus {
   qualityLabel: string;
   isManual: boolean;
   hasAudio: boolean;
-  status: 'starting' | 'recording' | 'finalizing';
+  status: 'starting' | 'recording' | 'reconnecting' | 'finalizing';
+  proxyRouteLabel?: string;
 }
 
 export interface FinalizingDvrTask {
@@ -539,7 +661,12 @@ export interface DvrSyncPayload {
     username: string;
     tierId: string;
     autoDvr?: boolean;
+    autoDvrPausedUntil?: string;
     dvrQualityCap?: DvrQualityCap;
+    minProtectedRecordings?: number;
+    geoProxyFallback?: boolean;
+    preferredProxyRegion?: string;
+    lastWorkingProxyRegion?: string;
     thumbnailPinned?: boolean;
     thumbnail?: string;
   }>;
@@ -553,6 +680,7 @@ export interface DvrSyncPayload {
     dvr: DvrSettings;
     snapshots: SnapshotSettings;
     tray: TraySettings;
+    proxyModule?: ProxyModuleSettings;
   };
   liveRooms: Record<string, LiveRoomInfo>;
 }
@@ -629,7 +757,10 @@ export interface ElectronBridgeAPI {
   getAppInfo: () => Promise<AppInfo>;
   fetchLiveJson: (url: string, authHeader?: string) => Promise<LiveFetchResult>;
   checkWatchlistModels?: (usernames: string[]) => Promise<Record<string, LiveRoomInfo>>;
-  resolveLiveStream: (username: string) => Promise<LiveStreamResolveResult>;
+  resolveLiveStream: (
+    username: string,
+    options?: { forceProxyId?: string; excludeProxyIds?: string[] }
+  ) => Promise<LiveStreamResolveResult>;
   deleteThumbnail: (mediaUrl: string) => Promise<boolean>;
   openPip?: (params: PipParams) => Promise<PipState>;
   closePip?: () => Promise<boolean>;
@@ -772,6 +903,23 @@ export interface ElectronBridgeAPI {
   onWindowVisibilityChanged?: (callback: (visible: boolean) => void) => () => void;
   verifyImportUsernames?: (usernames: string[]) => Promise<ImportVerificationResult[]>;
   reportPipVideoTime?: (timeSec: number) => void;
+  getProxyStatus?: () => Promise<ProxyModuleStatusSnapshot | null>;
+  refreshProxyPool?: (forceFetch?: boolean) => Promise<ProxyModuleStatusSnapshot | null>;
+  refreshProxyZone?: (
+    zoneId: ProxyZoneId,
+    forceRotate?: boolean
+  ) => Promise<ProxyNodeDiagnostic | null>;
+  refreshProxyCustom?: (customId: string) => Promise<ProxyNodeDiagnostic | null>;
+  installSingBoxEngine?: () => Promise<ProxyModuleStatusSnapshot | null>;
+  detectLocalVpnPorts?: () => Promise<Array<{ port: number; url: string; hint: string }>>;
+  pickSingBoxBinary?: () => Promise<{ canceled: boolean; filePath?: string }>;
+  setProxyMonitorActive?: (open: boolean) => void;
+  onProxyStatusChanged?: (
+    callback: (snapshot: ProxyModuleStatusSnapshot) => void
+  ) => () => void;
+  onProxyRouteLearned?: (
+    callback: (evt: { username: string; proxyRegionId: string }) => void
+  ) => () => void;
 }
 
 declare global {

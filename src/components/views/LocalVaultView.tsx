@@ -35,6 +35,7 @@ import {
   Repeat,
   Scissors,
   Search,
+  ShieldCheck,
   SkipBack,
   SkipForward,
   Sparkles,
@@ -47,7 +48,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { desktopBridge } from '../../services/bridge';
+import { DEFAULT_DVR_SETTINGS, desktopBridge } from '../../services/bridge';
 import { useAppStore } from '../../store/useAppStore';
 import {
   CustomLink,
@@ -539,9 +540,106 @@ const UnifiedTrimTimeline: React.FC<{
   );
 };
 
+const QuotaStepperPill: React.FC<{
+  value: number | undefined;
+  globalValue: number;
+  allowGlobalReset?: boolean;
+  label: string;
+  title?: string;
+  onCommit: (next: number | undefined) => void;
+}> = ({ value, globalValue, allowGlobalReset = false, label, title, onCommit }) => {
+  const effective = value ?? globalValue;
+  const [draft, setDraft] = useState(value === undefined ? '' : String(value));
+
+  useEffect(() => {
+    setDraft(value === undefined ? '' : String(value));
+  }, [value]);
+
+  const commitText = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (allowGlobalReset) {
+        onCommit(undefined);
+        setDraft('');
+      } else {
+        onCommit(0);
+        setDraft('0');
+      }
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed)) {
+      setDraft(value === undefined ? '' : String(value));
+      return;
+    }
+    const clamped = Math.max(0, Math.min(500, Math.round(parsed)));
+    onCommit(clamped);
+    setDraft(String(clamped));
+  };
+
+  return (
+    <div
+      title={title}
+      className="inline-flex items-center gap-1 px-2 py-1 rounded-xl bg-white/5 border border-white/10 text-[11px] text-slate-200 shrink-0"
+    >
+      <ShieldCheck
+        className={`w-3.5 h-3.5 shrink-0 ${
+          effective > 0 ? 'text-emerald-300' : 'text-slate-400'
+        }`}
+      />
+      <span className="text-slate-300 whitespace-nowrap">{label}:</span>
+      <button
+        type="button"
+        onClick={() => onCommit(Math.max(0, effective - 1))}
+        className="w-5 h-5 rounded-md bg-white/5 hover:bg-white/15 flex items-center justify-center text-slate-300"
+        title="Decrease protected recording quota"
+      >
+        <Minus className="w-2.5 h-2.5" />
+      </button>
+      <input
+        type="text"
+        inputMode="numeric"
+        value={draft}
+        placeholder={allowGlobalReset ? `${globalValue} (Global)` : '0'}
+        onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, ''))}
+        onBlur={() => commitText(draft)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            commitText(draft);
+            e.currentTarget.blur();
+          } else if (e.key === 'Escape') {
+            setDraft(value === undefined ? '' : String(value));
+            e.currentTarget.blur();
+          }
+        }}
+        className="w-16 px-1.5 py-0.5 rounded-md bg-black/45 border border-white/15 text-[11px] font-mono text-white text-center placeholder:text-slate-400 focus:outline-none focus:border-emerald-400/60"
+      />
+      <button
+        type="button"
+        onClick={() => onCommit(Math.min(500, effective + 1))}
+        className="w-5 h-5 rounded-md bg-white/5 hover:bg-white/15 flex items-center justify-center text-slate-300"
+        title="Increase protected recording quota"
+      >
+        <Plus className="w-2.5 h-2.5" />
+      </button>
+      {allowGlobalReset && value !== undefined && (
+        <button
+          type="button"
+          onClick={() => onCommit(undefined)}
+          title={`Reset to Global quota (${globalValue})`}
+          className="ml-0.5 p-0.5 rounded-md text-slate-400 hover:text-white hover:bg-white/10"
+        >
+          <X className="w-3 h-3" />
+        </button>
+      )}
+    </div>
+  );
+};
+
 const VideoRecordingCard: React.FC<{
   item: VaultRecordingItem;
   tierColor?: string;
+  isQuotaProtected?: boolean;
   batchMode?: boolean;
   selected?: boolean;
   onToggleSelect?: (item: VaultRecordingItem) => void;
@@ -552,6 +650,7 @@ const VideoRecordingCard: React.FC<{
 }> = ({
   item,
   tierColor,
+  isQuotaProtected = false,
   batchMode = false,
   selected = false,
   onToggleSelect,
@@ -731,6 +830,14 @@ const VideoRecordingCard: React.FC<{
             {item.viewerPeak ? (
               <span className="text-emerald-300">Peak {item.viewerPeak.toLocaleString()}</span>
             ) : null}
+            {isQuotaProtected && !item.isStarred && (
+              <span
+                title="Protected from auto-purge by newest-recordings quota"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/35 text-[9px] font-semibold text-emerald-300"
+              >
+                <ShieldCheck className="w-2.5 h-2.5" /> Shielded
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-1">
             <button
@@ -778,6 +885,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     activeRecordingsByUsername,
     activeVodDownloads,
     updateModel,
+    updateSettings,
     recordModelStrike,
     setModelPrimaryThumbnail,
     unpinModelPrimaryThumbnail,
@@ -2853,9 +2961,48 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
     [data.settings.dvr, freeBytes, totalDiskBytes, usedBytes]
   );
 
+  const globalProtectQuota = Math.max(
+    0,
+    Math.min(500, Math.round(data.settings.dvr?.defaultMinProtectedRecordings ?? 0))
+  );
+
+  // Per-model newest unstarred recording IDs shielded by Global / Model-specific quota (starred excluded)
+  const protectedQuotaIds = useMemo(() => {
+    const out = new Set<string>();
+    const modelQuotaByUsername = new Map<string, number>();
+    for (const m of data.models) {
+      if (typeof m.minProtectedRecordings === 'number' && Number.isFinite(m.minProtectedRecordings)) {
+        modelQuotaByUsername.set(
+          m.username.toLowerCase(),
+          Math.max(0, Math.min(500, Math.round(m.minProtectedRecordings)))
+        );
+      }
+    }
+    const byUser = new Map<string, VaultRecordingItem[]>();
+    for (const r of vaultData?.recordings ?? []) {
+      if (r.isStarred) continue;
+      const uname = r.username.toLowerCase();
+      const list = byUser.get(uname);
+      if (list) list.push(r);
+      else byUser.set(uname, [r]);
+    }
+    for (const [uname, items] of byUser.entries()) {
+      const quota = modelQuotaByUsername.get(uname) ?? globalProtectQuota;
+      if (quota <= 0) continue;
+      const newestFirst = [...items].sort((a, b) => {
+        if (Boolean(a.isClip) !== Boolean(b.isClip)) return a.isClip ? 1 : -1;
+        return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+      });
+      for (let i = 0; i < Math.min(quota, newestFirst.length); i++) {
+        out.add(newestFirst[i].id);
+      }
+    }
+    return out;
+  }, [data.models, globalProtectQuota, vaultData?.recordings]);
+
   // Smart 4-tier oldest-first list of unstarred videos eligible for auto-purge:
   // 1. Cloud-Backed Full Recordings -> 2. Unbacked Full -> 3. Cloud-Backed Clips -> 4. Unbacked Clips
-  // Snapshots and starred items are strictly excluded.
+  // Snapshots, starred items, and quota-protected newest recordings per model are excluded.
   const purgeQueueAll = useMemo(() => {
     const priority = (r: VaultRecordingItem): number => {
       if (!r.isClip && r.backedUpToCloud) return 0;
@@ -2863,14 +3010,16 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
       if (r.isClip && r.backedUpToCloud) return 2;
       return 3;
     };
-    const list = (vaultData?.recordings ?? []).filter((r) => !r.isStarred);
+    const list = (vaultData?.recordings ?? []).filter(
+      (r) => !r.isStarred && !protectedQuotaIds.has(r.id)
+    );
     return [...list].sort((a, b) => {
       const pa = priority(a);
       const pb = priority(b);
       if (pa !== pb) return pa - pb;
       return Date.parse(a.createdAt) - Date.parse(b.createdAt);
     });
-  }, [vaultData?.recordings]);
+  }, [protectedQuotaIds, vaultData?.recordings]);
 
   const purgeQueueFiltered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -3075,7 +3224,31 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
+          {!openedBucket && (
+            <QuotaStepperPill
+              label="Protect Quota"
+              value={globalProtectQuota}
+              globalValue={globalProtectQuota}
+              title="Global auto-purge shield: protects newest N unstarred recordings per model (starred items excluded)"
+              onCommit={(nextVal) => {
+                const nextNum = Math.max(0, Math.min(500, Math.round(nextVal ?? 0)));
+                updateSettings({
+                  dvr: {
+                    ...(data.settings.dvr ?? DEFAULT_DVR_SETTINGS),
+                    defaultMinProtectedRecordings: nextNum,
+                  },
+                });
+                notify(
+                  nextNum > 0
+                    ? `Global Vault quota: newest ${nextNum} unstarred recordings per model shielded from auto-purge.`
+                    : 'Global Vault protected quota cleared (0).',
+                  'info'
+                );
+              }}
+            />
+          )}
+
           <div className="text-right">
             <div className="text-[11px] font-mono text-slate-200">
               {openedBucket
@@ -3103,27 +3276,45 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
             if (!openedModel) return null;
             const globalCap = data.settings.dvr?.qualityCap === 'source' ? 'Source' : data.settings.dvr?.qualityCap || '1080p';
             return (
-              <select
-                value={openedModel.dvrQualityCap ?? ''}
-                onChange={(e) => {
-                  const nextCap = (e.target.value as DvrQualityCap | '') || undefined;
-                  updateModel(openedModel.id, { dvrQualityCap: nextCap });
-                  notify(
-                    nextCap
-                      ? `@${openedModel.username} DVR cap set to ${nextCap === 'source' ? 'Source' : nextCap}`
-                      : `@${openedModel.username} DVR cap reset to global (${globalCap})`,
-                    'info'
-                  );
-                }}
-                title="Per-model DVR recording quality cap override"
-                className="studio-input !w-auto text-xs !py-1.5 cursor-pointer"
-              >
-                <option value="">Cap: Global ({globalCap})</option>
-                <option value="source">Cap: Source</option>
-                <option value="1080p">Cap: 1080p</option>
-                <option value="720p">Cap: 720p</option>
-                <option value="480p">Cap: 480p</option>
-              </select>
+              <>
+                <QuotaStepperPill
+                  label="Protect"
+                  allowGlobalReset
+                  value={openedModel.minProtectedRecordings}
+                  globalValue={globalProtectQuota}
+                  title={`Protect newest unstarred recordings for @${openedModel.username} from auto-purge (starred always excluded). Clear to inherit global (${globalProtectQuota}).`}
+                  onCommit={(nextVal) => {
+                    updateModel(openedModel.id, { minProtectedRecordings: nextVal });
+                    notify(
+                      nextVal === undefined
+                        ? `@${openedModel.username} protected quota reset to Global (${globalProtectQuota}).`
+                        : `@${openedModel.username} protected quota set to ${nextVal} unstarred recording(s).`,
+                      'info'
+                    );
+                  }}
+                />
+                <select
+                  value={openedModel.dvrQualityCap ?? ''}
+                  onChange={(e) => {
+                    const nextCap = (e.target.value as DvrQualityCap | '') || undefined;
+                    updateModel(openedModel.id, { dvrQualityCap: nextCap });
+                    notify(
+                      nextCap
+                        ? `@${openedModel.username} DVR cap set to ${nextCap === 'source' ? 'Source' : nextCap}`
+                        : `@${openedModel.username} DVR cap reset to global (${globalCap})`,
+                      'info'
+                    );
+                  }}
+                  title="Per-model DVR recording quality cap override"
+                  className="studio-input !w-auto text-xs !py-1.5 cursor-pointer"
+                >
+                  <option value="">Cap: Global ({globalCap})</option>
+                  <option value="source">Cap: Source</option>
+                  <option value="1080p">Cap: 1080p</option>
+                  <option value="720p">Cap: 720p</option>
+                  <option value="480p">Cap: 480p</option>
+                </select>
+              </>
             );
           })()}
 
@@ -3458,7 +3649,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
               </SlidingPillTrack>
             ) : (
               <div className="text-[11px] text-slate-400">
-                Smart auto-purge: Cloud-Backed Full → Unbacked Full → Cloud-Backed Clips → Unbacked Clips (oldest first) · Starred &amp; snapshots excluded
+                Smart auto-purge: Cloud-Backed Full → Unbacked Full → Cloud-Backed Clips → Unbacked Clips (oldest first) · Starred, snapshots &amp; newest {globalProtectQuota}/model quota excluded
               </div>
             )}
           </div>
@@ -3736,6 +3927,23 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                             </span>
                           )}
 
+                          {(() => {
+                            const m = modelMap.get(bucket.username);
+                            if (!m?.geoProxyFallback) return null;
+                            return (
+                              <span
+                                title={
+                                  m.lastWorkingProxyRegion
+                                    ? `Proxy Module Enabled (${m.lastWorkingProxyRegion})`
+                                    : 'Proxy Module Geo-Block Fallback Enabled'
+                                }
+                                className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-semibold bg-orange-950/90 text-orange-200 border border-orange-400/60 backdrop-blur-md"
+                              >
+                                <Globe className="w-2.5 h-2.5 text-orange-300" />
+                              </span>
+                            );
+                          })()}
+
                           {modelMap.get(bucket.username)?.dvrQualityCap && (
                             <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[9px] font-mono font-semibold bg-black/70 text-indigo-200 border border-indigo-400/40 backdrop-blur-md">
                               {modelMap.get(bucket.username)?.dvrQualityCap === 'source'
@@ -3743,6 +3951,29 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                                 : modelMap.get(bucket.username)?.dvrQualityCap}
                             </span>
                           )}
+
+                          {(() => {
+                            const m = modelMap.get(bucket.username);
+                            const customQ = m?.minProtectedRecordings;
+                            const effectiveQ = customQ ?? globalProtectQuota;
+                            if (effectiveQ <= 0 && customQ === undefined) return null;
+                            return (
+                              <span
+                                title={
+                                  customQ !== undefined
+                                    ? `Custom auto-purge protection quota: ${effectiveQ} unstarred recording(s)`
+                                    : `Global auto-purge protection quota: ${effectiveQ} unstarred recording(s)`
+                                }
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9px] font-mono font-semibold backdrop-blur-md border ${
+                                  customQ !== undefined
+                                    ? 'bg-emerald-950/80 text-emerald-200 border-emerald-400/50'
+                                    : 'bg-black/65 text-emerald-300/90 border-emerald-400/30'
+                                }`}
+                              >
+                                <ShieldCheck className="w-2.5 h-2.5" /> {effectiveQ}
+                              </span>
+                            );
+                          })()}
                         </div>
                       </div>
 
@@ -4186,6 +4417,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                         key={item.filePath}
                         item={item}
                         tierColor={openedBucket.tierColor}
+                        isQuotaProtected={protectedQuotaIds.has(item.id)}
                         batchMode={batchMode}
                         selected={selectedPathSet.has(item.filePath)}
                         onToggleSelect={(rec) => toggleSelectedPath(rec.filePath)}
@@ -4235,6 +4467,7 @@ export const LocalVaultView: React.FC<LocalVaultViewProps> = ({
                         <VideoRecordingCard
                           item={item}
                           tierColor={openedBucket.tierColor}
+                          isQuotaProtected={protectedQuotaIds.has(item.id)}
                           batchMode={batchMode}
                           selected={selectedPathSet.has(item.filePath)}
                           onToggleSelect={(rec) => toggleSelectedPath(rec.filePath)}
